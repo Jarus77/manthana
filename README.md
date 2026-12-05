@@ -59,7 +59,7 @@ certificates.
 
 ```bash
 curl -LsSf https://github.com/Jarus77/manthana/releases/latest/download/install.sh | sh -s server
-manthana-server serve --tailscale
+manthana-server quickstart --tailscale
 manthana-server enroll acme platform --open --server-url https://<machine>.<tailnet>.ts.net
 ```
 

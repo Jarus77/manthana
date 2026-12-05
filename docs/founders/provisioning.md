@@ -54,7 +54,7 @@ Run these on the server host; they read its database directly.
 ```bash
 # 1. Start the server. Zero config for a pilot: it generates and persists
 #    secrets to ~/.manthana-server, then serves SQLite + in-memory.
-manthana-server serve --tailscale        # or: --host 0.0.0.0 behind Caddy
+manthana-server quickstart --tailscale   # or: --host 0.0.0.0 behind Caddy
 
 # 2. Provision the team and emit the invites.
 manthana-server enroll acme platform --open \

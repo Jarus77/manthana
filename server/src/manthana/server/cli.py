@@ -754,7 +754,7 @@ def init(directory: str = typer.Argument(".", help="where to write the deploy fi
         typer.echo(f"  wrote {target / name}")
     typer.echo(
         "next: fill `.env` (generate secrets — see its header), then `docker compose up -d`; "
-        "or skip Docker with `manthana-server serve --tailscale`."
+        "or skip Docker with `manthana-server quickstart --tailscale`."
     )
 
 

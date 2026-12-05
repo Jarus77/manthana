@@ -3,7 +3,10 @@
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -15,7 +18,6 @@ from manthana.server.llm import MockProvider
 from manthana.server.migrations.runner import SchemaMismatch, migrate, require_head
 from manthana.server.storage import InMemoryObjectStore
 from sqlalchemy import Engine, inspect
-from sqlalchemy.pool import StaticPool
 from typer.testing import CliRunner
 
 
@@ -141,13 +143,53 @@ def test_doctor_omits_url_secrets_on_success_and_failure(tmp_path: Path, monkeyp
             migrate(create_db_engine(url))
 
 
+@pytest.mark.parametrize("url", [
+    "postgresql+psycopg://user:pass@host:sentinel-credential@localhost/db",
+    "sqlite://invalid-host/db?password=sentinel-credential",
+    "sqlite:///file:pilot?uri=true&vfs=sentinel-credential",
+], ids=["malformed-port", "invalid-sqlite-url", "connection-failure"])
+def test_default_app_redacts_database_errors(url: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", url)
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "pilot-token")
+    with pytest.raises(RuntimeError, match="database configuration") as exc:
+        build_default_app()
+    assert "sentinel-credential" not in "".join(traceback.format_exception(exc.value))
+
+
 @pytest.mark.parametrize("url", ["sqlite://", "sqlite:///:memory:"])
 def test_memory_store_runs_migrations_on_shared_engine(url: str):
     store = ServerStore.open(url)
-    assert isinstance(store.engine.pool, StaticPool)
     require_head(store.engine)
     store.create_org("pilot", "Pilot")
     assert store.get_org("pilot") is not None
+
+
+def test_memory_transactions_isolate_commit_from_rollback():
+    store = ServerStore.open("sqlite://")
+    inserted = Event()
+    attempting = Event()
+    committed = Event()
+
+    def abort_org():
+        with store.transaction() as db:
+            store.create_org("aborted", "Aborted", db=db)
+            inserted.set()
+            assert attempting.wait(timeout=5)
+            # Give the competing writer a chance to commit before this rollback.
+            committed.wait(timeout=0.25)
+            raise RuntimeError("abort")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(abort_org)
+        assert inserted.wait(timeout=5)
+        attempting.set()
+        with store.transaction() as db:
+            store.create_org("committed", "Committed", db=db)
+        committed.set()
+        with pytest.raises(RuntimeError, match="abort"):
+            writer.result(timeout=5)
+    assert [org.id for org in store.list_orgs()] == ["committed"]
 
 
 def test_store_transaction_commits_together_and_rolls_back(head_store: ServerStore):

@@ -121,7 +121,7 @@ export MANTHANA_SERVER_LLM=claude_cli
 export MANTHANA_SERVER_ENABLE_ENRICHMENT=1
 export MANTHANA_SERVER_ENABLE_CONSOLIDATION=1
 export MANTHANA_SERVER_ENABLE_PROJECT_OVERVIEW=1
-manthana-server serve --k-anon 1
+manthana-server quickstart --k-anon 1
 #    → prints the admin token and http://127.0.0.1:8000
 
 # 3. In another terminal, provision yourself and connect

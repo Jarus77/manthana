@@ -59,7 +59,7 @@ from .founder import run_query, team_topics, thread
 from .hardening import install_hardening
 from .llm import LLMProvider, make_consolidate_provider, make_enrich_provider, make_provider
 from .metering import MeteredProvider, QuotaExceededError, month_key
-from .migrations.runner import require_head
+from .migrations.runner import SchemaMismatch, require_head
 from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
 from .overview import overview_provider_for, refresh_org_overviews, run_overview_pass
 from .purge import PurgeSelector, purge
@@ -245,6 +245,15 @@ def create_app(
     provider: LLMProvider,
 ) -> FastAPI:
     require_head(store.engine)
+    return _create_app(config, store, object_store, provider)
+
+
+def _create_app(
+    config: ServerConfig,
+    store: ServerStore,
+    object_store: ObjectStore,
+    provider: LLMProvider,
+) -> FastAPI:
     # Founder MCP gateway (spec: manthana-founder-mcp) — OFF by default. When enabled,
     # its streamable-HTTP session manager needs its lifespan run by the parent app, and
     # the token-auth wrapper becomes the tenant boundary. Built before FastAPI() so the
@@ -1507,12 +1516,20 @@ def create_app(
 def build_default_app() -> FastAPI:
     """App wired from environment config (uvicorn entry point)."""
     config = ServerConfig.from_env()
-    store = ServerStore.open(config.db_url)
+    try:
+        store = ServerStore.open(config.db_url)
+    except SchemaMismatch:
+        raise
+    except Exception:
+        # URL parsing and driver errors can both contain database credentials.
+        raise RuntimeError(
+            "Cannot open database. Check database configuration and connectivity."
+        ) from None
     object_store = make_object_store(config)
     # Founder-narrative provider: mock by default; real Anthropic model when the
     # org sets MANTHANA_SERVER_LLM=anthropic + ANTHROPIC_API_KEY (arch §9).
     provider = make_provider(config)
-    return create_app(config, store, object_store, provider)
+    return _create_app(config, store, object_store, provider)
 
 
 __all__ = ["create_app", "build_default_app"]

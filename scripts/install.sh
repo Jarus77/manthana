@@ -74,7 +74,7 @@ case "$WHAT" in agent|all) uv tool install --force --python "$PY_REQ" --find-lin
 case "$WHAT" in server|all) uv tool install --force --python "$PY_REQ" --find-links "$TMP" manthana-server ;; esac
 
 if [ "$WHAT" = "server" ]; then
-  echo "✓ installed manthana-server. Next: manthana-server serve --tailscale   (or see docs/deploy.md)"
+  echo "✓ installed manthana-server. Next: manthana-server quickstart --tailscale   (or see docs/deploy.md)"
   manthana-server --help >/dev/null 2>&1 && echo "  run 'manthana-server init .' to drop deploy files (Caddyfile, compose, .env)"
 else
   # Print the version LAST and labelled — engineers upgrading need to confirm the

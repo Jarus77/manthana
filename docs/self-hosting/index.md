@@ -56,7 +56,7 @@ Everyone installs Tailscale (`tailscale up`) and joins your tailnet, with MagicD
 and HTTPS enabled in the Tailscale admin console. Then:
 
 ```bash
-manthana-server serve --tailscale
+manthana-server quickstart --tailscale
 # → runs `tailscale serve` in front of loopback and prints
 #   https://<machine>.<tailnet>.ts.net
 
@@ -77,7 +77,7 @@ Point `manthana.acme.com`'s DNS A record at the VM and open ports 80 and 443.
 manthana-server init .                       # writes ./Caddyfile
 # edit <your-domain> in ./Caddyfile
 
-manthana-server serve --public-url https://manthana.acme.com &   # 127.0.0.1:8000
+manthana-server quickstart --public-url https://manthana.acme.com &   # 127.0.0.1:8000
 caddy run --config ./Caddyfile
 
 manthana-server enroll acme platform --open --server-url https://manthana.acme.com

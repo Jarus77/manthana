@@ -14,7 +14,7 @@ from typing import Any
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine, make_url
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 from sqlalchemy.util import asbool
 
 MEMORY_URLS = {"sqlite://", "sqlite:///:memory:"}
@@ -38,8 +38,11 @@ def _existing_sqlite_file(
 
 def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
     if db_url in MEMORY_URLS:
+        # The database lives on one connection. Lend it to one session at a time
+        # so a concurrent checkout cannot commit or roll back another session.
         engine = create_engine(
-            "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+            "sqlite://", connect_args={"check_same_thread": False},
+            poolclass=QueuePool, pool_size=1, max_overflow=0,
         )
     elif db_url.startswith("sqlite"):
         url = make_url(db_url)

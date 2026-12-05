@@ -142,7 +142,7 @@ tailscale up
 curl -LsSf https://github.com/Jarus77/manthana/releases/latest/download/install.sh | sh -s server
 
 # 3. Run it. Auto-generates and persists secrets; Tailscale provides HTTPS.
-manthana-server serve --tailscale
+manthana-server quickstart --tailscale
 #    → prints your admin token and https://<machine>.<tailnet>.ts.net
 
 # 4. Create one shared invite for the team:
