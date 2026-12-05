@@ -1,0 +1,40 @@
+{
+  "display_information": {
+    "name": "Manthana (staging)",
+    "description": "Your team's AI coworker. Ask in a thread; answers come from your team wiki, with sources.",
+    "background_color": "#151624"
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": true
+    },
+    "bot_user": {
+      "display_name": "Manthana",
+      "always_online": true
+    }
+  },
+  "oauth_config": {
+    "redirect_urls": [
+      "https://staging.latentspaces.in/ui/slack/oauth/callback",
+      "https://staging.latentspaces.in/ui/auth/slack/callback"
+    ],
+    "scopes": {
+      "user": ["openid", "email", "profile"],
+      "bot": [
+        "app_mentions:read",
+        "chat:write",
+        "channels:read",
+        "groups:read",
+        "channels:history",
+        "groups:history"
+      ]
+    }
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}
