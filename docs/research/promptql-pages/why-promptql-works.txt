@@ -1,0 +1,129 @@
+Why PromptQL works
+Cisco case study.
+What if leaders could ask their data instead of requesting another report?
+See how
+Sign in
+Get a demo
+PromptQL is trusted by platform and AI transformation teams responsible because it eliminates the three main bottlenecks that prevent AI from working at scale.
+Key blockers to scaling AI in the enterprise
+Context engineering
+Existing approaches like semantic layers and knowledge graphs don't scale. They rely on centralized ownership, upfront modeling, and can't keep up with evolving business logic.
+Security
+AI introduces a new data access surface that's much harder to secure. It is difficult to enforce existing rules, and expanding access exposes systems not designed for broad use.
+Cost
+In most AI systems, cost is hard to control. You see token usage, but have few levers to reduce it in a targeted way without impacting quality.
+PILLAR 1
+A wikipedia-style OS for shared context
+Build shared context like Wikipedia—a living system where knowledge is created, refined, and validated through use. Context grows as your team works, becoming more accurate over time.
+Connected to execution
+Anyone can create and update context in the flow of work, not as a separate documentation step via a gatekeeping team.
+Open contribution
+Experts across the organization can contribute directly, with quality improving through usage, feedback, and iteration.
+Flexible expression
+Capture metrics, definitions, operational logic, nuance and exceptions, to represent how the business actually works.
+Accessible across skill levels
+Both technical and business users can understand and contribute—so context isn't lost in translation or locked behind specialists.
+Scalable governance
+Wikipedia-like governance ensures oversight without bottlenecks. Every change is versioned, attributed, auditable, and reversible.
+AI-native
+AI flags gaps, suggests improvements, and helps generate context—all in the flow of work, reducing the burden of contribution. User guides, AI writes.
+Omar H.
+(Logistics Lead)
+@PromptQL
+check on-time delivery excluding shipments flagged "weather delay."
+PromptQL
+Completed 2 steps
+Filtering shipments flagged as weather delay
+Recomputing with calendar-window normalization
+Reported OTD:
+89%
+vs. OTD (excluding weather delays):
+94%
+Majority of variance tied to 3 storm-impacted regions.
+Confidence Analysis
+Approve
+Inaccurate
+SLA reviews should always exclude shipments officially coded as weather delays.
+PromptQL wants to learn
+Review and edit if needed, then click "Add to wiki"
+SLA reviews should exclude shipments officially coded as "weather delay" to reflect controllable delivery performance.
+Add to wiki
+Not sure? Tag someone...
+View changes
+(1 page)
+Weather Delay SLA Rule
+Added
+View
+Created by
+Sarah Chen
+· Jan 12, 2026  |  Last modified by
+· Feb 16, 2026
+Edit
+Article
+Talk
+History
+On-Time Delivery (OTD) Metrics
+SLA Policy
+delivery metrics
+performance tracking
+On-Time Delivery (OTD) measures the percentage of shipments delivered within the committed timeframe. Our company target is
+95% OTD
+across all regions.
+Standard Formula
+otd_rate = (on_time_deliveries / total_deliveries) × 100
+Weather Delay Exclusions
+Delay Categories
+Shipments may be flagged with the following delay codes:
+Weather Delay:
+Storm, flooding, or severe weather conditions
+Carrier Delay:
+Capacity or operational issues with shipping partner
+Customs Delay:
+International shipments held at border
+Customer Delay:
+Recipient unavailable or address issues
+Regional Targets
+While the company-wide target is 95%, regional targets may vary based on logistics infrastructure and historical performance patterns.
+Current version
+Cancel
+Save
+Revisions
+Feb 16, 2026, 9:15 PM
+Data Platform Engineer
+Feb 16, 2026, 9:03 PM
+Logistics Lead
+Feb 10, 2026, 11:22 AM
+Jan 28, 2026, 2:15 PM
+Jan 20, 2026, 9:45 AM
+Mike Johnson
+Supply Chain Analyst
+Jan 15, 2026, 3:30 PM
+Jan 12, 2026, 10:30 AM
+Jan 5, 2026, 4:45 PM
+Search wiki pages...
+Grid
+Graph
+PILLAR 2
+Easy access permission and audit
+PromptQL simplifies data access control for AI across the board as you onboard new data sources and users. You can either pass through existing controls or have PromptQL suggest and implement permissions based on user roles and data sensitivity.
+Easy authorization
+Define and manage access with simple, intuitive controls, or inherit and enforce policies from existing systems like SSO and IAM.
+AI-guided access control
+PromptQL suggests what access should be granted based on roles and resource type, making it easy to onboard new users and sources.
+Permission-aware execution
+Every request is evaluated in real time against permissions. Queries only return what the requester is allowed to see, no matter how they are generated.
+Central user and agent directory
+Manage identities for both humans and AI agents in one place, with consistent policies applied across all interactions.
+Full auditability
+Every action is logged, traceable, and explainable. See who accessed what, ensuring accountability and simplifying compliance.
+Scalable access governance
+Easily extend access policies as you add new data sources, users, and AI agents, without rewriting rules or introducing risk.
+PILLAR 3
+Cost budgeting and optimization
+PromptQL gives you full visibility into AI spend across context exploration, query planning, and execution, with recommendations and controls to optimize each layer independently.
+Context design
+PromptQL suggests context that should be persisted in the wiki or restructured to reduce token usage on context search and exploration.
+Reusable programs
+Convert repeated workflows into reusable programs, eliminating the need to regenerate plans on each request and reducing token consumption.
+Granular usage controls
+Get fine-grained visibility into usage and enforce limits to control spend, prevent overuse, and enable chargeback.

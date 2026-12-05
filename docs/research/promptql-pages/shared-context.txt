@@ -1,0 +1,176 @@
+PromptQL | Multiplayer AI with shared context.
+Cisco case study.
+What if leaders could ask their data instead of requesting another report?
+See how
+Sign in
+Get a demo
+Maintaining context is the second job nobody wants.
+So PromptQL does it.
+For data leaders
+Data Context
+Hard cold start because of fragmented data.
+Dashboard hell.
+Multiple answers to the same question.
+Experts become the support desk.
+Sound familiar?
+200 dashboards. Still no number anyone trusts.
+For product & engineering leaders
+Product Context
+Engineers wait on decisions because the product context lives with a few people.
+Experiments start from scratch because past learnings aren’t captured.
+We keep reopening decisions because the reasoning gets lost.
+Unclear acceptance criteria turn reviews into another requirements discussion.
+Work stalls at handoffs because decisions and next steps get lost.
+We write code in hours and wait days for a decision.
+For FDE & technical delivery leaders
+Customer Context
+Delivery depends on the few engineers who know each customer.
+New engineers need the customer’s history explained before they can contribute.
+Customer constraints and commitments get lost in handoffs, causing rework.
+AI work needs constant correction because it lacks customer context.
+If one engineer quits, we lose the account.
+Teach it once. Everyone gets the skill.
+PromptQL learns by being corrected. It starts from the context already scattered across Slack, docs, tickets, CRM, and warehouse tables, and on every task it shows its work — the sources it pulled, the assumptions it made.
+Correct it once, or pull in the teammate who knows. That becomes shared context: a reusable skill (“exclude test accounts from revenue”), team knowledge, or a semantic-model change.
+Maya
+Customer Success
+10:02 AM
+Acme renews in 3 weeks. Are they a churn risk?
+Team AI
+Analysing usage data
+data
+skills
+Usage is down 10% from last month.
+Analysing support ticket sentiment
+tickets
+crm
+Recent tickets read negative — frustrated, all about exports.
+Yes — a risk.
+@Sam
+, you've been on the latest tickets — any context for
+@Maya
+Sam
+Support
+10:03 AM
+It's the month-end Friday export lag. Happens every cycle — they panic, we re-escalate. Not a product problem.
+Team AI wants to learn
+Review and edit if needed, then click "Add to wiki"
+Acme's usage dips ~10% every month-end because of a known Friday export lag — it is not a churn signal.
+Acme's negative support tickets about slow exports are recurring and operational, not product dissatisfaction.
+When scoring churn risk, discount known recurring export-lag patterns before flagging an account.
+Add to wiki
+Edit
+@ Not sure? Tag someone…
+The fastest way to maintain context is to
+stop asking people to maintain context.
+Nobody wants to update the wiki. Everyone wants their work done.
+PromptQL turns that to its advantage: the person who hits missing context has the reason to fix it, right in the flow. Their correction becomes cited, scoped knowledge the next session can use.
+Context compounds from real work instead of decaying in a wiki nobody opens. Every task is a chance to teach the system.
+Wiki Contributions Per Day
+Real wiki-contribution stats from our own use of PromptQL, across a team of 70.
+Bootstraps shared context in 60 seconds
+Knowledge
+Skills
+Semantic layer
+10:00 AM
+Seed the wiki for AcmeCorp
+PromptQL
+10:01 AM
+On it — reading Slack, Google Docs, Snowflake, PostHog, Salesforce CRM.
+Reading from…
+Slack
+#acmecorp
+Google Docs
+Call transcripts
+Snowflake
+Consumption data
+PostHog
+Product analytics
+salesforce
+CRM
+7 wiki pages created
+Suggests context updates as people work
+Capture new context
+Link context
+Prevent context rot
+Capture ambiguity and conflicts
+Dana
+Pull Q1 revenue by region for the board deck.
+On it — assuming revenue =
+analytics.revenue
+Q1 revenue by region — 4 rows
+10:04 AM
+That table's stale — revenue moved to
+netsuite.revenue
+last quarter.
+10:06 AM
+Re-pulled from
+— updated.
+PromptQL wants to learn
+Revenue
+source is
+, not
+(stale since Q4 2025)
+Wikipedia-like operating model
+Easy for non-technical and technical users
+Citations to real work
+Revision history, audit trails & editorial controls
+Notifications on changes, page creations and deletions
+Wiki
+Wiki / Accounts / AcmeCorp
+AcmeCorp
+Following
+AcmeCorp is a strategic enterprise account with shared finance, product, and customer-success coverage. Revenue for board reporting is sourced from
+netsuite.arr_monthly
+rather than
+analytics.revenue_legacy
+Current renewal planning combines ARR health with churn signals from the Acme workspace, including inactive-user trends and recent risk signals surfaced in customer threads.
+Customer-facing pages can be shared directly with Acme collaborators, while internal playbooks and escalation notes stay scoped to PromptQL teams.
+Recent edits
+Human-reviewed
+confirmed revenue source as
+and marked
+stale
+2d ago
+Marcus
+added renewal-risk note tying Acme churn signals to expansion planning
+5d ago
+Priya
+updated customer-facing access notes for Acme collaborators
+2w ago
+Govern with scopes
+Easily handle external, confidential & personal use-cases
+Scopes hold end to end: retrieval, creation & update
+Proven with external users (eg: customers), finance & HR teams
+Granular view & edit control
+Bulk operations to make rapid changes
+Access control
+One shared wiki, with different connected neighborhoods visible to each scope.
+Customer: AcmeCorp
+Internal
+Personal: Sara
+Confidential: Finance
+The vibe shift
+We made AI a team sport.
+Fewer meetings. Fewer status updates. Faster decisions. The work & discussion about the work happen in the same place now — multiplayer AI threads.
+I am always in a flow state now
+I used to spend my day navigating tools and tabs. Grafana, Slack, AWS, Snowflake, GitHub, Linear—the list goes on. The work itself wasn't hard. The friction was the work between the work, and that friction constantly broke my flow state.
+Shahidh K Muhammed
+Director, Engineering
+I am more confident (and less overwhelmed)
+Whatever the task, my starting point is “New thread” in PromptQL. I’m not even exaggerating. PromptQL has fundamentally changed how I work.
+Lili Riahi
+Demand Generation Manager
+I don’t keep a TODO list anymore
+Not because there’s less to do. But because the unit of work isn’t a task waiting in line. It’s a thread already in motion. Before PromptQL, work was a queue. Notice something, add it to a list, file a ticket, wait, lose context, re-explain, wait again. Every step came with delay and drift.
+Anushrut Gupta
+Applied AI Lead
+Instant shared context for your team in 30 seconds
+Join r/PromptQL
+Download on the
+iOS App Store
+Download on
+Google Play
+Download for
+Mac (Apple Silicon)
+Windows
