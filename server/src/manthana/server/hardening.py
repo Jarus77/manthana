@@ -48,6 +48,8 @@ RATE_LIMITS: dict[tuple[str, str], int] = {
     # signup pages when they moved into React. They previously read
     # /ui/signup/create, which no longer exists — a rename that leaves a limit
     # pointing at a dead route removes the protection in total silence.
+    ("POST", "/ui/api/identities/google/link"): 10,
+    ("POST", "/ui/api/identities/slack/link"): 10,
     ("POST", "/ui/api/signup/create"): 5,
     ("POST", "/ui/api/signup/join"): 5,
     ("POST", "/ui/api/signup/mailbox"): 5,

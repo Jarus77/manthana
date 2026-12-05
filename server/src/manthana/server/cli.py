@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import os
 import secrets
+import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +20,8 @@ from manthana.schemas import encode_invite
 from sqlalchemy.engine import make_url
 from sqlmodel import Session
 
-from .auth import issue_team_token
+from . import signin
+from .auth import AuthError, issue_team_token, issue_user_session
 from .config import (
     HOSTED_MONTHLY_CAP_USD,
     OPENAI_COMPATIBLE,
@@ -27,7 +31,7 @@ from .config import (
 from .db import create_db_engine
 from .directory import activate_foundation as activate_store
 from .directory import foundation_phase
-from .identity import InvalidLegacyIdentities
+from .identity import IdentityKey, InvalidLegacyIdentities, provision_named_seat
 from .migrations.runner import SchemaMismatch, require_head_connection
 from .migrations.runner import migrate as migrate_engine
 from .store import ServerStore
@@ -131,6 +135,65 @@ def _open_server_store(config: ServerConfig) -> ServerStore:
             "and run manthana-server migrate with the same settings.", err=True,
         )
         raise typer.Exit(code=1) from None
+
+
+@contextmanager
+def _operator_database(data: str) -> Iterator[tuple[ServerConfig, Session]]:
+    directory = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
+    configured = (os.environ.get("MANTHANA_SERVER_JWT_SECRET"),
+                  os.environ.get("MANTHANA_SERVER_ADMIN_TOKEN"))
+    if all(configured):
+        config = ServerConfig.from_env()
+    elif any(configured):
+        raise typer.BadParameter("Set both server secrets or use the server's data directory")
+    else:
+        try:
+            with (directory / "server-secrets.toml").open("rb") as f:
+                secrets_config = tomllib.load(f)["secrets"]
+            config = ServerConfig(jwt_secret=secrets_config["jwt_secret"],
+                                  admin_token=secrets_config["admin_token"],
+                                  db_url=_configured_db_url(directory), object_store="memory")
+        except (OSError, KeyError, ValueError, TypeError):
+            raise typer.BadParameter("Existing server secrets required in --data") from None
+    store = _open_server_store(config)
+    try:
+        with store.transaction() as db:
+            yield config, db
+    except (AuthError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    finally:
+        store.engine.dispose()
+
+
+@app.command()
+def approve_founder(
+    org: Annotated[str, typer.Option("--org")],
+    provider: Annotated[str, typer.Option("--provider")],
+    issuer: Annotated[str, typer.Option("--issuer")],
+    subject: Annotated[str, typer.Option("--subject")],
+    data: Annotated[str, typer.Option("--data")] = "",
+    claim_id: Annotated[str | None, typer.Option("--claim-id")] = None,
+) -> None:
+    """Approve an independently verified pending founder request for 15 minutes."""
+    with _operator_database(data) as (config, db):
+        result = signin.approve_founder(db, config, org, IdentityKey(provider, issuer, subject),
+                                        claim_id)
+    typer.echo(result)
+
+
+@app.command()
+def user_token(
+    org: Annotated[str, typer.Option("--org")],
+    user_id: Annotated[str, typer.Option("--user-id")],
+    role: Annotated[str, typer.Option("--role")],
+    data: Annotated[str, typer.Option("--data")] = "",
+) -> None:
+    """Provision a named project seat and print its login credential."""
+    with _operator_database(data) as (config, db):
+        provision_named_seat(db, org, user_id, role)
+        token = issue_user_session(config.jwt_secret, user_id=user_id, org_id=org, role=role,
+                                   expires_days=config.session_days)
+    typer.echo(token)
 
 
 def _tailscale_public_url(port: int) -> str | None:

@@ -719,6 +719,13 @@ class ServerStore:
             return hashlib.sha256(b"\xffuser-session:" + sid.encode("ascii")).hexdigest()
         return cls.token_fingerprint(token)
 
+    @classmethod
+    def lock_credential(cls, db: DBSession, token: str) -> None:
+        """Order enrollment and revocation even when neither has a row yet."""
+        if db.connection().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(5134, hashtext(:key))"),
+                       {"key": cls._revocation_key(token)})
+
     def revoke_token(
         self,
         token: str,
@@ -734,7 +741,8 @@ class ServerStore:
         """Blocklist a named session or an individual credential. For unverified
         input from the admin API, revoke only the exact supplied bytes."""
         fp = self.token_fingerprint(token) if exact_only else self._revocation_key(token)
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
+            self.lock_credential(db, token)
             db.merge(
                 RevokedTokenRow(
                     token_hash=fp,
@@ -747,7 +755,6 @@ class ServerStore:
                     expires_at=expires_at,
                 )
             )
-            db.commit()
         return fp
 
     def is_token_revoked(self, token: str, *, db: DBSession | None = None) -> bool:

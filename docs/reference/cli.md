@@ -300,7 +300,7 @@ failure.
 ## Provisioning (self-hosted)
 
 These read the server's own database directly, so run them on the server host.
-`enroll`, `invites`, `init`, `doctor`, and `serve` all fall back to the persisted
+`enroll`, `invites`, `init`, `doctor`, `approve-founder`, `user-token`, and `serve` all fall back to the persisted
 secrets in `--data`; the rest require the `MANTHANA_SERVER_*` env vars to be set.
 
 ### `manthana-server enroll <ORG_ID> <TEAM_ID> --server-url <url>`
@@ -320,6 +320,30 @@ code, which is why an invite is safe to put in Slack and a token is not.
 | `--data <dir>` | `~/.manthana-server` | Data dir |
 
 You must pass exactly one of `--open` or `--emails`.
+
+### `manthana-server approve-founder --org ORG --provider P --issuer I --subject SUB [--data DIR]`
+
+A founder signs in with the original project token at `/login`, opens `/ui/identities`,
+and chooses Google or Slack. If that provider account already holds a founder seat in
+the project, the callback signs them into it. Otherwise the pending screen shows the
+project, verified provider, issuer, subject and a nonsecret claim ID.
+
+Independently verify the person's identity and founder entitlement through your usual
+operator channel. Match all four fields and pass `--claim-id ID` to select the exact
+request. The command prints the approved claim ID. Within 15 minutes, the founder
+continues with the same provider and original credential to complete enrollment.
+Each original credential can complete enrollment once.
+
+A named member can also open `/ui/identities` within 10 minutes of signing in with an
+existing provider and choose a second provider. Both sign-ins then open the same account.
+
+### `manthana-server user-token --org ORG --user-id UID --role ROLE [--data DIR]`
+
+On an active self-host, choose a durable ID for the person and an existing project.
+The command creates or updates that person's project seat and prints a secret login
+token. Roles are `engineer` and `founder`. Reuse the same UID when issuing another
+token for the same person. Deliver the token privately for use at `/login`. Its
+lifetime follows the server session setting. This flow works offline.
 
 ### `manthana-server invites <ORG_ID> [--data <dir>]`
 

@@ -8,6 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 import secrets
@@ -18,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy import update
 from sqlmodel import Session, col
 
@@ -33,6 +34,7 @@ from .auth import (
     issue_oauth_state,
     issue_pending_signup,
     issue_user_session,
+    sign_auth_reference,
     verify_oauth_state,
     verify_pending_signup,
     verify_user_session,
@@ -54,6 +56,7 @@ STATE_COOKIE = "manthana_oauth_state"
 BROWSER_COOKIE = "manthana_signup_browser"
 PENDING_COOKIE = "manthana_signup_pending"
 MAILBOX_COOKIE = "manthana_signup_mailbox"
+RECENT_COOKIE = "manthana_recent_provider"
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -377,8 +380,14 @@ def redeem_invite_join(
 
 def named_cookie(
     config: ServerConfig, response: Response, session: ActiveSession, *,
-    expires_at: int | None = None, session_id: str | None = None,
+    expires_at: int | None = None, session_id: str | None = None, verified_at: int | None = None,
 ) -> Response:
+    session_id = session_id or secrets.token_urlsafe(24)
+    if verified_at:
+        expires = verified_at + 600
+        proof = sign_auth_reference(config.jwt_secret, "recent_provider", session_id, expires)
+        response.set_cookie(RECENT_COOKIE, proof, httponly=True, samesite="lax", path="/ui",
+                            secure=config.cookie_secure, max_age=600)
     return set_session_cookie(config, response, issue_user_session(
         config.jwt_secret, user_id=session.user_id, org_id=session.org_id,
         role=session.role, expires_days=config.session_days, expires_at=expires_at,
@@ -478,11 +487,75 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
         )
         return resp
 
+    def link_screen(message: str = "") -> Response:
+        buttons = "".join(
+            f'<button data-provider="{p}">Continue with {p.title()}</button>'
+            for p in config.signin_providers
+        )
+        return HTMLResponse(
+            "<!doctype html><title>Link a sign-in provider</title>"
+            "<h1>Link a sign-in provider</h1>" + message + buttons +
+            """<p role="status"></p><script>
+            document.querySelectorAll('button').forEach(button => {
+              button.onclick = async () => {
+                const provider = button.dataset.provider;
+                const response = await fetch('/ui/api/identities/' + provider + '/link', {
+                  method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}'
+                });
+                const result = await response.json();
+                if (response.ok) location.assign(result.url);
+                else document.querySelector('[role=status]').textContent = result.detail;
+              };
+            });
+            </script>""", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @app.get("/ui/identities")
+    def identities() -> Response:
+        return link_screen("<p>Sign in with your current account or original founder token, "
+                           "then choose the provider to link.</p>")
+
     def register(provider: str) -> None:
         path = f"/ui/auth/{provider}"
         client_id = config.google_client_id if provider == "google" else config.slack_client_id
         auth_url = (GOOGLE_AUTH_URL if provider == "google"
                     else "https://slack.com/openid/connect/authorize")
+
+        def authorization(token: str, browser: str, nonce: str, uri: str, *,
+                          linking: bool = False) -> Response:
+            params = {
+                "client_id": client_id,
+                "redirect_uri": uri, "response_type": "code", "scope": "openid email profile",
+                "state": token, "nonce": nonce,
+            }
+            if provider == "google":
+                params["prompt"] = "select_account"
+            url = f"{auth_url}?{urllib.parse.urlencode(params)}"
+            resp = JSONResponse({"url": url}) if linking else _to(url)
+            resp.set_cookie(STATE_COOKIE, browser, httponly=True, samesite="lax", path="/ui",
+                            secure=config.cookie_secure, max_age=600)
+            return resp
+
+        def current_actor(db: Session, request: Request) -> signin.LinkActor:
+            try:
+                return signin.link_actor(db, store, config, request.cookies.get(COOKIE, ""),
+                                         request.cookies.get(RECENT_COOKIE, ""))
+            except signin.LinkConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except AuthError as exc:
+                raise HTTPException(401, "Sign in again with your current provider or "
+                                    "original founder credential.") from exc
+
+        @app.post(f"/ui/api/identities/{provider}/link", name=f"{provider}_link")
+        def link(request: Request) -> Response:
+            public = urllib.parse.urlsplit(config.public_url)
+            if request.headers.get("origin") != f"{public.scheme}://{public.netloc}":
+                raise HTTPException(403, "Same-origin request required")
+            with store.transaction() as db:
+                actor = current_actor(db, request)
+                proof = signin.issue_state(db, config, provider, "link", intended_uid=actor.binding)
+            return authorization(proof.token, "link." + proof.browser_cookie, proof.nonce,
+                                 proof.redirect_uri, linking=True)
 
         @app.get(path, name=f"{provider}_start")
         def start(invite: str = Query(default="")) -> Response:
@@ -498,23 +571,15 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                     proof = signin.issue_state(db, config, provider, "signin", invite=invite)
                     token, browser, nonce = proof.token, proof.browser_cookie, proof.nonce
                     uri = proof.redirect_uri
-            params = {
-                "client_id": client_id,
-                "redirect_uri": uri, "response_type": "code", "scope": "openid email profile",
-                "state": token, "nonce": nonce,
-            }
-            if provider == "google":
-                params["prompt"] = "select_account"
-            resp = _to(f"{auth_url}?{urllib.parse.urlencode(params)}")
-            resp.set_cookie(STATE_COOKIE, browser, httponly=True, samesite="lax", path="/ui",
-                            secure=config.cookie_secure, max_age=600)
-            return resp
+            return authorization(token, browser, nonce, uri)
 
         @app.get(f"{path}/callback", name=f"{provider}_callback")
         def callback(
             request: Request, code: str = "", state: str = "", error: str = "",
         ) -> Response:
             browser = request.cookies.get(STATE_COOKIE, "")
+            linking = browser.startswith("link.")
+            intended = None
             with store.transaction() as db:
                 legacy = foundation_phase(db) == "legacy"
                 if legacy and provider != "google":
@@ -528,9 +593,12 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                         invite = verify_oauth_state(config.jwt_secret, state).invite
                         nonce, uri = "", redirect_uri
                     else:
+                        if linking:
+                            intended = current_actor(db, request)
                         callback_state = signin.consume_state(
-                            db, config, state, browser_cookie=browser, provider=provider,
-                            operation="signin",
+                            db, config, state, browser_cookie=browser.removeprefix("link."),
+                            provider=provider, operation="link" if linking else "signin",
+                            intended_uid=intended.binding if intended else None,
                         )
                         nonce, uri = callback_state.nonce, callback_state.redirect_uri
                         invite = callback_state.invite or ""
@@ -554,6 +622,34 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
             except AuthError:
                 return _fail(provider)
             profile = replace(profile, email=profile.email.strip().lower())
+            if intended is not None:
+                with store.transaction() as db:
+                    actor = current_actor(db, request)
+                    if actor != intended or profile.key.provider != provider:
+                        raise HTTPException(401, "Sign-in proof changed")
+                    try:
+                        outcome = signin.finish_link(db, config, actor, profile)
+                    except signin.LinkConflict as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                    except AuthError as exc:
+                        raise HTTPException(401, "Claim expired") from exc
+                    if isinstance(outcome, signin.PendingFounder):
+                        key = profile.key
+                        resp = link_screen(
+                            "<h2>Founder approval pending</h2><p>Give your operator these "
+                            "details through your usual verification channel.</p><dl>" +
+                            "".join(f"<dt>{label}</dt><dd>{html.escape(value)}</dd>"
+                                    for label, value in (("Project", actor.org_id),
+                                      ("Provider", key.provider), ("Issuer", key.issuer),
+                                      ("Subject", key.subject), ("Claim ID", outcome.claim_id))) +
+                            "</dl><p>Once approved, continue with the same provider.</p>"
+                        )
+                    else:
+                        resp = _to(landing_path(outcome.role))
+                        if actor.uid is None:
+                            named_cookie(config, resp, outcome, verified_at=profile.verified_at)
+                    resp.delete_cookie(STATE_COOKIE, path="/ui")
+                    return resp
             try:
                 with store.transaction() as db:
                     cookie = request.cookies.get(COOKIE, "")
@@ -574,7 +670,8 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                     elif isinstance(result, ActiveSession):
                         if result.role == "founder":
                             confirm_founder_domain(db, profile, result.org_id)
-                        resp = named_cookie(config, _to(landing_path(result.role)), result)
+                        resp = named_cookie(config, _to(landing_path(result.role)), result,
+                                            verified_at=profile.verified_at)
                     else:
                         pending = signin.issue_pending(db, config, result.profile, browser)
                         resp = signup_proof_cookies(config, _to(CLIENT_CHOOSE), browser, pending)

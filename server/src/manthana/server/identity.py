@@ -5,6 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -14,7 +15,7 @@ from sqlmodel import Session, col, select
 
 from .directory import foundation_phase
 from .migrations.runner import SchemaMismatch, target_schema
-from .tables import LinkedIdentityRow, UserRow
+from .tables import LinkedIdentityRow, OrgRow, UserRow
 
 GOOGLE_ISSUER = "https://accounts.google.com"
 ROLES = ("engineer", "founder")
@@ -62,8 +63,17 @@ def _require_active(db: Session) -> None:
         raise ValueError("Human account writes require active foundation")
 
 
+def lock_identity(db: Session, key: IdentityKey) -> None:
+    """Serialize binding changes and first sign-ins, including when the key is absent."""
+    if db.connection().dialect.name == "postgresql":
+        subject = key.subject if key.provider == "google" else json.dumps(asdict(key))
+        db.execute(text("SELECT pg_catalog.pg_advisory_xact_lock(5133, hashtext(:key))"),
+                   {"key": subject})
+
+
 def attach_identity(db: Session, user_id: str, key: IdentityKey) -> None:
     _require_active(db)
+    lock_identity(db, key)
     db.execute(
         text(
             "INSERT INTO linked_identities (provider,issuer,subject,user_id) "
@@ -94,17 +104,26 @@ def set_membership(db: Session, org_id: str, user_id: str, role: str) -> None:
     _membership(db, org_id, user_id, role, update_role=True)
 
 
+def provision_named_seat(db: Session, org_id: str, uid: str, role: str) -> None:
+    """Only the local operator may assign a UID and role without provider proof."""
+    _require_active(db)
+    if not uid.strip() or uid != uid.strip() or role not in ROLES:
+        raise ValueError("Provide a user ID and a founder or engineer role")
+    if db.get(OrgRow, org_id, with_for_update=True) is None:
+        raise ValueError("Unknown project")
+    db.execute(text("INSERT INTO users (id,email,created_at) VALUES (:uid,'',:now) "
+                    "ON CONFLICT (id) DO NOTHING"),
+               {"uid": uid, "now": datetime.now(UTC).isoformat()})
+    db.get_one(UserRow, uid, with_for_update=True)
+    set_membership(db, org_id, uid, role)
+
+
 def register_google(
     db: Session, identity_id: str, org_id: str, role: str, email: str, display_name: str | None
 ) -> None:
     """Create a binding only for a verified subject. Existing memberships retain their role."""
     key = google_key(identity_id)
-    if db.connection().dialect.name == "postgresql":
-        # Serialize concurrent first registration even when there is no user row yet.
-        db.execute(
-            text("SELECT pg_catalog.pg_advisory_xact_lock(5133, hashtext(:subject))"),
-            {"subject": key.subject},
-        )
+    lock_identity(db, key)
     uid = find_user(db, key, for_update=True)
     if uid is None:
         uid = str(uuid4())

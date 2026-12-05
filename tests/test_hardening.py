@@ -90,6 +90,7 @@ def test_every_rate_limited_path_actually_exists() -> None:
         for method in getattr(route, "methods", set())
     }
     for provider in ("google", "slack"):
+        assert RATE_LIMITS["POST", f"/ui/api/identities/{provider}/link"] == 10
         for suffix in ("", "/callback"):
             assert RATE_LIMITS["GET", f"/ui/auth/{provider}{suffix}"] == 20
     missing = sorted(k for k in RATE_LIMITS if k not in mounted)

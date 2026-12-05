@@ -170,7 +170,7 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                     if not isinstance(session, ActiveSession):
                         raise AuthError("Invalid invitation")
                     resp = named_cookie(config, JSONResponse({"next": landing_path(session.role)}),
-                                        session)
+                                        session, verified_at=profile.verified_at)
                 else:
                     token = signin.issue_pending(db, config, profile, browser)
                     resp = signup_proof_cookies(config, JSONResponse({"next": "/signup/choose"}),
@@ -209,7 +209,7 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                 session = signin.grant_pending(db, p, org_id, role)
             except AuthError as exc:
                 raise HTTPException(409, "Sign in again") from exc
-            return named_cookie(config, resp, session)
+            return named_cookie(config, resp, session, verified_at=p.verified_at)
 
     @app.post(f"{API}/create")
     def create(body: CreateOrgBody, request: Request) -> Response:
@@ -289,10 +289,12 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
         ``session_days``, while this one is created knowingly and can be killed with
         ``manthana-server revoke-token``.
         """
-        sess = session_for(config, manthana_admin, store)
-        if sess is None or sess.is_engineer or sess.org_id is None:
-            raise HTTPException(status_code=401, detail="founders only")
-        token = issue_founder_token(config.jwt_secret, org_id=sess.org_id, expires_days=365)
+        with store.transaction() as db:
+            sess = session_for(config, manthana_admin, store, db=db)
+            if (sess is None or sess.is_engineer or sess.org_id is None
+                    or (foundation_phase(db) == "active" and sess.user_id is None)):
+                raise HTTPException(status_code=401, detail="founder sign-in required")
+            token = issue_founder_token(config.jwt_secret, org_id=sess.org_id, expires_days=365)
         _log.info("api token minted for org=%s", sess.org_id)
         return {"token": token}
 

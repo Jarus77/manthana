@@ -11,7 +11,7 @@ import secrets
 import smtplib
 import ssl
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from email.errors import MessageError
 from email.headerregistry import Address
@@ -21,7 +21,8 @@ from uuid import uuid4
 
 import httpx
 import jwt
-from sqlalchemy import delete, select, text, update
+from jwt.utils import base64url_encode
+from sqlalchemy import delete, select, update
 from sqlmodel import Session, col
 
 from .auth import (
@@ -30,10 +31,20 @@ from .auth import (
     google_controls_mailbox,
     sign_auth_reference,
     verify_auth_reference,
+    verify_founder_token,
+    verify_user_session,
 )
 from .config import ServerConfig
 from .directory import foundation_phase
-from .identity import GOOGLE_ISSUER, ROLES, IdentityKey, attach_identity, find_user, set_membership
+from .identity import (
+    GOOGLE_ISSUER,
+    ROLES,
+    IdentityKey,
+    attach_identity,
+    find_user,
+    lock_identity,
+    set_membership,
+)
 from .store import ServerStore
 from .tables import AuthStateRow, OrgRow, ProjectMembershipRow, UserRow
 
@@ -73,6 +84,7 @@ class VerifiedIdentity:
     hosted_domain: str | None = None
     slack_email_verified_at: int | None = None
     mailbox_checked_at: int | None = None
+    verified_at: int = field(default_factory=lambda: int(time.time()), compare=False)
 
     @property
     def mailbox_verified(self) -> bool:
@@ -358,6 +370,7 @@ def _stored_profile(details: dict[str, Any]) -> VerifiedIdentity:
         hosted_domain=details.get("hosted_domain"),
         slack_email_verified_at=details.get("slack_email_verified_at"),
         mailbox_checked_at=details.get("mailbox_checked_at"),
+        verified_at=details.get("verified_at", 0),
     )
 
 
@@ -440,12 +453,7 @@ def project_choices(db: Session, user_id: str) -> list[dict[str, str]]:
 
 def _profile_user(db: Session, profile: VerifiedIdentity, *, create: bool) -> UserRow | None:
     """Serialize first registrations even when there is no user row yet to lock."""
-    if db.connection().dialect.name == "postgresql":
-        key = profile.key
-        # Share the lock with register_google, including standalone store callers.
-        subject = key.subject if key.provider == "google" else json.dumps(asdict(key))
-        db.execute(text("SELECT pg_catalog.pg_advisory_xact_lock(5133, hashtext(:key))"),
-                   {"key": subject})
+    lock_identity(db, profile.key)
     uid = find_user(db, profile.key, for_update=True)
     user = db.get(UserRow, uid) if uid else None
     if user is None:
@@ -542,3 +550,135 @@ def consume_legacy_claim(
         db, config, "legacy_claim", token, _binding(org_id, key.provider, key.issuer, key.subject)
     )
     return details["role"]
+
+
+class LinkConflict(AuthError):
+    """A provider binding or legacy credential already has an owner."""
+
+
+@dataclass(frozen=True)
+class LinkActor:
+    org_id: str
+    binding: str
+    uid: str | None = None
+    credential_expiry: int = 0
+
+
+def link_actor(
+    db: Session, store: ServerStore, config: ServerConfig, token: str, recent_proof: str,
+) -> LinkActor:
+    """Re-resolve the original credential before both the provider hop and the write."""
+    _active(db)
+    store.lock_credential(db, token)
+    if not token or store.is_token_revoked(token, db=db):
+        raise AuthError("Sign-in required")
+    try:
+        session = verify_user_session(config.jwt_secret, token)
+    except AuthError:
+        session = None
+    if session is None:
+        founder = verify_founder_token(config.jwt_secret, token)
+        # PyJWT has verified the signed bytes. Only accept the serialized signature
+        # our issuer uses, so a credential always has a single blocklist/receipt hash.
+        verified = jwt.decode_complete(token, options={"verify_signature": False})
+        signature = base64url_encode(verified["signature"]).decode("ascii")
+        if signature != token.rpartition(".")[2] or verified["payload"].get("sub") != "founder":
+            raise AuthError("Original founder credential required")
+        if db.get(OrgRow, founder.org_id, with_for_update=True) is None:
+            raise AuthError("Unknown project")
+        fingerprint = store.token_fingerprint(token)
+        if db.get(AuthStateRow, "founder:" + fingerprint) is not None:
+            raise LinkConflict("Founder credential already claimed")
+        return LinkActor(founder.org_id, fingerprint, credential_expiry=verified["payload"]["exp"])
+
+    sid = verify_auth_reference(config.jwt_secret, "recent_provider", recent_proof)
+    if sid != session.session_id:
+        raise AuthError("Recent provider sign-in required")
+    if db.get(OrgRow, session.org_id, with_for_update=True) is None:
+        raise AuthError("Unknown project")
+    if db.get(ProjectMembershipRow, (session.org_id, session.user_id),
+              with_for_update=True) is None:
+        raise AuthError("Current membership required")
+    binding = _binding(session.user_id, session.org_id, sid)
+    return LinkActor(session.org_id, binding, session.user_id)
+
+
+def _request_binding(org: str, key: IdentityKey) -> str:
+    return _binding("founder request", org, key.provider, key.issuer, key.subject)
+
+
+def approve_founder(db: Session, config: ServerConfig, org: str, key: IdentityKey,
+                    claim_id: str | None) -> str:
+    _active(db)
+    if db.get(OrgRow, org, with_for_update=True) is None:
+        raise AuthError("Unknown project")
+    stmt = select(AuthStateRow).where(
+        col(AuthStateRow.org_id) == org, col(AuthStateRow.binding) == _request_binding(org, key),
+        col(AuthStateRow.expires_at) > int(time.time()), col(AuthStateRow.consumed).is_(False),
+    )
+    if claim_id:
+        stmt = stmt.where(col(AuthStateRow.id) == claim_id)
+    pending = db.execute(stmt.limit(2)).scalars().all()
+    if len(pending) != 1:
+        raise AuthError("Select one live request with its claim ID and exact provider key")
+    row = pending[0]
+    if row.details.get("approval"):
+        raise AuthError("Request already approved")
+    approval = issue_legacy_claim(db, config, org, key, "founder")
+    row.details = {**row.details, "approval": approval}
+    row.expires_at = int(time.time()) + 900
+    return row.id
+
+
+@dataclass(frozen=True)
+class PendingFounder:
+    claim_id: str
+
+
+def finish_link(
+    db: Session, config: ServerConfig, actor: LinkActor, profile: VerifiedIdentity,
+) -> ActiveSession | PendingFounder:
+    key = profile.key
+    if actor.uid is not None:
+        try:
+            attach_identity(db, actor.uid, key)
+        except ValueError as exc:
+            raise LinkConflict("Provider identity already linked") from exc
+        membership = db.get_one(ProjectMembershipRow, (actor.org_id, actor.uid))
+        return ActiveSession(actor.uid, actor.org_id, membership.role)
+
+    uid = find_user(db, key, for_update=True)
+    member = (db.get(ProjectMembershipRow, (actor.org_id, uid), with_for_update=True)
+              if uid else None)
+    now = int(time.time())
+    binding = _request_binding(actor.org_id, key)
+    # The org row is locked by link_actor. Keep separate requests for distinct credentials.
+    request = db.execute(select(AuthStateRow).where(
+        col(AuthStateRow.org_id) == actor.org_id, col(AuthStateRow.binding) == binding,
+        col(AuthStateRow.consumed).is_(False), col(AuthStateRow.expires_at) > now,
+        col(AuthStateRow.details)["fingerprint"].as_string() == actor.binding,
+    )).scalar_one_or_none()
+    approval = request.details.get("approval") if request else None
+    if approval:
+        if consume_legacy_claim(db, config, approval, actor.org_id, key) != "founder":
+            raise AuthError("Founder approval required")
+    elif member is None or member.role != "founder":
+        if request is None:
+            request_id = _issue(db, config, "founder_request", 900, binding,
+                                {"fingerprint": actor.binding}, org_id=actor.org_id)
+            return PendingFounder(verify_auth_reference(config.jwt_secret, "founder_request",
+                                                        request_id))
+        return PendingFounder(request.id)
+    if request:
+        request.consumed = True
+    if uid is None:
+        user = _profile_user(db, profile, create=True)
+        assert user is not None
+        uid = user.id
+    if member is None or member.role != "founder":
+        set_membership(db, actor.org_id, uid, "founder")
+    # Retain the receipt for the original credential's entire usable lifetime.
+    db.add(AuthStateRow(id="founder:" + actor.binding, binding=actor.binding, consumed=True,
+                        expires_at=actor.credential_expiry, details={"uid": uid},
+                        org_id=actor.org_id))
+    return ActiveSession(uid, actor.org_id, "founder")
