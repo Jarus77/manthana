@@ -12,11 +12,12 @@ import pytest
 from manthana.server import ServerConfig, ServerStore
 from manthana.server.auth import issue_user_session
 from manthana.server.db import create_db_engine
+from manthana.server.directory import activate_foundation
 from manthana.server.identity import provision_named_seat
 from manthana.server.jobs import LeaseLost, latest_mine, lookup_active_mine, open_queue
 from manthana.server.migrations.runner import migrate, require_head
 from manthana.server.permissions import resolve_principal
-from manthana.server.tables import OrgRow
+from manthana.server.tables import JobRow, OrgRow
 from sqlalchemy import event, inspect, text
 from sqlalchemy.exc import OperationalError
 
@@ -259,10 +260,23 @@ def test_expired_final_attempt_does_not_starve_next_job(head_store):
 def test_legacy_phase_disables_queue(legacy_db):
     migrate(legacy_db)
     require_head(legacy_db)
+    store = ServerStore(legacy_db)
     queue = open_queue(legacy_db)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="requires an active foundation"):
         queue.enqueue(None, "sweep", "key", {})
+
+    job_id = "due-before-activation"
+    with store.transaction() as db:
+        db.add(JobRow(id=job_id, org_id=None, scope="system", kind="sweep", key="seeded",
+                      payload={}, state="queued", created_at=0, available_at=0, attempts=0))
     assert queue.claim("worker") is None
+    with store.transaction() as db:
+        row = db.get(JobRow, job_id)
+        assert row and row.state == "queued" and row.attempts == 0
+
+    activate_foundation(store)
+    lease = queue.claim("worker")
+    assert lease and lease.id == job_id and lease.attempt == 1
 
 
 def test_schedule_due_atomic_and_monotone(head_store):
