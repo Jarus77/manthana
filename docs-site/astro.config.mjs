@@ -24,9 +24,9 @@ export default defineConfig({
   build: { format: 'directory' },
   integrations: [
     starlight({
-      title: 'Manthana docs',
+      title: 'Manthana',
       description:
-        'Manthana turns the AI coding sessions your team is already having into a shared, searchable org wiki — without anyone writing documentation, and without anyone being surveilled.',
+        'A searchable team wiki built from released Claude Code and Codex sessions.',
       tagline: 'The wiki your team never had to write',
       customCss: ['./src/styles/codex.css'],
       // Expressive Code ships a light AND a dark syntax theme by default and
@@ -49,6 +49,9 @@ export default defineConfig({
         },
       },
       components: {
+        Header: './src/components/PublicHeader.astro',
+        Hero: './src/components/PublicHero.astro',
+        Footer: './src/components/PublicFooter.astro',
         // Light only, deliberately: no toggle, no prefers-color-scheme.
         ThemeProvider: './src/components/LightThemeProvider.astro',
         ThemeSelect: './src/components/Empty.astro',
@@ -67,6 +70,15 @@ export default defineConfig({
       lastUpdated: false,
       credits: false,
       sidebar: [
+        { label: 'Documentation home', link: '/docs/' },
+        { label: 'Explore Manthana', items: [
+          { label: 'Product', link: '/product/' },
+          { label: 'Team wiki', link: '/team-wiki/' },
+          { label: 'Sources', link: '/sources/' },
+          { label: 'Security', link: '/security/' },
+          { label: 'Open source', link: '/open-source/' },
+          { label: 'Roadmap', link: '/roadmap/' },
+        ], collapsed: true },
         {
           label: 'Founders & admins',
           items: [

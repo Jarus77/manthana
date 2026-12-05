@@ -51,8 +51,8 @@ const PAGES = {
   // the server keep resolving, but they get no sidebar entry (see astro.config).
   'deploy.md': '/deploy/',
   'onboarding.md': '/onboarding/',
-  // The index becomes the hand-built landing page, not a markdown dump.
-  'README.md': '/',
+  // The authored docs hub owns the documentation index.
+  'README.md': '/docs/',
 };
 
 /** Descriptions that read better than the first paragraph of the page. */
@@ -143,8 +143,8 @@ function main() {
   let count = 0;
   const linkReport = [];
 
-  for (const [file, route] of Object.entries(PAGES)) {
-    if (route === '/') continue; // the landing page is built from src/home
+  for (const file of Object.keys(PAGES)) {
+    if (file === 'README.md') continue; // authored in src/home/docs.mdx
     const src = path.join(DOCS, file);
     const raw = fs.readFileSync(src, 'utf8');
     const { title, body } = deriveTitle(raw, file);

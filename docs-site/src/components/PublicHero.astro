@@ -1,0 +1,26 @@
+---
+import Search from '@astrojs/starlight/components/Search.astro';
+const { title, hero } = Astro.locals.starlightRoute.entry.data;
+const home = Astro.url.pathname === '/';
+---
+<div class:list={['public-hero', { 'cover': home }]}>
+  <div class="lead-copy">
+    <p class="folio">{home ? 'Team wiki' : title}<span aria-hidden="true"> / </span>v0.7.9</p>
+    <h1 id="_top" tabindex="-1" data-page-title>{hero?.title || title}</h1>
+    <p class="standfirst">{hero?.tagline}</p>
+    {home && <div class="lead-actions">
+      <a class="pilot-button" href="https://api.latentspaces.in/">Try the hosted pilot</a>
+      <a href="/team-wiki/#example">See a wiki example <span aria-hidden="true">→</span></a>
+    </div>}
+    {(Astro.url.pathname === '/docs/' || Astro.locals.starlightRoute.entry.id === '404') && <Search />}
+  </div>
+  {home && <figure class="sample-sheet">
+    <figcaption class="sheet-tab">Example project · Checkout</figcaption>
+    <div class="sheet-content">
+      <p class="folio">Illustrative article</p>
+      <h2>Why does checkout reuse the same payment key?</h2>
+      <p>A request can time out after the payment has gone through. Checkout keeps the original key when it retries, so the provider can recognize the charge. <sup><a id="home-citation" href="/team-wiki/#evidence" aria-label="Source 1, retry after a timeout">[1]</a></sup></p>
+    </div>
+    <a class="source-strip" href="/team-wiki/#evidence"><span class="source-number">[1]</span><span><strong>Retry after a timeout</strong><small>Supporting session digest</small></span><span aria-hidden="true">↗</span></a>
+  </figure>}
+</div>

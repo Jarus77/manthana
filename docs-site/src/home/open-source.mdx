@@ -1,0 +1,29 @@
+---
+title: Open source
+description: Choose the hosted pilot, a self-hosted organization server or a personal wiki. Compare storage, model settings and component licenses.
+template: splash
+hero:
+  title: Run the wiki where your team works.
+  tagline: Use the hosted pilot or run the organization server on infrastructure you manage. Engineers connect to the server address in their invite.
+---
+
+## Choose a deployment
+
+| Path | What to prepare |
+| --- | --- |
+| [Hosted pilot](https://api.latentspaces.in/) | Sign in, create your organization and issue an invite. The pilot enables wiki processing. |
+| [Tailnet pilot](/self-hosting/#path-a--tailscale) | Join the same Tailscale network with MagicDNS and HTTPS enabled. The basic server stores digests in SQLite and raw turns in memory. In-memory turns disappear on restart. |
+| [Durable team server](/self-hosting/) | The Compose stack includes Postgres, an S3-compatible object store, the server and the wiki client. The guide also covers Caddy and Kubernetes. |
+| [Solo wiki](/solo/) | Run `manthana solo` on an unconnected laptop. Capture and compaction run locally. For questions, Manthana can use your signed-in coding CLI. |
+
+## Issue the first invite
+
+Start the server behind HTTPS, enroll a team and give the setup line to an engineer. A fresh self-host receives released digests. To generate wiki articles, configure a model provider, enable enrichment, consolidation and project overviews, and set the budget. [Configure the server →](/reference/environment/)
+
+[Read the self-hosting guide](/self-hosting/) · [Try the hosted pilot](https://api.latentspaces.in/)
+
+## Read the code you run
+
+The organization server uses [AGPL-3.0-or-later](https://github.com/Jarus77/manthana/blob/main/LICENSES/AGPL-3.0.txt). The laptop agent, collectors, schemas, shared skills and web client use [Apache-2.0](https://github.com/Jarus77/manthana/blob/main/LICENSES/Apache-2.0.txt). The repository includes the [component license map](https://github.com/Jarus77/manthana/blob/main/LICENSE) and [third-party notices](https://github.com/Jarus77/manthana/blob/main/NOTICE).
+
+[Star on GitHub](https://github.com/Jarus77/manthana) · [Browse releases](https://github.com/Jarus77/manthana/releases)

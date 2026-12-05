@@ -1,0 +1,25 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+import DocsHeader from '@astrojs/starlight/components/Header.astro';
+const links = [
+  ['Product', '/product/'], ['Team wiki', '/team-wiki/'], ['Security', '/security/'],
+  ['Open source', '/open-source/'], ['Docs', '/docs/'],
+];
+const current = Astro.url.pathname;
+---
+{Astro.locals.starlightRoute.entry.data.template !== 'splash' ? <DocsHeader /> : (
+  <div class="public-bar">
+    <a class="brandmark" href="/" aria-label="Manthana home"><img src="/favicon.svg" width="28" height="28" alt="" />Manthana</a>
+    <nav class="wide-nav" aria-label="Main navigation">
+      {links.map(([name, href]) => <a {href} aria-current={current === href ? 'page' : undefined}>{name}</a>)}
+      <a href="https://github.com/Jarus77/manthana" aria-label="Manthana on GitHub"><Icon name="github" size="1.12rem" /></a>
+    </nav>
+    <details class="small-nav">
+      <summary>Menu</summary>
+      <nav aria-label="Main navigation">
+        {[...links, ['Sources', '/sources/'], ['Roadmap', '/roadmap/'], ['GitHub', 'https://github.com/Jarus77/manthana']].map(([name, href]) => <a {href} aria-current={current === href ? 'page' : undefined}>{name}</a>)}
+      </nav>
+    </details>
+    <a class="pilot-button" href="https://api.latentspaces.in/">Try the hosted pilot</a>
+  </div>
+)}
