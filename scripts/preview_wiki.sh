@@ -22,6 +22,7 @@ WEB_PORT=3010
 # The admin token is a throwaway for a local database with fake data. It is not a
 # credential in any meaningful sense, which is why it can live in a script.
 export MANTHANA_SERVER_DB_URL="sqlite:///${DB}"
+export MANTHANA_SERVER_PUBLIC_URL="http://127.0.0.1:${WEB_PORT}"
 export MANTHANA_SERVER_ADMIN_TOKEN=devadmin
 export MANTHANA_SERVER_JWT_SECRET=dddddddddddddddddddddddddddddddddddddddd
 export MANTHANA_SERVER_K_ANON=1

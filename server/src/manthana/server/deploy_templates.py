@@ -37,6 +37,7 @@ services:
     env_file:
       - .env
     environment:
+      MANTHANA_SERVER_PUBLIC_URL: ${MANTHANA_SERVER_PUBLIC_URL:-http://localhost:8000}
       MANTHANA_SERVER_DB_URL: sqlite:////data/manthana-server.db   # persisted on the volume
     volumes:
       - manthana_data:/data
@@ -50,6 +51,9 @@ _DOCKER_COMPOSE_TLS = """\
 #   MANTHANA_DOMAIN=manthana.acme.com docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
 # Prereqs: your domain's DNS A record points here; ports 80 + 443 open.
 services:
+  server:
+    environment:
+      MANTHANA_SERVER_PUBLIC_URL: https://${MANTHANA_DOMAIN:?set MANTHANA_DOMAIN to your domain}
   caddy:
     image: caddy:2
     restart: unless-stopped

@@ -17,10 +17,9 @@ import useSWR from 'swr'
 import { PageTitle, useOrgId } from '@/components/console/Shell'
 import { CopyBlock } from '@/components/signup/CopyBlock'
 import { Loading } from '@/components/Loader'
-import { ApiError, consoleFetcher, consolePost, qs } from '@/lib/api'
+import { ApiError, consoleFetcher, consolePost, type InviteIdentifier, qs, revokeConsoleInvite } from '@/lib/api'
 
-type Invite = {
-  revoke_id: string
+type Invite = InviteIdentifier & {
   team_id: string
   actor: string | null
   uses_left: number
@@ -130,7 +129,7 @@ export default function TeamPage() {
             </thead>
             <tbody>
               {invites.invites.map((i) => (
-                <tr key={i.revoke_id}>
+                <tr key={i.revoke_id ?? i.code}>
                   <td>{i.actor ?? <span className="subtle">shared</span>}</td>
                   <td className="tabular">{i.uses_left}</td>
                   <td className="subtle">{i.expires_at.slice(0, 10)}</td>
@@ -140,7 +139,7 @@ export default function TeamPage() {
                       className="button"
                       onClick={() =>
                         void run('revoke', async () => {
-                          await consolePost('/invites/revoke', { org_id: org, revoke_id: i.revoke_id })
+                          await revokeConsoleInvite(org, i)
                           await refetchInvites()
                         })
                       }

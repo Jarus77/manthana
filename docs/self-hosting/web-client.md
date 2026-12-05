@@ -75,11 +75,9 @@ Adapt the upstreams to your setup: `127.0.0.1:8000` / `127.0.0.1:3000` for
 processes on the host, or `server:8000` / `web:3000` for Compose service names on
 a shared network.
 
-> The `docker-compose.tls.yml` overlay uses a one-line
-> `caddy reverse-proxy --from … --to server:8000`, which sends **everything** to
-> the server. That's correct for a server-only deployment and wrong once you run
-> the client. Mount `deploy/Caddyfile` into the Caddy container instead
-> (`command: caddy run --config /etc/caddy/Caddyfile`).
+The repository's TLS overlay routes both services through Caddy and sets
+`MANTHANA_SERVER_PUBLIC_URL` to `https://${MANTHANA_DOMAIN}`. For a custom
+proxy, set the public URL to the address users open in their browser.
 
 Behind TLS, also set `MANTHANA_SERVER_COOKIE_SECURE=1`.
 
@@ -126,6 +124,7 @@ uv run python validation/seed_demo_org.py
 uv run python validation/seed_demo_notes.py
 
 MANTHANA_SERVER_DB_URL=sqlite:///./manthana-demo.db \
+MANTHANA_SERVER_PUBLIC_URL=http://localhost:3000 \
 MANTHANA_SERVER_JWT_SECRET=$(openssl rand -hex 32) \
 MANTHANA_SERVER_ADMIN_TOKEN=demo-admin-token \
 uv run uvicorn manthana.server.app:build_default_app --factory --port 8000

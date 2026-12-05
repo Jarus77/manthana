@@ -91,6 +91,19 @@ export const consoleGet = <T,>(path: string): Promise<T> => getFrom<T>(CONSOLE_A
 export const consolePost = <T,>(path: string, body: unknown = {}): Promise<T> =>
   postTo<T>(CONSOLE_API, path, body)
 
+export type InviteIdentifier = { revoke_id: string; code?: string } | { revoke_id?: never; code: string }
+
+export async function revokeConsoleInvite(org: string, invite: InviteIdentifier): Promise<void> {
+  const identifier = invite.revoke_id ? { revoke_id: invite.revoke_id } : { code: invite.code }
+  const expected = identifier.revoke_id ?? identifier.code
+  if (!expected) throw new ApiError(502, 'Missing invite identifier. Refresh the invite list.')
+  const result = await consolePost<{ revoked: string }>('/invites/revoke', { org_id: org, ...identifier })
+  // Older replicas accept a handle-only request but acknowledge it with an empty code.
+  if (result.revoked !== expected) {
+    throw new ApiError(502, 'The server did not confirm invite revocation. Refresh the list and retry.')
+  }
+}
+
 /** SWR fetchers — the same GETs, keyed by API-relative path. */
 export const fetcher = <T,>(path: string): Promise<T> => get<T>(path)
 export const signupFetcher = <T,>(path: string): Promise<T> => signupGet<T>(path)

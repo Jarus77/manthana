@@ -11,6 +11,9 @@
 #   manthana-server enroll acme platform --open --server-url https://manthana.acme.com
 
 services:
+  server:
+    environment:
+      MANTHANA_SERVER_PUBLIC_URL: https://${MANTHANA_DOMAIN:?set MANTHANA_DOMAIN to your domain}
   caddy:
     image: caddy:2
     restart: unless-stopped

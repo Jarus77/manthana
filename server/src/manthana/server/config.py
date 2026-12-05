@@ -88,11 +88,7 @@ class ServerConfig:
     # Mark console cookies Secure (HTTPS-only). Off by default so local/dev HTTP
     # logins keep working; MUST be enabled on any public TLS deployment.
     cookie_secure: bool = False
-    # Public base URL of this deployment (no trailing slash), e.g.
-    # "https://api.latentspaces.in". Used ONLY to print shareable links (the wiki
-    # login link a founder sends a new engineer) — never for routing or auth, so
-    # a wrong value produces a bad link, never a security hole. Defaults to
-    # localhost so a self-hosted dev instance still prints something usable.
+    # Browser-facing base URL for same-origin checks and shareable links.
     public_url: str = "http://127.0.0.1:8000"
     # Whole-request Content-Length ceiling (bytes). Slightly above max_raw_bytes
     # so the raw endpoint's own cap stays the binding limit on its path.

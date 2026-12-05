@@ -180,6 +180,8 @@ def test_api_grant_stays_in_issuing_project(console, head_store):
         assert console.get(path, params={"org_id": "one"}, headers=auth).status_code == 200
         assert console.get(path, params={"org_id": "two"}, headers=auth).status_code == 403
         console.cookies.set(COOKIE, grant)
+        denied = post(console, TOKEN)
+        assert denied.status_code == 401 and "token" not in denied.json()
         assert console.get("/ui/api/projects").status_code == 401
         denied = console.post("/ui/api/projects/two/select", json={})
         assert denied.status_code == 401 and COOKIE not in denied.cookies
@@ -217,6 +219,23 @@ def test_management_requires_browser_origin(console, head_store, origin):
     assert (
         console.post(WELCOME, data={"org_id": "one"}, headers={"Origin": ORIGIN}).status_code == 415
     )
+
+
+def test_dev_proxy_invite_form_uses_browser_origin(head_store, monkeypatch):
+    browser = "http://localhost:3000"
+    upstream = "http://127.0.0.1:8000"
+    monkeypatch.setenv("MANTHANA_SERVER_PUBLIC_URL", browser)
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", SECRET)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "operator")
+    config = ServerConfig.from_env()
+    client = TestClient(create_app(config, head_store, InMemoryObjectStore(), ScriptedProvider([])),
+                        base_url=upstream)
+    head_store.create_org("one", "One")
+    login(client, head_store, "founder")
+    assert post(client, "/ui/invite", upstream).status_code == 403
+    response = post(client, "/ui/invite", browser)
+    assert response.status_code == 200 and "manthana setup mia_" in response.text
+    assert len(head_store.list_invites("one")) == 1
 
 
 @pytest.mark.parametrize("route", [HTML[0], JSON[0], WELCOME])

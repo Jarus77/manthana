@@ -104,7 +104,7 @@ See [Privacy & security model](privacy.md).
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MANTHANA_SERVER_PUBLIC_URL` | `http://127.0.0.1:8000` | Public base URL of this deployment, no trailing slash. Used **only** to print shareable links; never for routing or auth, so a wrong value yields a bad link, not a security hole. |
+| `MANTHANA_SERVER_PUBLIC_URL` | `http://127.0.0.1:8000` | Browser-facing base URL for console Origin checks and shareable links. Use `http://localhost:3000` with the Next.js dev proxy. Local Compose defaults to `http://localhost:8000` and the TLS overlay uses the configured HTTPS domain. |
 | `MANTHANA_SERVER_COOKIE_SECURE` | `0` | Mark console cookies `Secure` (HTTPS-only). **Set to `1` on any public TLS deployment**; leave off for local HTTP or logins won't stick. |
 | `MANTHANA_SERVER_RETIRE_HTML_WIKI` | `0` | When on, every `/ui/...` wiki page `303`s to the equivalent route in the Next.js client instead of rendering HTML. **Only enable this once the client is actually being served in front of this process** — the redirect targets (`/`, `/people/…`) belong to the client, so turning it on without one replaces a working wiki with a 404. See [self-hosting/web-client.md](../self-hosting/web-client.md). |
 | `MANTHANA_SERVER_ENABLE_FOUNDER_MCP` | `0` | Mounts the founder MCP gateway. Off by default until verified against a live MCP client. |

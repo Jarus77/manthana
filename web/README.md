@@ -19,6 +19,7 @@ uv run python validation/seed_demo_org.py
 uv run python validation/seed_demo_notes.py
 
 MANTHANA_SERVER_DB_URL=sqlite:///./manthana-demo.db \
+MANTHANA_SERVER_PUBLIC_URL=http://localhost:3000 \
 MANTHANA_SERVER_JWT_SECRET=$(openssl rand -hex 32) \
 MANTHANA_SERVER_ADMIN_TOKEN=demo-admin-token \
 uv run uvicorn manthana.server.app:build_default_app --factory --port 8000

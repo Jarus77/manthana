@@ -307,6 +307,11 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                     token = issue_founder_token(config.jwt_secret, org_id=org_id,
                                                 expires_days=365, generation=generation)
                 else:
+                    # Only a browser sign-in can authorize a new, independent grant.
+                    try:
+                        verify_user_session(config.jwt_secret, manthana_admin)
+                    except AuthError as exc:
+                        raise HTTPException(401, "Browser sign-in required") from exc
                     token = issue_user_session(
                         config.jwt_secret, user_id=principal.user_id, org_id=org_id,
                         role="founder", expires_days=365, generation=generation,
