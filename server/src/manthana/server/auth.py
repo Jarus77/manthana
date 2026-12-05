@@ -25,7 +25,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import jwt
 from jwt.utils import base64url_encode
@@ -108,13 +108,13 @@ class UserSessionClaims(ActiveSession):
 def issue_user_session(
     secret: str, *, user_id: str, org_id: str, role: str, expires_days: int,
     expires_at: int | None = None, session_id: str | None = None, incarnation: str | None = None,
-    generation: str | None = None,
+    generation: str | None = None, purpose: Literal["browser", "project_api"] = "browser",
 ) -> str:
     if not user_id or not org_id or role not in ("founder", "engineer"):
         raise ValueError("Invalid project membership")
     deadline = int((datetime.now(UTC) + timedelta(days=expires_days)).timestamp())
     return jwt.encode({
-        "account": incarnation,
+        "account": incarnation, "purpose": purpose,
         **({"generation": generation} if generation is not None else {}),
         "scope": "user", "sub": user_id, "uid": user_id, "org": org_id, "role": role,
         "exp": deadline if expires_at is None else min(deadline, expires_at),
@@ -170,8 +170,11 @@ def authenticate_credential(secret: str, admin_token: str, token: str) -> dict[s
     return claims
 
 
-def user_session_claims(claims: dict[str, Any]) -> UserSessionClaims:
+def user_session_claims(claims: dict[str, Any], *, browser_only: bool = False) -> UserSessionClaims:
     """Validate named-session fields in a signature-verified payload."""
+    # Older grants did not distinguish browser and API use. Keep them project-scoped.
+    if browser_only and claims.get("purpose") != "browser":
+        raise AuthError("Browser session required")
     sid = claims.get("sid")
     if (claims["scope"] != "user" or claims.get("role") not in ("founder", "engineer")
             or not isinstance(sid, str) or not sid or not sid.isascii()
@@ -184,7 +187,7 @@ def user_session_claims(claims: dict[str, Any]) -> UserSessionClaims:
 
 
 def verify_user_session(secret: str, token: str) -> UserSessionClaims:
-    return user_session_claims(verify_project_token(secret, token))
+    return user_session_claims(verify_project_token(secret, token), browser_only=True)
 
 
 def issue_team_token(

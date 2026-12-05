@@ -585,7 +585,7 @@ def link_actor(
             raise LinkConflict("Founder credential already claimed")
         return LinkActor(org, fingerprint, credential_expiry=claims["exp"])
 
-    session = user_session_claims(claims)
+    session = user_session_claims(claims, browser_only=True)
     sid = verify_auth_reference(config.jwt_secret, "recent_provider", recent_proof)
     if sid != session.session_id:
         raise AuthError("Recent provider sign-in required")

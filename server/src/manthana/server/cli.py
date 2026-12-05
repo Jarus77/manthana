@@ -253,13 +253,16 @@ def _run_server(
         else:
             _migrate_database(config)
     store = _open_server_store(config)
-    application = create_app(config, store, make_object_store(config), make_provider(config))
     if tailscale:
-        subprocess.run(["tailscale", "serve", "--bg", f"http://127.0.0.1:{port}"], check=False)
         public_url = _tailscale_public_url(port) or public_url
         host = "127.0.0.1"  # Tailscale fronts loopback with HTTPS
 
-    url = public_url.rstrip("/") or f"http://127.0.0.1:{port}"
+    url = (public_url or os.environ.get("MANTHANA_SERVER_PUBLIC_URL")
+           or f"http://127.0.0.1:{port}").rstrip("/")
+    config = replace(config, public_url=url)
+    application = create_app(config, store, make_object_store(config), make_provider(config))
+    if tailscale:
+        subprocess.run(["tailscale", "serve", "--bg", f"http://127.0.0.1:{port}"], check=False)
     loopback = host in {"127.0.0.1", "localhost", "::1"}
     typer.echo(f"Manthana server (SQLite + in-memory unless env-set) → binding {host}:{port}")
     if not loopback and not url.startswith("https"):

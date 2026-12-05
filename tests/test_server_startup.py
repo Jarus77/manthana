@@ -3,6 +3,9 @@
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
+import re
+import shutil
+import subprocess
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 import uvicorn
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.server import ServerStore, build_default_app, cli, create_app
 from manthana.server.db import create_db_engine
@@ -93,6 +97,37 @@ def test_migrate_then_start(db_engine: Engine, monkeypatch: pytest.MonkeyPatch, 
     require_head(db_engine)
     assert_launched_ready(uvicorn_run)
     assert TestClient(build_default_app()).get("/readyz").status_code == 200
+
+
+@pytest.mark.parametrize(("args", "configured", "expected"), [
+    ([], "", "http://127.0.0.1:9000"),
+    ([], "https://public.example.org", "https://public.example.org"),
+    (["--public-url", "https://cli.example.org/"], "https://public.example.org",
+     "https://cli.example.org"),
+    (["--tailscale"], "", "https://box.tail.example.org"),
+])
+def test_serve_accepts_posts_from_advertised_url(head_store, monkeypatch, uvicorn_run,
+                                                args, configured, expected):
+    configure(head_store.engine, monkeypatch)
+    if configured:
+        monkeypatch.setenv("MANTHANA_SERVER_PUBLIC_URL", configured)
+    else:
+        monkeypatch.delenv("MANTHANA_SERVER_PUBLIC_URL", raising=False)
+    if "--tailscale" in args:
+        monkeypatch.setattr(shutil, "which", lambda _: "/test/tailscale")
+        monkeypatch.setattr(subprocess, "run", Mock())
+        monkeypatch.setattr(cli, "_tailscale_public_url", lambda _: expected)
+    head_store.create_org("pilot", "Pilot")
+    token = named_founder_token(head_store, "x" * 40, "pilot")
+    result = CliRunner().invoke(cli.app, ["serve", "--port", "9000", *args])
+    assert result.exit_code == 0, result.output
+    [advertised] = re.findall(r"console:\s+(\S+)/ui\s", result.output)
+    assert advertised == expected
+    client = TestClient(uvicorn_run.call_args.args[0], base_url=advertised)
+    client.cookies.set("manthana_admin", token)
+    response = client.post("/ui/invite", data={"org_id": "pilot"}, headers={"Origin": advertised})
+    assert response.status_code == 200
+    assert head_store.list_invites("pilot")
 
 
 @pytest.mark.parametrize("partial", [False, True])

@@ -17,6 +17,7 @@ would break.
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
+import hmac
 import html
 import logging
 import secrets
@@ -24,7 +25,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, NotRequired, TypedDict
 
 from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -225,23 +226,59 @@ def scope_org(sess: ConsoleSession, requested: str) -> str:
 
 def promote_console_member(config: ServerConfig, store: ServerStore, cookie: str,
                            identity_id: str, requested_org: str | None = None) -> str:
-    with console_management(config, store, cookie, requested_org, resource=identity_id) as (
-        db, org_id, _,
-    ):
+    with console_management(config, store, cookie, requested_org, resource=identity_id,
+                            promotes_member=True) as (db, org_id, _):
         if ((requested_org and requested_org != org_id)
                 or not store.set_identity_role(identity_id.strip(), org_id, "founder", db=db)):
             raise HTTPException(404, "That member is not in your organization.")
     return org_id
 
 
+class ConsoleInvite(TypedDict):
+    revoke_id: str
+    team_id: str
+    actor: str | None
+    uses_left: int
+    expires_at: str
+    code: NotRequired[str]
+
+
+def _invite_revoke_id(config: ServerConfig, row: InviteRow) -> str:
+    # Stable for existing invites on either schema, without publishing the bearer code.
+    message = f"invite.revoke\0{row.org_id}\0{row.code}".encode()
+    return hmac.digest(config.jwt_secret.encode(), message, "sha256").hex()
+
+
 def console_invites(config: ServerConfig, store: ServerStore, cookie: str,
-                    sess: ConsoleSession, org_id: str) -> list[InviteRow]:
+                    sess: ConsoleSession, org_id: str) -> list[ConsoleInvite]:
     """Release reusable codes only while the named founder's authority is current."""
+    def project(row: InviteRow) -> ConsoleInvite:
+        item = ConsoleInvite(revoke_id=_invite_revoke_id(config, row), team_id=row.team_id,
+                             actor=row.actor, uses_left=row.uses_left, expires_at=row.expires_at)
+        if sess.user_id:
+            item["code"] = row.code
+        return item
+
     if not sess.user_id:
-        return []
+        return [project(row) for row in store.list_invites(org_id) if row.uses_left > 0]
     with console_management(config, store, cookie, org_id, resource="invites.list",
                             audit=False) as (db, scoped, _):
-        return [row.model_copy() for row in store.list_invites(scoped, db=db) if row.uses_left > 0]
+        return [project(row) for row in store.list_invites(scoped, db=db) if row.uses_left > 0]
+
+
+def revoke_console_invite(config: ServerConfig, store: ServerStore, cookie: str,
+                          requested_org: str, revoke_id: str, code: str) -> str:
+    with console_management(config, store, cookie, requested_org,
+                            resource=f"invite.revoke/{revoke_id or code}") as (db, org_id, _):
+        if revoke_id:
+            code = next((row.code for row in store.list_invites(org_id, db=db)
+                         if _invite_revoke_id(config, row) == revoke_id), "")
+            if not code:
+                raise HTTPException(404, "Invite unavailable")
+        if not code:
+            raise HTTPException(422, "An invite identifier is required")
+        store.revoke_invite(code, org_id=org_id, db=db)
+    return org_id
 
 
 def _quota_page(exc: QuotaExceededError, back: str = "/ui") -> str:
@@ -296,6 +333,13 @@ def mount_ui(
         if sess.is_engineer:
             return RedirectResponse(url="/ui/home", status_code=303)
         return sess
+
+    def management_denial(cookie: str, exc: HTTPException) -> Response:
+        if exc.status_code in (401, 403):
+            session = _founder_session(cookie)
+            if isinstance(session, Response):
+                return session
+        raise exc
 
     @app.get("/ui/login")
     def login_form() -> Response:
@@ -426,16 +470,16 @@ def mount_ui(
         # coding sessions start flowing INTO the wiki. Self-serve, scoped to this
         # founder's own org — the whole point is a startup grows its team without
         # asking the operator for anything.
-        pending = console_invites(config, store, manthana_admin, sess, sess.org_id or "")
         pending_rows = "".join(
-            f"<tr><td class='muted'>{_e(inv.org_id)}</td><td>{_e(inv.team_id)}</td>"
-            f"<td>{_e(inv.actor or '(open)')}</td><td>{inv.uses_left}</td>"
-            f"<td class='muted'>{_e(inv.expires_at[:10])}</td>"
+            f"<tr><td class='muted'>{_e(org.id)}</td><td>{_e(inv['team_id'])}</td>"
+            f"<td>{_e(inv['actor'] or '(open)')}</td><td>{inv['uses_left']}</td>"
+            f"<td class='muted'>{_e(inv['expires_at'][:10])}</td>"
             f"<td><form method='post' action='/ui/invite/revoke'>"
-            f"<input type='hidden' name='org_id' value='{_e(inv.org_id)}'>"
-            f"<input type='hidden' name='code' value='{_e(inv.code)}'>"
+            f"<input type='hidden' name='org_id' value='{_e(org.id)}'>"
+            f"<input type='hidden' name='revoke_id' value='{_e(inv['revoke_id'])}'>"
             "<button class='link'>revoke</button></form></td></tr>"
-            for inv in pending
+            for org in orgs if can_manage
+            for inv in console_invites(config, store, manthana_admin, sess, org.id)
         )
         invites = (
             "<h3>Invite engineers</h3>"
@@ -508,18 +552,18 @@ def mount_ui(
         itself never travels — only the invite. Bound to one email = single use;
         blank = an open, multi-use team invite.
         """
-        sess = _founder_session(manthana_admin)
-        if isinstance(sess, Response):
-            return sess
         bound_actor = actor.strip() or None
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(days=14)
-        with console_management(config, store, manthana_admin, org_id,
-                                resource=f"invite.create/{code}") as (db, org_id, _):
-            store.create_invite(
-                code, org_id=org_id, team_id="core", actor=bound_actor,
-                uses=1 if bound_actor else 10_000, expires_at=expires, db=db,
-            )
+        try:
+            with console_management(config, store, manthana_admin, org_id,
+                                    resource=f"invite.create/{code}") as (db, org_id, _):
+                store.create_invite(
+                    code, org_id=org_id, team_id="core", actor=bound_actor,
+                    uses=1 if bound_actor else 10_000, expires_at=expires, db=db,
+                )
+        except HTTPException as exc:
+            return management_denial(manthana_admin, exc)
         line = f"manthana setup {encode_invite(config.public_url, code)}"
         bound = (
             f" for <b>{_e(bound_actor)}</b>" if bound_actor
@@ -541,17 +585,14 @@ def mount_ui(
     @app.post("/ui/invite/revoke", dependencies=browser_post, response_class=HTMLResponse)
     def ui_invite_revoke(
         org_id: Annotated[str, Form()],
-        code: Annotated[str, Form()],
+        revoke_id: Annotated[str, Form()] = "",
+        code: Annotated[str, Form()] = "",
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> Response:
-        sess = _founder_session(manthana_admin)
-        if isinstance(sess, Response):
-            return sess
-        # Scope BOTH the claimed org and the store call: a founder can only revoke
-        # within their own org, and revoke_invite re-checks the code belongs to it.
-        with console_management(config, store, manthana_admin, org_id,
-                                resource=f"invite.revoke/{code}") as (db, org_id, _):
-            store.revoke_invite(code, org_id=org_id, db=db)
+        try:
+            revoke_console_invite(config, store, manthana_admin, org_id, revoke_id, code)
+        except HTTPException as exc:
+            return management_denial(manthana_admin, exc)
         return RedirectResponse(url="/ui", status_code=303)
 
     @app.post("/ui/engineer-token", dependencies=browser_post, response_class=HTMLResponse)
@@ -566,9 +607,6 @@ def mount_ui(
         JWT, so there is nothing to store) — the page says so, because a founder
         who assumes they can come back for it later will be stuck re-minting.
         """
-        sess = _founder_session(manthana_admin)
-        if isinstance(sess, Response):
-            return sess
         actor = actor.strip()
         try:
             with console_management(config, store, manthana_admin, org_id,
@@ -579,7 +617,7 @@ def mount_ui(
                                              generation=store.project_generation(org_id, db=db))
         except HTTPException as exc:
             if exc.status_code != 422:
-                raise
+                return management_denial(manthana_admin, exc)
             return HTMLResponse(
                 _page("Team access", f"<p class='warn'>{_e(exc.detail)}</p>"
                       "<p><a href='/ui'>← console</a></p>"),
@@ -854,12 +892,12 @@ def mount_ui(
         long enough that the gateway returned 504 before the founder saw anything.
         It now returns immediately; the run reports itself on /ui/mine-status.
         """
-        sess = _founder_session(manthana_admin)
-        if isinstance(sess, Response):
-            return sess
-        with console_management(config, store, manthana_admin, org_id,
-                                action="mine.start", resource="mine") as (_, org_id, _):
-            pass  # Release the admission transaction before starting in-process work.
+        try:
+            with console_management(config, store, manthana_admin, org_id,
+                                    action="mine.start", resource="mine") as (_, org_id, _):
+                pass  # Release the admission transaction before starting in-process work.
+        except HTTPException as exc:
+            return management_denial(manthana_admin, exc)
         # Pre-check the budget so an exhausted org still gets its 429 on THIS click
         # rather than a silent no-op in the background.
         try:

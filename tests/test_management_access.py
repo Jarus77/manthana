@@ -1,17 +1,21 @@
 """Management credentials, browser origins and atomic audit across both consoles."""
 
+import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
 from auth_helpers import named_founder_token, named_member_token
 from fastapi.testclient import TestClient
-from manthana.server import ServerConfig, create_app
+from manthana.server import ServerConfig, ServerStore, create_app
 from manthana.server.auth import issue_founder_token
 from manthana.server.llm import ScriptedProvider
+from manthana.server.migrations.runner import migrate
 from manthana.server.storage import InMemoryObjectStore
 from manthana.server.ui import COOKIE
 from sqlalchemy import event, text
+from test_human_identity import wait_for_lock_waiter
 
 ORIGIN = "https://app.example.org"
 WELCOME = "/ui/api/signup/welcome"
@@ -125,7 +129,7 @@ def test_read_surfaces_do_not_grant_capture_access(console, head_store, role):
             assert response.status_code == (303 if path == "/ui" else 403)
         else:
             assert response.status_code == 200
-        if role == "founder" and path in ("/ui", "/ui/api/console/invites?org_id=one"):
+        if role == "founder" and path == "/ui/api/console/invites?org_id=one":
             assert "one-secret" in response.text
         else:
             assert "one-secret" not in response.text, path
@@ -162,6 +166,47 @@ def test_api_token_has_independent_named_grant(console, head_store):
     assert abs(grants[1]["exp"] - datetime.now(UTC).timestamp() - 365 * 86400) < 10
 
 
+def test_api_grant_stays_in_issuing_project(console, head_store):
+    browser = login(console, head_store, "founder")
+    named_member_token(head_store, SECRET, "two", "owner-one", "founder")
+    token = post(console, TOKEN).json()["token"]
+    grants = jwt.decode(token, SECRET, algorithms=["HS256"])
+    assert grants.pop("purpose") == "project_api"
+    # Previously minted API tokens and browser cookies had identical claim shapes.
+    old_token = jwt.encode(grants, SECRET, algorithm="HS256")
+    for grant in (token, old_token):
+        auth = {"Authorization": f"Bearer {grant}"}
+        path = "/v1/founder/audit"
+        assert console.get(path, params={"org_id": "one"}, headers=auth).status_code == 200
+        assert console.get(path, params={"org_id": "two"}, headers=auth).status_code == 403
+        console.cookies.set(COOKIE, grant)
+        assert console.get("/ui/api/projects").status_code == 401
+        denied = console.post("/ui/api/projects/two/select", json={})
+        assert denied.status_code == 401 and COOKIE not in denied.cookies
+
+    console.cookies.set(COOKIE, browser)
+    choices = console.get("/ui/api/projects").json()["items"]
+    assert {p["org_id"] for p in choices} == {"one", "two"}
+    assert console.post("/ui/api/projects/two/select", json={}).status_code == 200
+
+
+def test_html_engineer_denials_audited_before_redirect(console, head_store):
+    login(console, head_store, "engineer")
+    for route in ("/ui/invite", "/ui/invite/revoke", "/ui/engineer-token", "/ui/mine"):
+        response = post(console, route)
+        assert response.status_code == 303 and response.headers["location"] == "/ui/home"
+    with head_store.transaction() as db:
+        rows = db.execute(text(
+            "SELECT org_id, user_id, action FROM project_audit WHERE outcome='deny'"
+        )).all()
+    assert sorted(rows) == [
+        ("one", "engineer", "members.manage"),
+        ("one", "engineer", "members.manage"),
+        ("one", "engineer", "members.manage"),
+        ("one", "engineer", "mine.start"),
+    ]
+
+
 @pytest.mark.parametrize("origin", [None, "null", "https://sibling.example.org"])
 def test_management_requires_browser_origin(console, head_store, origin):
     login(console, head_store, "founder")
@@ -192,9 +237,6 @@ def test_invite_creation_rolls_back_if_audit_fails(console, head_store, route):
 
 
 def test_pre_activation_console_keeps_capture_invite_form(legacy_db):
-    from manthana.server import ServerStore
-    from manthana.server.migrations.runner import migrate
-
     migrate(legacy_db)
     store = ServerStore(legacy_db)
     config = ServerConfig(jwt_secret=SECRET, admin_token="operator", public_url=ORIGIN)
@@ -212,6 +254,66 @@ def test_pre_activation_console_keeps_capture_invite_form(legacy_db):
         assert created.status_code == 200 and "manthana setup mia_" in created.text
     with store.transaction() as db:
         assert db.execute(text("SELECT count(*) FROM project_audit")).scalar_one() == 0
+
+
+@pytest.mark.parametrize("surface", ["html", "json"])
+@pytest.mark.parametrize("role", ["founder", "operator"])
+def test_revoke_listed_legacy_invite(legacy_db, surface, role):
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    config = ServerConfig(jwt_secret=SECRET, admin_token="operator", public_url=ORIGIN)
+    client = TestClient(create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])),
+                        follow_redirects=False)
+    shared = issue_founder_token(SECRET, org_id="legacy-org")
+    client.cookies.set(COOKIE, shared if role == "founder" else "operator")
+    org = {"org_id": "legacy-org"}
+    if surface == "html":
+        listed = client.get("/ui")
+        [handle] = re.findall(r"name='revoke_id' value='([^']+)'", listed.text)
+    else:
+        listed = client.get("/ui/api/console/invites", params=org)
+        [item] = listed.json()["invites"]
+        handle = item["revoke_id"]
+    assert "legacy-invite" not in listed.text
+    assert store.get_invite(handle) is None
+    assert client.post("/v1/enroll", json={"code": handle}).status_code == 400
+    store.create_org("other", "Other")
+    client.cookies.set(COOKIE, issue_founder_token(SECRET, org_id="other"))
+    denied = client.post("/ui/api/console/invites/revoke", json={**org, "revoke_id": handle})
+    assert denied.status_code == 404
+    assert store.get_invite("legacy-invite") is not None
+
+    client.cookies.set(COOKIE, shared if role == "founder" else "operator")
+    body = {**org, "revoke_id": handle}
+    if surface == "html":
+        response = client.post("/ui/invite/revoke", data=body, headers={"Origin": ORIGIN})
+        assert response.status_code == 303
+    else:
+        response = client.post("/ui/api/console/invites/revoke", json=body)
+        assert response.status_code == 200 and response.json()["revoked"] == handle
+    assert "legacy-invite" not in response.text
+    assert store.get_invite("legacy-invite") is None
+
+
+def test_legacy_promotion_waits_for_identity_before_org(legacy_db):
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL table and row locks")
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    store.upsert_identity("google:dev", org_id="legacy-org", role="engineer", email="dev@test.org")
+    config = ServerConfig(jwt_secret=SECRET, admin_token="operator", public_url=ORIGIN)
+    client = TestClient(create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])))
+    client.cookies.set(COOKIE, issue_founder_token(SECRET, org_id="legacy-org"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with legacy_db.begin() as purging:
+            purging.exec_driver_sql("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE")
+            promotion = pool.submit(client.post, "/ui/api/console/members/promote",
+                                    json={"identity_id": "google:dev"})
+            wait_for_lock_waiter(purging, promotion)
+            purging.exec_driver_sql("SELECT id FROM org WHERE id='legacy-org' FOR UPDATE NOWAIT")
+        assert promotion.result(timeout=5).status_code == 200
+    member = store.get_identity("google:dev", org_id="legacy-org")
+    assert member is not None and member.role == "founder"
 
 
 def test_html_engineer_token_validation_uses_console_error_page(console, head_store):

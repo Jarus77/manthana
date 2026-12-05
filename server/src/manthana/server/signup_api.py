@@ -310,6 +310,7 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                     token = issue_user_session(
                         config.jwt_secret, user_id=principal.user_id, org_id=org_id,
                         role="founder", expires_days=365, generation=generation,
+                        purpose="project_api",
                         incarnation=db.get_one(UserRow, principal.user_id).incarnation,
                     )
         except HTTPException as exc:

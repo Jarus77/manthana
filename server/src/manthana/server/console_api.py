@@ -51,6 +51,7 @@ from .ui import (
     ConsoleSession,
     console_invites,
     promote_console_member,
+    revoke_console_invite,
     scope_org,
     session_for,
 )
@@ -74,6 +75,7 @@ class InviteBody(OrgBody):
 
 
 class RevokeBody(OrgBody):
+    revoke_id: str = ""
     code: str = ""
 
 
@@ -240,18 +242,7 @@ def mount_console_api(app: FastAPI, config: ServerConfig, store: ServerStore) ->
         scoped = _org(sess, org_id)
         return {
             "org_id": scoped,
-            "invites": [
-                {
-                    **({"code": inv.code} if sess.user_id else {}),
-                    "team_id": inv.team_id,
-                    "actor": inv.actor,
-                    "uses_left": inv.uses_left,
-                    "expires_at": inv.expires_at,
-                }
-                for inv in (console_invites(config, store, manthana_admin, sess, scoped)
-                            if sess.user_id else store.list_invites(scoped))
-                if inv.uses_left > 0
-            ],
+            "invites": console_invites(config, store, manthana_admin, sess, scoped),
         }
 
     # ── sessions ──────────────────────────────────────────────────────────
@@ -663,10 +654,9 @@ def mount_console_write_api(
     def revoke_invite(
         body: RevokeBody, manthana_admin: Annotated[str, Cookie()] = ""
     ) -> dict[str, Any]:
-        with console_management(config, store, manthana_admin, body.org_id,
-                                resource=f"invite.revoke/{body.code}") as (db, org_id, _):
-            store.revoke_invite(body.code, org_id=org_id, db=db)
-        return {"org_id": org_id, "revoked": body.code}
+        org_id = revoke_console_invite(config, store, manthana_admin, body.org_id,
+                                      body.revoke_id, body.code)
+        return {"org_id": org_id, "revoked": body.revoke_id or body.code}
 
     @app.post(f"{API}/engineer-token")
     def engineer_token(

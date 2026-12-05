@@ -157,7 +157,8 @@ def test_legacy_pending_approval_and_single_credential_binding(head_store, monke
     assert old and old.user_id is None
     assert copied.get("/ui/api/console/members").status_code == 200
     assert copied.post("/ui/api/console/invites", json={}).status_code == 403
-    assert copied.post("/ui/invite", data={"org_id": "one"}).status_code == 403
+    assert copied.post("/ui/invite", data={"org_id": "one"},
+                       headers={"Origin": ORIGIN}).status_code == 403
     assert copied.post("/v1/founder/invites", headers={"Authorization": f"Bearer {token}"},
                        json={"org_id": "one", "team_id": "core"}).status_code == 403
     assert copied.get(API + "/welcome").status_code == 403
@@ -415,7 +416,8 @@ def test_shared_founder_cannot_grant_enrollment_entitlement(head_store, monkeypa
     uid = claims(client)["uid"]
     token = founder(client)
     body = {"identity_id": uid, "org_id": "one"}
-    response = client.post(route, json=body) if "/api/" in route else client.post(route, data=body)
+    response = (client.post(route, json=body) if "/api/" in route
+                else client.post(route, data=body, headers={"Origin": ORIGIN}))
     assert response.status_code == 403
     assert head_store.get_identity(uid, org_id="one").role == "engineer"
     pending = finish(client, begin(client))

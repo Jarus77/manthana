@@ -181,6 +181,7 @@ def record_audit(db: Session, p: Principal, *, org_id: str, action: str, resourc
 def console_management(
     config: ServerConfig, store: ServerStore, cookie: str, requested_org: str | None, *,
     resource: str, action: str = "members.manage", audit: bool = True,
+    promotes_member: bool = False,
 ) -> Iterator[tuple[Session, str, Principal]]:
     """Hold the grant and project locks through the mutation and its audit."""
     principal = None
@@ -191,6 +192,9 @@ def console_management(
             principal = resolve_principal(store, config, credential=cookie,
                                           ingress="console", db=db)
             org_id = principal.org_id or requested_org or ""
+            if legacy and promotes_member:
+                # Legacy signup and purge acquire the identity lock before the project.
+                store.lock_legacy_signup(db)
             # Only the pre-activation console allows its operator to select a project.
             if not (legacy and principal.kind == "operator" and org_id):
                 require_project(db, principal, org_id, action=action)

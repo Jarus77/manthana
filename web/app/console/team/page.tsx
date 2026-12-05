@@ -20,7 +20,7 @@ import { Loading } from '@/components/Loader'
 import { ApiError, consoleFetcher, consolePost, qs } from '@/lib/api'
 
 type Invite = {
-  code: string
+  revoke_id: string
   team_id: string
   actor: string | null
   uses_left: number
@@ -130,7 +130,7 @@ export default function TeamPage() {
             </thead>
             <tbody>
               {invites.invites.map((i) => (
-                <tr key={i.code}>
+                <tr key={i.revoke_id}>
                   <td>{i.actor ?? <span className="subtle">shared</span>}</td>
                   <td className="tabular">{i.uses_left}</td>
                   <td className="subtle">{i.expires_at.slice(0, 10)}</td>
@@ -140,7 +140,7 @@ export default function TeamPage() {
                       className="button"
                       onClick={() =>
                         void run('revoke', async () => {
-                          await consolePost('/invites/revoke', { org_id: org, code: i.code })
+                          await consolePost('/invites/revoke', { org_id: org, revoke_id: i.revoke_id })
                           await refetchInvites()
                         })
                       }
