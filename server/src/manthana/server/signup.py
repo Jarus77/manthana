@@ -329,7 +329,7 @@ def redeem_invite_join(
     org id, or None when the invite is unknown, expired, or used up. Atomic, so a
     shared link cannot outlive its use count."""
     with store.transaction() as db:
-        invite = store.redeem_invite(code, db=db)
+        invite = store.redeem_invite(code, db=db, for_join=True)
         if invite is None:
             return None
         store.upsert_actor(pending_email, invite.org_id, invite.team_id, display_name, db=db)

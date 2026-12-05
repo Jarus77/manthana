@@ -484,7 +484,7 @@ class ServerStore:
     ) -> IdentityRow | None:
         with nullcontext(db) if db is not None else DBSession(self.engine) as session:
             if foundation_phase(session, read_only=True) == "legacy":
-                row = session.get(IdentityRow, identity_id)
+                row = session.get(IdentityRow, identity_id, populate_existing=True)
                 return row if row and (org_id is None or row.org_id == org_id) else None
             uid = self._user_id(session, identity_id)
             # Existing single-project clients land in the earliest surviving membership.
@@ -531,7 +531,8 @@ class ServerStore:
     def list_identities(self, org_id: str, *, db: DBSession | None = None) -> list[IdentityRow]:
         with nullcontext(db) if db is not None else DBSession(self.engine) as session:
             if foundation_phase(session, read_only=True) == "legacy":
-                return list(session.exec(select(IdentityRow).where(IdentityRow.org_id == org_id)))
+                stmt = select(IdentityRow).where(IdentityRow.org_id == org_id)
+                return list(session.exec(stmt.execution_options(populate_existing=True)))
             rows = session.execute(text(
                 "SELECT u.id,u.email,u.display_name,m.org_id,m.role,m.created_at "
                 "FROM users u JOIN project_memberships m ON m.user_id=u.id WHERE m.org_id=:org"
@@ -605,14 +606,27 @@ class ServerStore:
             return db.get(InviteRow, code)
 
     def redeem_invite(
-        self, code: str, *, now: datetime | None = None, db: DBSession | None = None
+        self, code: str, *, now: datetime | None = None, db: DBSession | None = None,
+        for_join: bool = False,
     ) -> InviteRow | None:
         """Consume one use, holding the invite lock until the enclosing operation commits."""
-        now = now or datetime.now(UTC)
         with self._write(db) as session:
-            foundation_phase(session)
+            phase = foundation_phase(session)
             stmt = select(InviteRow).where(InviteRow.code == code).with_for_update()
+            if for_join:
+                # Match delete_org's lock order through the membership write.
+                if phase == "legacy" and session.connection().dialect.name == "postgresql":
+                    session.execute(text("LOCK TABLE identity IN ROW EXCLUSIVE MODE"))
+                owner = session.exec(
+                    select(OrgRow.id).join(InviteRow, col(InviteRow.org_id) == col(OrgRow.id))
+                    .where(InviteRow.code == code)
+                    .with_for_update(of=OrgRow, read=True, key_share=True)
+                ).first()
+                if owner is None:
+                    return None
+                stmt = stmt.where(InviteRow.org_id == owner)
             row = session.exec(stmt.execution_options(populate_existing=True)).first()
+            now = now or datetime.now(UTC)
             if row is None or row.uses_left <= 0 or _parse_iso(row.expires_at) <= now:
                 return None
             row.uses_left -= 1

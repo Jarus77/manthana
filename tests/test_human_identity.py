@@ -163,6 +163,67 @@ def test_unknown_member_identifier_is_an_unsuccessful_promotion(head_store):
     assert head_store.set_identity_role("google:", "one", "founder") is False
 
 
+@pytest.mark.parametrize("reader", ["get", "list"])
+def test_legacy_role_reads_after_demotion_in_same_transaction(legacy_db, reader):
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    with store.transaction() as db:
+        founder = store.get_identity("google:legacy-founder", db=db)
+        assert founder is not None and founder.role == "founder"
+        assert store.set_identity_role(founder.id, founder.org_id, "engineer", db=db)
+        if reader == "get":
+            member = store.get_identity(founder.id, db=db)
+        else:
+            [member] = store.list_identities(founder.org_id, db=db)
+        assert member is not None and member.role == "engineer"
+
+
+@pytest.mark.parametrize("phase", ["legacy", "active"])
+@pytest.mark.parametrize("change", ["delete", "reassign"])
+def test_invite_join_waits_for_org_before_locking_invite(legacy_db, phase, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    if phase == "active":
+        activate_foundation(store)
+    if change == "reassign":
+        store.create_org("other", "Other")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with legacy_db.begin() as purging:
+            purging.exec_driver_sql("SELECT id FROM org WHERE id='legacy-org' FOR UPDATE")
+            join = pool.submit(
+                redeem_invite_join, store, "new@example.org", "google:new", "legacy-invite", None
+            )
+            waiting = text(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+            deadline = monotonic() + 5
+            while not purging.scalar(waiting):
+                assert not join.done(), "join finished while the org was locked"
+                assert monotonic() < deadline, "join never waited for the org"
+                sleep(0.01)
+            # A purge holding this org must still be able to delete its invite immediately.
+            purging.exec_driver_sql(
+                "SELECT code FROM invite WHERE code='legacy-invite' FOR UPDATE NOWAIT"
+            )
+            if change == "delete":
+                purging.exec_driver_sql("DELETE FROM invite WHERE code='legacy-invite'")
+            else:
+                purging.exec_driver_sql(
+                    "UPDATE invite SET org_id='other' WHERE code='legacy-invite'"
+                )
+        assert join.result(timeout=5) is None
+    assert store.get_identity("google:new") is None
+    if change == "reassign":
+        invite = store.get_invite("legacy-invite")
+        assert invite is not None and invite.uses_left == 1
+
+
 def test_domain_proof_holds_tenant_through_join(head_store):
     from manthana.server.signup import domain_org_for
     from sqlalchemy.exc import OperationalError
