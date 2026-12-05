@@ -1,6 +1,8 @@
 """Object store abstraction for raw transcripts released on explicit approval.
 
-Dev/tests use ``InMemoryObjectStore``; production uses S3-compatible storage
+Local pilots share ``FileObjectStore`` between processes. Old memory-only bytes
+cannot be recovered after restart. Their database pointers remain valid keys and
+reads follow the existing missing-source path. Hosted deployments use S3-compatible storage
 (MinIO self-hosted, or AWS S3 / GCS / R2) via ``S3ObjectStore`` (boto3 — an
 optional dependency).
 
@@ -9,6 +11,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import hashlib
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Protocol, runtime_checkable
 
 from .config import ServerConfig
@@ -43,6 +49,41 @@ class InMemoryObjectStore:
 
     def delete(self, key: str) -> bool:
         self._objects.pop(key, None)
+        return True
+
+
+class FileObjectStore:
+    """Private raw bytes on a filesystem shared by the API and worker."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root.expanduser().resolve()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _path(self, key: str) -> Path:
+        return self.root / hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def put(self, key: str, data: bytes) -> str:
+        dest = self._path(key)
+        temp = NamedTemporaryFile(dir=self.root, delete=False)
+        try:
+            with temp:
+                temp.write(data)
+            os.replace(temp.name, dest)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        return key
+
+    def get(self, key: str) -> bytes | None:
+        try:
+            return self._path(key).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def delete(self, key: str) -> bool:
+        try:
+            self._path(key).unlink(missing_ok=True)
+        except OSError:
+            return False
         return True
 
 
@@ -109,7 +150,15 @@ def make_object_store(config: ServerConfig) -> ObjectStore:
             access_key=config.s3_access_key,
             secret_key=config.s3_secret_key,
         )
-    return InMemoryObjectStore()
+    if config.object_store == "filesystem":
+        if not config.raw_dir:
+            raise ValueError("MANTHANA_SERVER_RAW_DIR required for object_store=filesystem")
+        return FileObjectStore(Path(config.raw_dir))
+    if config.object_store == "memory":
+        return InMemoryObjectStore()
+    raise ValueError("MANTHANA_SERVER_OBJECT_STORE must be filesystem, s3, or memory")
 
 
-__all__ = ["ObjectStore", "InMemoryObjectStore", "S3ObjectStore", "make_object_store"]
+__all__ = [
+    "ObjectStore", "InMemoryObjectStore", "FileObjectStore", "S3ObjectStore", "make_object_store",
+]

@@ -79,8 +79,10 @@ class _FakeS3:
 
 
 def test_s3_object_store_roundtrips_with_injected_client() -> None:
-    s3 = S3ObjectStore("bucket", client=_FakeS3())
-    s3.put("raw/k", b"payload")
+    client = _FakeS3()
+    s3 = S3ObjectStore("bucket", client=client)
+    assert s3.put("raw/k", b"payload") == "raw/k"
+    assert client.store == {("bucket", "raw/k"): b"payload"}
     assert s3.get("raw/k") == b"payload"
     assert s3.get("missing") is None
 
@@ -198,3 +200,42 @@ def test_pinned_image_tags_match_the_packaged_version() -> None:
             continue
         for tag in _GHCR_TAGGED.findall(_uncommented(path.read_text())):
             assert tag == expected, f"{name} pins :{tag}, but this tree is {expected}"
+
+
+def test_doctor_rejects_process_local_raw_for_persistent_enrichment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    from manthana.server import cli
+    from typer.testing import CliRunner
+
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", f"sqlite:///{tmp_path / 'server.db'}")
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "adm")
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", "memory")
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["migrate"]).exit_code == 0
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_ENRICHMENT", "1")
+    result = runner.invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert "MANTHANA_SERVER_OBJECT_STORE" in result.output
+
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", "sqlite://")
+    assert isinstance(make_object_store(ServerConfig.from_env()), InMemoryObjectStore)
+
+
+def test_quickstart_keeps_persisted_credentials_out_of_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    import uvicorn
+    from manthana.server import cli
+    from manthana.server.config import persisted_secrets
+    from typer.testing import CliRunner
+
+    for key in ("DB_URL", "JWT_SECRET", "ADMIN_TOKEN"):
+        monkeypatch.delenv("MANTHANA_SERVER_" + key, raising=False)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    result = CliRunner().invoke(cli.app, ["quickstart", "--data", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    jwt, admin = persisted_secrets(tmp_path)
+    assert admin not in result.output and jwt not in result.output
+    assert "server-secrets.toml" in result.output

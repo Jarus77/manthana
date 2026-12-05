@@ -11,8 +11,11 @@ from __future__ import annotations
 import os
 import secrets
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from .db import MEMORY_URLS
 
 K_ANON_FLOOR_DEFAULT = 4
 
@@ -51,7 +54,7 @@ class ServerConfig:
     jwt_secret: str = _DEV_JWT_SECRET
     admin_token: str = _DEV_ADMIN_TOKEN
     k_anon_floor: int = K_ANON_FLOOR_DEFAULT
-    object_store: str = "memory"  # "memory" | "s3"
+    object_store: str = "memory"  # "memory" | "filesystem" | "s3"
     s3_bucket: str | None = None
     s3_endpoint_url: str | None = None  # set for MinIO / non-AWS S3
     s3_access_key: str | None = None
@@ -223,7 +226,18 @@ class ServerConfig:
     mine_window_days: int = 90  # only compactions started within this window
     mine_max_items: int = 1000  # newest-first cap on what one run clusters
 
+    raw_dir: str = ""  # shared filesystem directory for raw transcripts
+
     def __post_init__(self) -> None:
+        if (
+            self.enable_enrichment
+            and self.object_store == "memory"
+            and self.db_url not in MEMORY_URLS
+        ):
+            raise ValueError(
+                "Persistent enrichment needs shared raw storage. Set "
+                "MANTHANA_SERVER_OBJECT_STORE to filesystem or s3."
+            )
         # An empty admin token or JWT secret is an auth bypass: hmac.compare_digest
         # ("", "") is True, so an empty cookie/header would authenticate. Reject it
         # (the dev defaults above are non-empty; only an explicit "" override trips this).
@@ -353,14 +367,15 @@ class ServerConfig:
         ) if client.strip() and secret.strip())
 
     @classmethod
-    def from_env(cls) -> ServerConfig:
-        env = os.environ.get
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> ServerConfig:
+        env = (os.environ if environ is None else environ).get
         return cls(
             db_url=env("MANTHANA_SERVER_DB_URL", cls.db_url),
             jwt_secret=env("MANTHANA_SERVER_JWT_SECRET", cls.jwt_secret),
             admin_token=env("MANTHANA_SERVER_ADMIN_TOKEN", cls.admin_token),
             k_anon_floor=int(env("MANTHANA_SERVER_K_ANON", str(cls.k_anon_floor))),
             object_store=env("MANTHANA_SERVER_OBJECT_STORE", cls.object_store),
+            raw_dir=env("MANTHANA_SERVER_RAW_DIR", cls.raw_dir),
             s3_bucket=env("MANTHANA_SERVER_S3_BUCKET", None),
             s3_endpoint_url=env("MANTHANA_SERVER_S3_ENDPOINT_URL", None),
             s3_access_key=env("MANTHANA_SERVER_S3_ACCESS_KEY", None),

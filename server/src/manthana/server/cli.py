@@ -28,7 +28,7 @@ from .config import (
     ServerConfig,
     persisted_secrets,
 )
-from .db import create_db_engine
+from .db import MEMORY_URLS, create_db_engine
 from .directory import activate_foundation as activate_store
 from .directory import foundation_phase
 from .identity import IdentityKey, InvalidLegacyIdentities, provision_named_seat
@@ -45,11 +45,15 @@ KAnonOption = Annotated[
 ]
 
 
+def _has_env_secrets() -> bool:
+    return bool(os.environ.get("MANTHANA_SERVER_JWT_SECRET")
+                and os.environ.get("MANTHANA_SERVER_ADMIN_TOKEN"))
+
+
 def _configured_db_url(data_dir: Path) -> str:
-    env = os.environ.get
-    if url := env("MANTHANA_SERVER_DB_URL"):
+    if url := os.environ.get("MANTHANA_SERVER_DB_URL"):
         return url
-    if env("MANTHANA_SERVER_JWT_SECRET") and env("MANTHANA_SERVER_ADMIN_TOKEN"):
+    if _has_env_secrets():
         return ServerConfig.db_url
     return f"sqlite:///{data_dir / 'manthana-server.db'}"
 
@@ -59,12 +63,20 @@ def _resolve_config(data: str = "") -> ServerConfig:
     zero-infra quickstart path: persisted secrets + a data-dir SQLite DB, so `quickstart`,
     `enroll`, and `invites` all share one server + DB with no env wiring."""
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
-    env = os.environ.get
-    if env("MANTHANA_SERVER_JWT_SECRET") and env("MANTHANA_SERVER_ADMIN_TOKEN"):
+    if _has_env_secrets():
         return ServerConfig.from_env()
     jwt, admin = persisted_secrets(data_dir)
     db_url = _configured_db_url(data_dir)
-    return ServerConfig(jwt_secret=jwt, admin_token=admin, db_url=db_url, object_store="memory")
+    settings = dict(os.environ)
+    settings.update(
+        MANTHANA_SERVER_JWT_SECRET=jwt,
+        MANTHANA_SERVER_ADMIN_TOKEN=admin,
+        MANTHANA_SERVER_DB_URL=db_url,
+    )
+    if db_url.startswith("sqlite") and db_url not in MEMORY_URLS:
+        settings.setdefault("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
+    settings.setdefault("MANTHANA_SERVER_RAW_DIR", str(data_dir / "raw"))
+    return ServerConfig.from_env(settings)
 
 
 def _migrate_database(config: ServerConfig) -> str:
@@ -261,13 +273,16 @@ def _run_server(
 
     url = public_url.rstrip("/") or f"http://127.0.0.1:{port}"
     loopback = host in {"127.0.0.1", "localhost", "::1"}
-    typer.echo(f"Manthana server (SQLite + in-memory unless env-set) → binding {host}:{port}")
+    typer.echo(f"Manthana server (raw storage: {config.object_store}) → binding {host}:{port}")
     if not loopback and not url.startswith("https"):
         typer.echo("  ⚠ WARNING: binding to a NON-loopback address without HTTPS in front.")
         typer.echo("    Team tokens are bearer credentials — they would travel in PLAINTEXT.")
         typer.echo("    Put TLS ahead of it (Caddy or --tailscale) — see docs/deploy.md.")
     typer.echo(f"  data dir:    {data_dir}")
-    typer.echo(f"  admin token: {config.admin_token}")
+    if _has_env_secrets():
+        typer.echo("  admin token: configured via MANTHANA_SERVER_ADMIN_TOKEN")
+    else:
+        typer.echo(f"  admin token: see {data_dir / 'server-secrets.toml'}")
     typer.echo(f"  console:     {url}/ui   (sign in with the admin token)")
     if config.k_anon_floor < 4:
         typer.echo(
@@ -390,7 +405,12 @@ def quickstart(
         False, "--tailscale", help="expose over Tailscale (automatic HTTPS)"
     ),
 ) -> None:
-    """Run a local pilot, migrating its SQLite database on first creation."""
+    """Run a local pilot, migrating its SQLite database on first creation.
+
+    Pilots with generated credentials store new raw uploads under DATA/raw by default.
+    After a restart, uploads held only in memory by older versions are unrecoverable.
+    Their database references are retained.
+    """
     _run_server(
         host=host, port=port, public_url=public_url, k_anon=k_anon, data=data, tailscale=tailscale,
         initialize_pilot=True,
@@ -906,9 +926,9 @@ def doctor(data: str = "") -> None:
     try:
         make_object_store(config)
         os_ok = True
-    except Exception:  # noqa: BLE001 - object-store init failure is a (non-fatal) health signal
+    except Exception:  # noqa: BLE001 - report initialization failure without exposing credentials
         os_ok = False
-    check(os_ok, "object store", config.object_store, critical=False)
+    check(os_ok, "object store", config.object_store, critical=config.enable_enrichment)
     if config.llm_provider == "anthropic":
         check(
             bool(_os.environ.get("ANTHROPIC_API_KEY")),
@@ -977,9 +997,8 @@ def doctor(data: str = "") -> None:
     # Hosted-deploy sanity: a Postgres DB with the in-memory object store loses
     # every raw transcript on restart — almost certainly a misconfiguration.
     if config.db_url.startswith("postgres"):
-        check(config.object_store == "s3", "object store persistent",
-              f"db is Postgres but object store is '{config.object_store}' — "
-              "raw transcripts would vanish on restart (set MANTHANA_SERVER_OBJECT_STORE=s3)",
+        check(config.object_store in ("filesystem", "s3"), "object store persistent",
+              f"backend: {config.object_store}",
               critical=False)
         check(config.cookie_secure, "secure cookies",
               "set MANTHANA_SERVER_COOKIE_SECURE=1 behind TLS", critical=False)
