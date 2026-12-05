@@ -25,7 +25,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, NotRequired, TypedDict
+from typing import Annotated, TypedDict
 
 from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -240,7 +240,11 @@ class ConsoleInvite(TypedDict):
     actor: str | None
     uses_left: int
     expires_at: str
-    code: NotRequired[str]
+    code: str
+
+
+# v0.7.9 Team pages post the listed code. ":" never occurs in minted bearer codes.
+_REVOKE_PREFIX = "revoke:"
 
 
 def _invite_revoke_id(config: ServerConfig, row: InviteRow) -> str:
@@ -253,11 +257,15 @@ def console_invites(config: ServerConfig, store: ServerStore, cookie: str,
                     sess: ConsoleSession, org_id: str) -> list[ConsoleInvite]:
     """Release reusable codes only while the named founder's authority is current."""
     def project(row: InviteRow) -> ConsoleInvite:
-        item = ConsoleInvite(revoke_id=_invite_revoke_id(config, row), team_id=row.team_id,
-                             actor=row.actor, uses_left=row.uses_left, expires_at=row.expires_at)
-        if sess.user_id:
-            item["code"] = row.code
-        return item
+        revoke_id = _invite_revoke_id(config, row)
+        return ConsoleInvite(
+            revoke_id=revoke_id,
+            code=row.code if sess.user_id else _REVOKE_PREFIX + revoke_id,
+            team_id=row.team_id,
+            actor=row.actor,
+            uses_left=row.uses_left,
+            expires_at=row.expires_at,
+        )
 
     if not sess.user_id:
         return [project(row) for row in store.list_invites(org_id) if row.uses_left > 0]
@@ -268,6 +276,9 @@ def console_invites(config: ServerConfig, store: ServerStore, cookie: str,
 
 def revoke_console_invite(config: ServerConfig, store: ServerStore, cookie: str,
                           requested_org: str, revoke_id: str, code: str) -> str:
+    if not revoke_id and code.startswith(_REVOKE_PREFIX):
+        revoke_id = code.removeprefix(_REVOKE_PREFIX)
+        code = ""
     with console_management(config, store, cookie, requested_org,
                             resource=f"invite.revoke/{revoke_id or code}") as (db, org_id, _):
         if revoke_id:
@@ -374,7 +385,7 @@ def mount_ui(
                                 status_code=exc.status_code)
         return RedirectResponse(url="/ui", status_code=303)
 
-    @app.post("/ui/logout")
+    @app.post("/ui/logout", dependencies=browser_post)
     def logout() -> Response:
         # POST (not GET): logout mutates auth state, so it must not be triggerable
         # by a GET (link prefetch / cross-site image).
@@ -637,7 +648,7 @@ def mount_ui(
         )
         return HTMLResponse(_page("Team access", body))
 
-    @app.post("/ui/query", response_class=HTMLResponse)
+    @app.post("/ui/query", dependencies=browser_post, response_class=HTMLResponse)
     def ui_query(
         org_id: Annotated[str, Form()],
         query: Annotated[str, Form()],

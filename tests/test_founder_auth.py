@@ -232,10 +232,11 @@ def test_console_admin_still_sees_all_orgs() -> None:
 def test_console_forged_org_field_is_overridden_by_session() -> None:
     # Founder of org-a posts org_id=org-b in the form → the query runs against org-a.
     provider = ScriptedProvider(["{}", "Org A work [a0]."])
-    client, _config, store, _obj = _make(provider)
+    client, config, store, _obj = _make(provider)
     _seed_two_orgs(store)
     _founder_login(client, "org-a")
-    page = client.post("/ui/query", data={"org_id": "org-b", "query": "what shipped?"}).text
+    page = client.post("/ui/query", data={"org_id": "org-b", "query": "what shipped?"},
+                       headers={"Origin": config.public_url}).text
     assert "org: org-a" in page
     assert "org-b" not in page
     # the audit row landed under org-a, not org-b

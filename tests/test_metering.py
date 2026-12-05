@@ -207,11 +207,12 @@ def test_queries_meter_usage_per_org() -> None:
 
 
 def test_ui_query_shows_quota_banner_not_insufficient_data() -> None:
-    client, _config, store, _obj = _make(cap=5.0)
+    client, config, store, _obj = _make(cap=5.0)
     _seed_contributors(store, 5)
     store.add_llm_usage("o1", month_key(), input_tokens=0, output_tokens=0, est_cost_usd=5.0)
     client.post("/ui/api/wiki/login", json={"token": "adm"})
-    resp = client.post("/ui/query", data={"org_id": "o1", "query": "what happened?"})
+    resp = client.post("/ui/query", data={"org_id": "o1", "query": "what happened?"},
+                       headers={"Origin": config.public_url})
     assert resp.status_code == 429
     assert "Monthly AI quota reached" in resp.text
     assert "insufficient data" not in resp.text

@@ -81,6 +81,12 @@ proxy, set the public URL to the address users open in their browser.
 
 Behind TLS, also set `MANTHANA_SERVER_COOKIE_SECURE=1`.
 
+During a rolling upgrade from v0.7.9, route `POST /ui/api/console/invites/revoke`
+to the upgraded API replicas before they begin serving invite lists. The upgraded
+handler accepts both v0.7.9 invite codes and the revoke-only identifiers returned
+by upgraded replicas. An already-open v0.7.9 Team page sends either value in its
+`code` field.
+
 ## Retiring the old HTML wiki
 
 Once the client is genuinely in front of the server, you can retire the

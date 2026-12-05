@@ -29,7 +29,12 @@ TOKEN = "/ui/api/signup/api-token"
 
 
 @pytest.fixture
-def console(head_store):
+def provider():
+    return ScriptedProvider([])
+
+
+@pytest.fixture
+def console(head_store, provider):
     config = ServerConfig(
         jwt_secret=SECRET,
         admin_token="operator",
@@ -45,7 +50,7 @@ def console(head_store):
             "google:" + org + "-dev", org_id=org, role="engineer", email=org + "@test.org"
         )
     return TestClient(
-        create_app(config, head_store, InMemoryObjectStore(), ScriptedProvider([])),
+        create_app(config, head_store, InMemoryObjectStore(), provider),
         base_url=ORIGIN,
         follow_redirects=False,
     )
@@ -221,6 +226,21 @@ def test_management_requires_browser_origin(console, head_store, origin):
     )
 
 
+@pytest.mark.parametrize("route", ["/ui/query", "/ui/logout"])
+def test_foreign_origin_form_preserves_founder_state(console, head_store, provider, route):
+    token = named_founder_token(head_store, SECRET, "one")
+    assert console.post("/ui/api/wiki/login", json={"token": token}).status_code == 200
+    cookie = console.cookies[COOKIE]
+    response = console.post(
+        route, data={"org_id": "one", "query": "what shipped?"},
+        headers={"Origin": "https://sibling.example.org"},
+    )
+    assert response.status_code == 403
+    assert head_store.list_founder_audit("one") == []
+    assert provider.calls == [] and head_store.list_llm_usage("one") == []
+    assert "set-cookie" not in response.headers and console.cookies[COOKIE] == cookie
+
+
 def test_dev_proxy_invite_form_uses_browser_origin(head_store, monkeypatch):
     browser = "http://localhost:3000"
     upstream = "http://127.0.0.1:8000"
@@ -275,7 +295,29 @@ def test_pre_activation_console_keeps_capture_invite_form(legacy_db):
         assert db.execute(text("SELECT count(*) FROM project_audit")).scalar_one() == 0
 
 
-@pytest.mark.parametrize("surface", ["html", "json"])
+def test_pre_activation_operator_cannot_invite_to_purged_project(legacy_db):
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    config = ServerConfig(jwt_secret=SECRET, admin_token="operator", public_url=ORIGIN)
+    client = TestClient(create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])))
+    client.cookies.set(COOKIE, "operator")
+    path = "/ui/api/console/invites"
+    org = {"org_id": "legacy-org"}
+    if legacy_db.dialect.name == "postgresql":
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with store.transaction() as purging:
+                store.delete_org("legacy-org", db=purging)
+                submitted = pool.submit(client.post, path, json=org)
+                wait_for_lock_waiter(purging, submitted)
+            response = submitted.result(timeout=5)
+    else:
+        store.delete_org("legacy-org")
+        response = client.post(path, json=org)
+    assert response.status_code == 404
+    assert store.list_invites("legacy-org") == []
+
+
+@pytest.mark.parametrize("surface", ["html", "json", "v0.7.9"])
 @pytest.mark.parametrize("role", ["founder", "operator"])
 def test_revoke_listed_legacy_invite(legacy_db, surface, role):
     migrate(legacy_db)
@@ -286,24 +328,25 @@ def test_revoke_listed_legacy_invite(legacy_db, surface, role):
     shared = issue_founder_token(SECRET, org_id="legacy-org")
     client.cookies.set(COOKIE, shared if role == "founder" else "operator")
     org = {"org_id": "legacy-org"}
+    field = "code" if surface == "v0.7.9" else "revoke_id"
     if surface == "html":
         listed = client.get("/ui")
         [handle] = re.findall(r"name='revoke_id' value='([^']+)'", listed.text)
     else:
         listed = client.get("/ui/api/console/invites", params=org)
         [item] = listed.json()["invites"]
-        handle = item["revoke_id"]
+        handle = item[field]
     assert "legacy-invite" not in listed.text
     assert store.get_invite(handle) is None
     assert client.post("/v1/enroll", json={"code": handle}).status_code == 400
     store.create_org("other", "Other")
     client.cookies.set(COOKIE, issue_founder_token(SECRET, org_id="other"))
-    denied = client.post("/ui/api/console/invites/revoke", json={**org, "revoke_id": handle})
+    denied = client.post("/ui/api/console/invites/revoke", json={**org, field: handle})
     assert denied.status_code == 404
     assert store.get_invite("legacy-invite") is not None
 
     client.cookies.set(COOKIE, shared if role == "founder" else "operator")
-    body = {**org, "revoke_id": handle}
+    body = {**org, field: handle}
     if surface == "html":
         response = client.post("/ui/invite/revoke", data=body, headers={"Origin": ORIGIN})
         assert response.status_code == 303

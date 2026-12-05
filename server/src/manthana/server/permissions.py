@@ -196,7 +196,10 @@ def console_management(
                 # Legacy signup and purge acquire the identity lock before the project.
                 store.lock_legacy_signup(db)
             # Only the pre-activation console allows its operator to select a project.
-            if not (legacy and principal.kind == "operator" and org_id):
+            if legacy and principal.kind == "operator" and org_id:
+                if db.get(OrgRow, org_id, with_for_update=True) is None:
+                    raise HTTPException(404, "Project unavailable")
+            else:
                 require_project(db, principal, org_id, action=action)
             yield db, org_id, principal
             if audit and not legacy:
