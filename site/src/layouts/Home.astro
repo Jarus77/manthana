@@ -1,0 +1,62 @@
+---
+import "../styles/home.css";
+import serif from "@fontsource/spectral/files/spectral-latin-400-normal.woff2?url";
+import serifItalic from "@fontsource/spectral/files/spectral-latin-400-italic.woff2?url";
+import serifMedium from "@fontsource/spectral/files/spectral-latin-500-normal.woff2?url";
+import sans from "@fontsource-variable/source-sans-3/files/source-sans-3-latin-wght-normal.woff2?url";
+import mono from "@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2?url";
+
+const { title, description } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={new URL(Astro.url.pathname, Astro.site)} />
+    <meta name="theme-color" content="#F7F5EF" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content="https://latentspaces.in/media/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/icons/favicon.ico" sizes="any" />
+    <link rel="icon" href="/icons/mark.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="preload" href={serifMedium} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={sans} as="font" type="font/woff2" crossorigin />
+    <style is:inline set:html={`
+      @font-face{font-family:"Spectral";font-weight:400;font-style:normal;font-display:swap;src:url(${serif}) format("woff2")}
+      @font-face{font-family:"Spectral";font-weight:400;font-style:italic;font-display:swap;src:url(${serifItalic}) format("woff2")}
+      @font-face{font-family:"Spectral";font-weight:500;font-style:normal;font-display:swap;src:url(${serifMedium}) format("woff2")}
+      @font-face{font-family:"Source Sans 3";font-weight:200 900;font-style:normal;font-display:swap;src:url(${sans}) format("woff2")}
+      @font-face{font-family:"IBM Plex Mono";font-weight:400;font-style:normal;font-display:swap;src:url(${mono}) format("woff2")}
+    `} />
+  </head>
+  <body>
+    <slot />
+    <script>
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const items = document.querySelectorAll("[data-reveal]");
+      if (reduce || !("IntersectionObserver" in window)) {
+        items.forEach((el) => el.classList.add("is-in"));
+      } else {
+        const io = new IntersectionObserver(
+          (entries) => {
+            for (const e of entries) {
+              if (e.isIntersecting) {
+                e.target.classList.add("is-in");
+                io.unobserve(e.target);
+              }
+            }
+          },
+          { rootMargin: "0px 0px -8% 0px" },
+        );
+        items.forEach((el) => io.observe(el));
+      }
+    </script>
+  </body>
+</html>

@@ -1,9 +1,0 @@
----
-const {kind="line"}=Astro.props;
-const paths:Record<string,string>={
- line:"M3 20C32 12 72 12 97 14s39 1 59-3M24 23c27-4 54-7 80-6",
- arrow:"M154 7c-13 15-43 22-73 14C52 14 36 10 12 14m10-8L10 14l13 5",
- circle:"M135 8C114 0 55 1 23 11S6 30 47 32s107-6 109-17C157 6 142 5 122 4"
-};
----
-<svg class={'annotation '+kind} aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 160 36" fill="none"><path pathLength="1" d={paths[kind]} stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>

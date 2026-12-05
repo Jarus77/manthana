@@ -6,7 +6,7 @@
 - [A Droplet Of Blue Dye Placed In Liquid](https://www.pexels.com/video/a-droplet-of-blue-dye-placed-in-liquid-3578239/) · StefWithAnF. [Pexels License](https://www.pexels.com/license/). ink.mp4 and ink-poster.webp are an eight-second excerpt and its poster. drop-study.mp4 is a four-second crop of the second drop. Its poster (bloom.webp), the social preview (og.png) and three contact prints (still-a.webp through still-c.webp) use indigo-toned frames from the same film.
 
 ## Product and drawings
-- [Manthana demo wiki](https://github.com/Jarus77/manthana/blob/main/scripts/preview_wiki.sh) · Manthana contributors. Desktop and phone captures of the local v0.7.9 Next.js client with the preview script’s fictional data. Web client, Apache-2.0.
+- Thread view design preview · Manthana contributors. Capture of the v0.9 thread UI running on example data (names and content are fictional). Web client, Apache-2.0.
 - [Manthana site](https://github.com/Jarus77/manthana) · Manthana contributors. Wordmark, seal, paired-stroke character, ribbon drawing and geometry, ink marks, deckled edge, paper texture and site icons. Site artwork, Apache-2.0.
 - [Three.js](https://threejs.org/) · Three.js authors. [MIT License](/licenses/three.txt). Renders the two paper ribbons.
 
