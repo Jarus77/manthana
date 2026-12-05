@@ -1,36 +1,38 @@
 """Check the unversioned server fixture against the schema captured at v0.7.9."""
 
+import hashlib
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 from manthana.agent.store import tables as agent_tables
-from sqlalchemy import Engine, MetaData, inspect, text
+from sqlalchemy import JSON, Boolean, Engine, MetaData, inspect, text
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-MANIFEST = Path(__file__).parent / "fixtures" / "v079_server_schema.json"
+# SHA-256 of reflected DDL from databases initialized by the v0.7.9 tag (35c6ab0).
+RELEASE_FINGERPRINT = {
+    "sqlite": "aa336801bb6f083902bee4dbad8b58f28279bbbc04ee7340916850e6fc39d796",
+    "postgresql": "e3340ddeeaf31e385a8b6aeb0556d248e263a94bb28b81ac8c4d136ca46e5d0e",
+}
 
 
 def test_legacy_schema_matches_release(legacy_db: Engine) -> None:
-    expected = json.loads(MANIFEST.read_text())[legacy_db.dialect.name]
     legacy_tables = MetaData()
     legacy_tables.reflect(legacy_db)
     assert len(legacy_tables.tables) == 24
-    assert set(legacy_tables.tables) == set(expected)
 
     for model_name in agent_tables.__all__:
         assert getattr(agent_tables, model_name).__tablename__ not in legacy_tables.tables
 
-    for name, table in legacy_tables.tables.items():
-        # Compiling the reflected table preserves column types/order, nullability,
-        # SQL defaults, ordered PKs, unique constraints and foreign keys.
-        ddl = str(CreateTable(table).compile(legacy_db)).strip()
-        assert ddl.splitlines() == expected[name]["create_table"]
-        assert (
-            sorted(str(CreateIndex(i).compile(legacy_db)) for i in table.indexes)
-            == expected[name]["indexes"]
-        )
+    ddl = {
+        name: [
+            str(CreateTable(table).compile(legacy_db)).strip(),
+            sorted(str(CreateIndex(index).compile(legacy_db)) for index in table.indexes),
+        ]
+        for name, table in legacy_tables.tables.items()
+    }
+    fingerprint = hashlib.sha256(json.dumps(ddl, sort_keys=True).encode()).hexdigest()
+    assert fingerprint == RELEASE_FINGERPRINT[legacy_db.dialect.name]
 
 
 def test_connections_share_private_database(db_engine: Engine) -> None:
@@ -69,15 +71,29 @@ def test_legacy_sentinels(legacy_db: Engine) -> None:
     with legacy_db.connect() as db:
         assert db.execute(
             text(
-                "SELECT o.id, i.id, i.role, v.code, v.uses_left, c.id FROM org o "
-                "JOIN identity i ON i.org_id = o.id JOIN invite v ON v.org_id = o.id "
-                "JOIN released_compaction c ON c.org_id = o.id"
+                "SELECT o.id, i.id, i.role, t.id, a.id, v.code, v.uses_left FROM org o "
+                "JOIN identity i ON i.org_id = o.id "
+                "JOIN team t ON t.org_id = o.id "
+                "JOIN actor a ON a.org_id = o.id AND a.team_id = t.id "
+                "JOIN invite v ON v.org_id = o.id AND v.team_id = t.id AND v.actor = a.id"
             )
         ).one() == (
             "legacy-org",
             "google:legacy-founder",
             "founder",
+            "legacy-team",
+            "engineer@example.org",
             "legacy-invite",
             1,
-            "legacy-org::legacy-digest",
         )
+        compaction = db.execute(
+            text(
+                "SELECT id, released, data FROM released_compaction "
+                "WHERE org_id = 'legacy-org' AND team_id = 'legacy-team' "
+                "AND actor = 'engineer@example.org'"
+            ).columns(released=Boolean, data=JSON)
+        ).one()
+        assert compaction.id == "legacy-org::legacy-digest"
+        assert compaction.released is True
+        assert compaction.data["id"] == "legacy-digest"
+        assert compaction.data["released"] is True

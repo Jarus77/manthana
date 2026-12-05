@@ -39,6 +39,7 @@ def _private_postgres() -> Iterator[URL]:
             yield url.update_query_dict({"options": f"-csearch_path={schema}"})
         finally:
             with admin.begin() as db:
+                db.exec_driver_sql("SET LOCAL lock_timeout = '2s'")
                 db.execute(DropSchema(schema, cascade=True))
     finally:
         admin.dispose()
