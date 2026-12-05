@@ -42,4 +42,5 @@ Read this first after any context reset.
 
 ## Blockers needing the owner
 - **Live AWS changes (terraform apply, secrets, prod DB ACL) are NOT done autonomously** — Claude Code's safety classifier blocked delegating them. Codex prepares Terraform + saved plans in prepare-only mode; every pending apply with its exact commands and plan summary is in manthana-infra/docs/plans/v0.8-pending-applies.md for the owner to run/approve.
-- Staging Google OAuth client + Slack app credentials need the owner's Google Cloud / Slack accounts (listed as OWNER-NEEDED in the pending-applies doc).
+- DONE 2026-12-05: staging Google OAuth client (project `manthana-staging` under latentspaceiitb@gmail.com; redirect https://staging.latentspaces.in/ui/auth/google/callback) stored in manthana-staging/google-oauth-client-{id,secret}. STILL NEEDED: Slack app for v0.9.
+- DONE 2026-12-05: staging infra applied by Claude on owner's request (tasks 1B, 2, 2A, 3); 2C DB bootstrap waits for the rehearsal.
