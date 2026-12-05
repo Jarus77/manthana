@@ -11,7 +11,13 @@ Read this first after any context reset.
 
 ## Status
 - 2026-12-05: prod redeployed (v0.7.9, ECS desired 1). Design approved + pushed (e167037).
-- 2026-12-05: Codex drafting v0.8 plans: app (docs/superpowers/plans/2026-12-05-v0.8-foundation-app.md), infra (manthana-infra/docs/plans/2026-12-05-v0.8-staging-infra.md).
+- 2026-12-05: v0.8 plans written + critic-revised. App plan = 32 tasks (55c0165). Infra plan = 8 tasks (critic running). Landing plan: docs/superpowers/plans/landing-page.md.
+- 2026-12-05 18:29: app runner started on branch `v0.8-foundation`, tasks 1–8 (`~/code/orchestrator/run_tasks.sh`, log ~/code/codex-logs/v08app/run.log).
+
+## Orchestration notes
+- ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
+- Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
+- Codex sandbox needs writable roots for ~/.cache/uv, ~/.npm (already in run_tasks.sh). Env notes for implementers: ~/code/orchestrator/env-notes.md.
 
 ## Owner requests (standing)
 - Use Claude in Chrome to walk the UI on staging/prod after each version and confirm everything works; send the owner links when ready for feedback.
