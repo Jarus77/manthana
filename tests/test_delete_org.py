@@ -168,7 +168,7 @@ def test_a_blob_failure_deletes_nothing_at_all() -> None:
 #: one. The org row is removed by primary key. The phase belongs to the installation.
 #: Anything landing here in future needs a deliberate decision, which is what the
 #: test below forces.
-_NOT_ORG_SCOPED = frozenset({"org", "foundation_state"})
+_NOT_ORG_SCOPED = frozenset({"org", "foundation_state", "users", "linked_identities"})
 
 
 def test_every_table_is_swept_excused_or_known_unscoped() -> None:
@@ -360,3 +360,50 @@ def test_directory_writes_reject_unknown_or_deleted_org(head_store):
     )
     assert response.status_code == 404
     assert head_store.org_footprint("ghost") == {}
+
+
+def test_project_delete_counts_only_final_accounts_and_bindings(head_store):
+    from manthana.server.identity import IdentityKey, attach_identity, find_user
+
+    store = head_store
+    for org in ("first", "last"):
+        store.create_org(org, org)
+        store.upsert_identity("google:person", email="a@b", org_id=org, role="engineer")
+    key = IdentityKey("google", "https://accounts.google.com", "person")
+    with store.transaction() as db:
+        uid = find_user(db, key)
+        assert uid
+        attach_identity(db, uid, IdentityKey("slack", "team", "person"))
+    for org in ("first", "last"):
+        before = store.org_footprint(org)
+        assert before["project_memberships"] == 1
+        assert before.get("users", 0) == (org == "last")
+        assert before.get("linked_identities", 0) == (2 if org == "last" else 0)
+        assert store.delete_org(org) == before
+        assert store.org_footprint(org) == {}
+        with store.transaction() as db:
+            assert find_user(db, key) == (uid if org == "first" else None)
+
+
+def test_purging_stale_shadow_keeps_moved_subject_uid(legacy_db):
+    from manthana.server.directory import activate_foundation
+    from manthana.server.identity import IdentityKey, find_user
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    key = IdentityKey("google", "https://accounts.google.com", "legacy-founder")
+    with store.transaction() as db:
+        uid = find_user(db, key)
+        assert uid
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("INSERT INTO org VALUES ('other','Other','now')")
+        db.exec_driver_sql("UPDATE identity SET org_id='other'")
+    before = store.org_footprint("legacy-org")
+    assert "users" not in before and "linked_identities" not in before
+    assert store.delete_org("legacy-org") == before
+    activate_foundation(store)
+    with store.transaction() as db:
+        assert find_user(db, key) == uid
+    member = store.get_identity("google:legacy-founder", org_id="other")
+    assert member and member.role == "founder"

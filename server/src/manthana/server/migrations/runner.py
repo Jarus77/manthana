@@ -330,10 +330,12 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
                 )
     if journal_objects != expected_objects:
         raise SchemaMismatch("Unexpected trigger or function inventory at current revision")
-    if revisions[0] == "0002_directory":
+    if revisions[0] in {"0002_directory", "0003_users"}:
         directories = {"foundation_state", "project_team", "project_actor", "directory_journal"}
+        if revisions[0] == "0003_users":
+            directories.update({"users", "linked_identities", "project_memberships"})
         if tables != expected.keys() | _METADATA | directories:
-            raise SchemaMismatch("Unexpected table set at directory revision")
+            raise SchemaMismatch(f"Unexpected table set at {revisions[0]}")
     if revisions[0] == _BASE:
         if tables != expected.keys() | _METADATA:
             raise SchemaMismatch("Unexpected table set at baseline revision")

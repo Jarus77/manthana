@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import JSON, Column, Index, text
+from sqlalchemy import JSON, CheckConstraint, Column, ForeignKeyConstraint, Index, text
 from sqlmodel import Field, SQLModel
 
 
@@ -461,6 +461,38 @@ class IdentityRow(SQLModel, table=True):
     created_at: str
 
 
+class UserRow(SQLModel, table=True):
+    __tablename__ = "users"  # type: ignore[assignment]
+    id: str = Field(primary_key=True)
+    email: str
+    display_name: str | None = None
+    created_at: str
+
+
+class LinkedIdentityRow(SQLModel, table=True):
+    __tablename__ = "linked_identities"  # type: ignore[assignment]
+    __table_args__ = (CheckConstraint("provider IN ('google','slack','microsoft')"),)
+    provider: str = Field(primary_key=True)
+    issuer: str = Field(primary_key=True)
+    subject: str = Field(primary_key=True)
+    user_id: str = Field(foreign_key="users.id", ondelete="CASCADE", index=True)
+
+
+class ProjectMembershipRow(SQLModel, table=True):
+    __tablename__ = "project_memberships"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint("role IN ('founder','engineer')"),
+        ForeignKeyConstraint(
+            ["org_id", "capture_actor_id"], ["project_actor.org_id", "project_actor.id"]
+        ),
+    )
+    org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE")
+    user_id: str = Field(primary_key=True, foreign_key="users.id", ondelete="CASCADE", index=True)
+    role: str
+    created_at: str
+    capture_actor_id: str | None = None
+
+
 class OrgDomainRow(SQLModel, table=True):
     """Maps a verified WORK email domain to the org that claimed it first, so the
     second person from ``@acme.com`` is offered "join Acme" instead of silently
@@ -484,6 +516,9 @@ SERVER_TABLES = [
     TeamRow,
     ActorRow,
     ProjectTeamRow,
+    ProjectMembershipRow,
+    UserRow,
+    LinkedIdentityRow,
     ProjectActorRow,
     DirectoryJournalRow,
     FoundationStateRow,
@@ -515,6 +550,9 @@ __all__ = [
     "TeamRow",
     "ActorRow",
     "ProjectTeamRow",
+    "UserRow",
+    "LinkedIdentityRow",
+    "ProjectMembershipRow",
     "ProjectActorRow",
     "DirectoryJournalRow",
     "FoundationStateRow",

@@ -27,12 +27,12 @@ from manthana.schemas import BaseCompaction, CompactionAdapter, KnowledgeNote, N
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, col, select
 
 from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
+from .identity import ROLES, find_user, google_key, register_google
 from .migrations.runner import migrate, require_head
 from .tables import (
     SERVER_TABLES,
@@ -227,7 +227,9 @@ class ServerStore:
             foundation_phase(db)
             db.merge(OrgRow(id=org_id, name=name, created_at=_now_iso()))
 
-    def create_org_if_absent(self, org_id: str, name: str) -> bool:
+    def create_org_if_absent(
+        self, org_id: str, name: str, *, db: DBSession | None = None
+    ) -> bool:
         """Insert an org, or return False if that id is already taken.
 
         The difference from ``create_org`` is the whole point: that one upserts, so
@@ -236,14 +238,13 @@ class ServerStore:
         after, and two simultaneous signups can read the same free id — so the
         insert itself has to be the thing that arbitrates, not the read before it.
         """
-        with DBSession(self._engine) as db:
-            db.add(OrgRow(id=org_id, name=name, created_at=_now_iso()))
-            try:
-                db.commit()
-            except IntegrityError:
-                db.rollback()
-                return False
-            return True
+        with self._write(db) as session:
+            foundation_phase(session)
+            result = session.connection().execute(text(
+                "INSERT INTO org (id,name,created_at) VALUES (:id,:name,:now) "
+                "ON CONFLICT (id) DO NOTHING"
+            ), {"id": org_id, "name": name, "now": _now_iso()})
+            return result.rowcount == 1
 
     def create_team(
         self, team_id: str, org_id: str, name: str, *, db: DBSession | None = None
@@ -314,16 +315,16 @@ class ServerStore:
             stmt = select(model).where(model.org_id == org_id)
             return list(session.exec(stmt.execution_options(populate_existing=True)))
 
-    def onboarding_team(self, org_id: str) -> str | None:
+    def onboarding_team(self, org_id: str, *, db: DBSession | None = None) -> str | None:
         """The registered team selected for automatic onboarding."""
-        with DBSession(self.engine) as db:
-            if foundation_phase(db, read_only=True) == "legacy":
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            if foundation_phase(session, read_only=True) == "legacy":
                 stmt = select(TeamRow.id).where(TeamRow.org_id == org_id)
             else:
                 stmt = select(ProjectTeamRow.id).where(
                     ProjectTeamRow.org_id == org_id, col(ProjectTeamRow.onboarding_default)
                 )
-            return db.exec(stmt.limit(1)).first()
+            return session.exec(stmt.limit(1)).first()
 
     def list_actors(
         self, org_id: str, *, db: DBSession | None = None
@@ -350,6 +351,40 @@ class ServerStore:
             and "org_id" in t.__table__.columns  # type: ignore[attr-defined]
         ]
 
+    @staticmethod
+    def _final_accounts(
+        db: DBSession, org_id: str, *, legacy: bool, delete: bool = False
+    ) -> dict[str, int]:
+        # Lock *all* affected accounts in UID order before deciding which are shared.
+        # Concurrent purges of the last two memberships must agree who removes the user.
+        if delete and db.connection().dialect.name == "postgresql":
+            db.execute(text(
+                "SELECT u.id FROM users u JOIN project_memberships m ON m.user_id=u.id "
+                "WHERE m.org_id=:org ORDER BY u.id FOR UPDATE OF u"
+            ), {"org": org_id}).all()
+        final = """SELECT m.user_id FROM project_memberships m WHERE m.org_id=:org
+                   AND NOT EXISTS (SELECT 1 FROM project_memberships other
+                                   WHERE other.user_id=m.user_id AND other.org_id<>m.org_id)"""
+        if legacy:
+            # A legacy writer can move a Google subject while its initial shadow still
+            # belongs to this org. Activation will move the membership and retain the UID.
+            final += """ AND NOT EXISTS (
+                SELECT 1 FROM linked_identities link JOIN identity i
+                    ON i.id=('google:' || link.subject)
+                WHERE link.user_id=m.user_id AND link.provider='google'
+                    AND link.issuer='https://accounts.google.com' AND i.org_id<>m.org_id
+            )"""
+        counts = {}
+        for table, key in (("linked_identities", "user_id"), ("users", "id")):
+            operation = f"DELETE FROM {table}" if delete else f"SELECT count(*) FROM {table}"
+            result = db.connection().execute(
+                text(f"{operation} WHERE {key} IN ({final})"), {"org": org_id}
+            )
+            count = result.rowcount if delete else result.scalar_one()
+            if count:
+                counts[table] = count
+        return counts
+
     def org_footprint(self, org_id: str) -> dict[str, int]:
         """Row counts per table for one org — what ``delete_org`` would remove.
 
@@ -358,7 +393,8 @@ class ServerStore:
         """
         counts: dict[str, int] = {}
         with DBSession(self._engine) as db:
-            foundation_phase(db, read_only=True)
+            legacy = foundation_phase(db, read_only=True) == "legacy"
+            counts.update(self._final_accounts(db, org_id, legacy=legacy))
             if db.get(OrgRow, org_id) is not None:
                 counts["org"] = 1
             for table in self.org_scoped_tables():
@@ -410,9 +446,16 @@ class ServerStore:
 
         deleted: dict[str, int] = {}
         with self.transaction() as db:
-            if foundation_phase(db) == "active":
-                # Drain active directory writes before sweeping the tenant.
-                db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
+            legacy = foundation_phase(db) == "legacy"
+            if legacy and db.connection().dialect.name == "postgresql":
+                # Stabilize v0.7.9 login moves while testing final ownership and deleting.
+                db.execute(text("SET LOCAL lock_timeout = '5s'"))
+                db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
+            db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
+            # Deleting a final account also cascades its membership.
+            deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
+            if "users" in deleted:
+                deleted["project_memberships"] = deleted["users"]
             for table in self.org_scoped_tables():
                 n = rows_affected(
                     db.execute(
@@ -420,79 +463,120 @@ class ServerStore:
                     )
                 )
                 if n and table is not DirectoryJournalRow:
-                    deleted[str(table.__tablename__)] = n
+                    name = str(table.__tablename__)
+                    deleted[name] = deleted.get(name, 0) + n
             n = rows_affected(db.execute(sa_delete(OrgRow).where(col(OrgRow.id) == org_id)))
             if n:
                 deleted["org"] = n
         return deleted
 
     # ── identities (browser sign-in) ─────────────────────────────────────
-    def get_identity(self, identity_id: str) -> IdentityRow | None:
-        with DBSession(self._engine) as db:
-            return db.get(IdentityRow, identity_id)
+    @staticmethod
+    def _user_id(db: DBSession, identity_id: str) -> str | None:
+        if identity_id.startswith("google:"):
+            if not identity_id.removeprefix("google:").strip():
+                return None
+            return find_user(db, google_key(identity_id))
+        return identity_id
+
+    def get_identity(
+        self, identity_id: str, *, org_id: str | None = None, db: DBSession | None = None
+    ) -> IdentityRow | None:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            if foundation_phase(session, read_only=True) == "legacy":
+                row = session.get(IdentityRow, identity_id)
+                return row if row and (org_id is None or row.org_id == org_id) else None
+            uid = self._user_id(session, identity_id)
+            # Existing single-project clients land in the earliest surviving membership.
+            filter_org = "AND m.org_id=:org" if org_id is not None else ""
+            row = session.execute(text(
+                "SELECT u.id,u.email,u.display_name,m.org_id,m.role,m.created_at "
+                "FROM users u JOIN project_memberships m ON m.user_id=u.id "
+                f"WHERE u.id=:uid {filter_org} ORDER BY m.created_at,m.org_id LIMIT 1"
+            ), {"uid": uid, "org": org_id}).mappings().first()
+            return IdentityRow(**row) if row else None
 
     def upsert_identity(
-        self,
-        identity_id: str,
-        *,
-        email: str,
-        org_id: str,
-        role: str,
-        display_name: str | None = None,
+        self, identity_id: str, *, email: str, org_id: str, role: str,
+        display_name: str | None = None, db: DBSession | None = None,
     ) -> None:
-        """Record a signed-in human. Idempotent on ``identity_id`` so repeat
-        sign-ins refresh the profile without disturbing the role.
-
-        Returns nothing on purpose: the row is expired by the commit, so handing it
-        back would give callers an object whose attributes raise on access. Read it
-        with ``get_identity`` if you need it."""
-        with DBSession(self._engine) as db:
-            row = db.get(IdentityRow, identity_id)
-            if row is None:
-                row = IdentityRow(
-                    id=identity_id, email=email, org_id=org_id, role=role,
-                    display_name=display_name, created_at=_now_iso(),
-                )
+        with self._write(db) as session:
+            if foundation_phase(session) == "active":
+                self._require_directory_org(session, org_id)
+                register_google(session, identity_id, org_id, role, email, display_name)
             else:
-                # Profile fields refresh; role does NOT — a promotion must not be
-                # undone by the promoted person simply signing in again.
-                row.email, row.display_name = email, display_name
-            db.merge(row)
-            db.commit()
+                session.execute(text(
+                    "INSERT INTO identity (id,email,org_id,role,display_name,created_at) "
+                    "VALUES (:id,:email,:org,:role,:name,:now) ON CONFLICT (id) DO UPDATE "
+                    "SET email=excluded.email,display_name=excluded.display_name"
+                ), {"id": identity_id, "email": email, "org": org_id, "role": role,
+                    "name": display_name, "now": _now_iso()})
 
-    def list_identities(self, org_id: str) -> list[IdentityRow]:
-        with DBSession(self._engine) as db:
-            return list(db.exec(select(IdentityRow).where(IdentityRow.org_id == org_id)))
+    def refresh_identity(
+        self, identity_id: str, *, email: str, display_name: str | None,
+    ) -> IdentityRow | None:
+        """Refresh a returning login without recreating any deleted membership."""
+        with self.transaction() as db:
+            phase = foundation_phase(db)
+            if phase == "active":
+                uid = self._user_id(db, identity_id)
+                db.execute(text("UPDATE users SET email=:email,display_name=:name WHERE id=:id"),
+                           {"email": email, "name": display_name, "id": uid})
+            else:
+                db.execute(text("UPDATE identity SET email=:email,display_name=:name WHERE id=:id"),
+                           {"email": email, "name": display_name, "id": identity_id})
+            row = self.get_identity(identity_id, db=db)
+            return row.model_copy() if row else None
 
-    def set_identity_role(self, identity_id: str, org_id: str, role: str) -> bool:
-        """Change a member's role. ``org_id`` is required and checked: it makes a
-        cross-tenant promotion impossible even if a caller forgets to scope."""
-        with DBSession(self._engine) as db:
-            row = db.get(IdentityRow, identity_id)
-            if row is None or row.org_id != org_id:
-                return False
-            row.role = role
-            db.add(row)
-            db.commit()
-            return True
+    def list_identities(self, org_id: str, *, db: DBSession | None = None) -> list[IdentityRow]:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            if foundation_phase(session, read_only=True) == "legacy":
+                return list(session.exec(select(IdentityRow).where(IdentityRow.org_id == org_id)))
+            rows = session.execute(text(
+                "SELECT u.id,u.email,u.display_name,m.org_id,m.role,m.created_at "
+                "FROM users u JOIN project_memberships m ON m.user_id=u.id WHERE m.org_id=:org"
+            ), {"org": org_id}).mappings()
+            return [IdentityRow(**row) for row in rows]
+
+    def set_identity_role(
+        self, identity_id: str, org_id: str, role: str, *, db: DBSession | None = None
+    ) -> bool:
+        with self._write(db) as session:
+            if foundation_phase(session) == "active":
+                if role not in ROLES:
+                    raise ValueError("Unsupported project role")
+                uid = self._user_id(session, identity_id)
+                query = ("UPDATE project_memberships SET role=:role "
+                         "WHERE user_id=:id AND org_id=:org")
+            else:
+                uid = identity_id
+                query = "UPDATE identity SET role=:role WHERE id=:id AND org_id=:org"
+            result = session.connection().execute(
+                text(query), {"role": role, "id": uid, "org": org_id}
+            )
+            return result.rowcount == 1
 
     # ── work-domain → org claims ─────────────────────────────────────────
-    def get_org_by_domain(self, domain: str) -> str | None:
-        with DBSession(self._engine) as db:
-            row = db.get(OrgDomainRow, domain.strip().lower())
-            return row.org_id if row is not None else None
+    def get_org_by_domain(self, domain: str, *, db: DBSession | None = None) -> str | None:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            stmt = select(OrgDomainRow.org_id).where(OrgDomainRow.domain == domain.strip().lower())
+            if db is not None and foundation_phase(db) == "active":
+                # A join's proof must refer to this incarnation of the tenant through commit.
+                stmt = stmt.join(OrgRow, col(OrgRow.id) == col(OrgDomainRow.org_id))
+                stmt = stmt.with_for_update(of=OrgRow, read=True, key_share=True)
+            return session.exec(stmt).first()
 
-    def claim_domain(self, domain: str, org_id: str) -> str:
-        """First org to claim a work domain keeps it; later signups from that
-        domain are offered a join instead. Returns the owning org id."""
+    def claim_domain(self, domain: str, org_id: str, *, db: DBSession | None = None) -> str:
+        """The first org to claim a work domain keeps it."""
         key = domain.strip().lower()
-        with DBSession(self._engine) as db:
-            row = db.get(OrgDomainRow, key)
-            if row is not None:
-                return row.org_id
-            db.add(OrgDomainRow(domain=key, org_id=org_id, created_at=_now_iso()))
-            db.commit()
-            return org_id
+        with self._write(db) as session:
+            if foundation_phase(session) == "active":
+                self._require_directory_org(session, org_id)
+            session.execute(text(
+                "INSERT INTO org_domain (domain,org_id,created_at) VALUES (:key,:org,:now) "
+                "ON CONFLICT (domain) DO NOTHING"
+            ), {"key": key, "org": org_id, "now": _now_iso()})
+            return session.exec(select(OrgDomainRow.org_id).where(OrgDomainRow.domain == key)).one()
 
     # ── onboarding invites ───────────────────────────────────────────────
     def create_invite(
@@ -520,24 +604,22 @@ class ServerStore:
         with DBSession(self._engine) as db:
             return db.get(InviteRow, code)
 
-    def redeem_invite(self, code: str, *, now: datetime | None = None) -> InviteRow | None:
-        """Atomically consume one use of a valid invite; return the (pre-decrement) row, or
-        None if the code is unknown / expired / exhausted. Decrements ``uses_left`` and stamps
-        ``redeemed_at`` when it hits zero — so a single-use invite can't be replayed."""
+    def redeem_invite(
+        self, code: str, *, now: datetime | None = None, db: DBSession | None = None
+    ) -> InviteRow | None:
+        """Consume one use, holding the invite lock until the enclosing operation commits."""
         now = now or datetime.now(UTC)
-        with DBSession(self._engine) as db:
-            row = db.get(InviteRow, code)
-            if row is None or row.uses_left <= 0:
-                return None
-            if _parse_iso(row.expires_at) <= now:
+        with self._write(db) as session:
+            foundation_phase(session)
+            stmt = select(InviteRow).where(InviteRow.code == code).with_for_update()
+            row = session.exec(stmt.execution_options(populate_existing=True)).first()
+            if row is None or row.uses_left <= 0 or _parse_iso(row.expires_at) <= now:
                 return None
             row.uses_left -= 1
             if row.uses_left == 0:
                 row.redeemed_at = _utc_iso(now)
-            db.add(row)
-            db.commit()
-            db.refresh(row)
-            return row
+            session.flush()
+            return row.model_copy()
 
     def list_invites(self, org_id: str) -> list[InviteRow]:
         with DBSession(self._engine) as db:

@@ -27,6 +27,7 @@ from .config import (
 from .db import create_db_engine
 from .directory import activate_foundation as activate_store
 from .directory import foundation_phase
+from .identity import InvalidLegacyIdentities
 from .migrations.runner import SchemaMismatch, require_head_connection
 from .migrations.runner import migrate as migrate_engine
 from .store import ServerStore
@@ -99,6 +100,9 @@ def _foundation_command(data: str, *, activate: bool) -> None:
                     phase = foundation_phase(db, read_only=True)
         finally:
             engine.dispose()
+    except InvalidLegacyIdentities as exc:
+        typer.echo(f"Foundation activation failed. {exc}", err=True)
+        raise typer.Exit(code=1) from None
     except Exception:
         typer.echo("Foundation command failed. Check connectivity and migrate to head.", err=True)
         raise typer.Exit(code=1) from None

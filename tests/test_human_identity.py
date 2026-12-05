@@ -1,0 +1,206 @@
+"""Human accounts across the directory cutover. SPDX-License-Identifier: AGPL-3.0-or-later"""
+
+import pytest
+from manthana.server.auth import PendingSignup
+from manthana.server.directory import activate_foundation, foundation_phase
+from manthana.server.migrations.runner import SchemaMismatch, migrate, require_head
+from manthana.server.signup import join_domain_org, provision_org, redeem_invite_join
+from manthana.server.store import ServerStore
+from sqlalchemy import text
+
+
+def google(subject):
+    from manthana.server.identity import IdentityKey
+
+    return IdentityKey("google", "https://accounts.google.com", subject)
+
+
+def test_binding_is_subject_based_and_project_roles_are_independent(head_store):
+    from manthana.server.identity import IdentityKey, attach_identity, find_user, set_membership
+
+    store = head_store
+    for org in ("one", "two"):
+        store.create_org(org, org)
+    store.upsert_actor("same@example.org", "one", "core")
+    store.upsert_identity("google:a", email="same@example.org", org_id="one", role="founder")
+    store.upsert_identity("google:b", email="same@example.org", org_id="one", role="engineer")
+    with store.transaction() as db:
+        a, b = find_user(db, google("a")), find_user(db, google("b"))
+        assert a and b and a != b
+        assert find_user(db, google("same@example.org")) is None
+        slack = IdentityKey("slack", "workspace", "a")
+        assert find_user(db, slack) is None
+        attach_identity(db, b, slack)
+        attach_identity(db, b, slack)
+        with pytest.raises(ValueError, match="already"):
+            attach_identity(db, a, slack)
+        assert find_user(db, slack) == b
+        set_membership(db, "two", a, "engineer")
+    store.upsert_identity("google:a", email="new@example.org", org_id="one", role="engineer")
+    members = {row.id: (row.email, row.role) for row in store.list_identities("one")}
+    assert members == {a: ("new@example.org", "founder"), b: ("same@example.org", "engineer")}
+    assert store.get_identity("google:a", org_id="two").role == "engineer"
+    assert store.set_identity_role(b, "two", "founder") is False
+    assert store.set_identity_role(b, "one", "founder") is True
+    assert store.set_identity_role("google:a", "two", "founder") is True
+    with store.transaction() as db:
+        assert find_user(db, google("a")) == a
+        assert db.execute(text("SELECT count(*) FROM identity")).scalar_one() == 0
+        assert (
+            db.execute(
+                text("SELECT count(*) FROM project_memberships WHERE capture_actor_id IS NOT NULL")
+            ).scalar_one()
+            == 0
+        )
+
+
+def test_migration_and_activation_reconcile_current_legacy_rows(legacy_db):
+    from manthana.server.identity import find_user
+
+    migrate(legacy_db, "0002_directory")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("UPDATE identity SET role='engineer'")
+        db.exec_driver_sql(
+            "INSERT INTO identity VALUES ('google:gone','private','legacy-org','founder',NULL,'t')"
+        )
+    assert migrate(legacy_db, "0003_users") == "0003_users"
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    with store.transaction() as db:
+        uid = find_user(db, google("legacy-founder"))
+        assert uid and find_user(db, google("gone"))
+    with legacy_db.begin() as db:
+        db.exec_driver_sql(
+            "UPDATE identity SET role='founder', email='renamed' WHERE id='google:legacy-founder'"
+        )
+        db.exec_driver_sql("DELETE FROM identity WHERE id='google:gone'")
+    store.upsert_identity("google:late", email="renamed", org_id="legacy-org", role="engineer")
+    assert store.get_identity("google:late") is not None
+    with store.transaction() as db:
+        assert find_user(db, google("late")) is None
+    activate_foundation(store)
+    activate_foundation(store)
+    with store.transaction() as db:
+        assert find_user(db, google("gone")) is None
+        assert find_user(db, google("legacy-founder")) == uid
+        assert find_user(db, google("late")) not in (None, uid)
+        assert db.execute(text("SELECT count(*) FROM users")).scalar_one() == 2
+    founder = store.get_identity("google:legacy-founder")
+    assert founder is not None
+    assert (founder.email, founder.role, founder.display_name, founder.created_at) == (
+        "renamed",
+        "founder",
+        "Legacy Founder",
+        "2026-01-01T00:00:00+00:00",
+    )
+    assert store.get_identity("engineer@example.org") is None
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("DELETE FROM identity")
+    assert len(store.list_identities("legacy-org")) == 2
+
+
+def test_activation_reports_only_counts_and_can_retry(legacy_db):
+    migrate(legacy_db, "0002_directory")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql(
+            "INSERT INTO identity VALUES ('bad:private','secret','legacy-org','founder',NULL,'t'),"
+            "('google:missing','secret','private-org','engineer',NULL,'t'),"
+            "('google:badrole','secret','legacy-org','private-role',NULL,'t')"
+        )
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    with pytest.raises(SchemaMismatch) as error:
+        activate_foundation(store)
+    for count in ("unmappable=1", "missing_org=1", "unsupported_role=1"):
+        assert count in str(error.value)
+    assert "secret" not in str(error.value) and "private" not in str(error.value)
+    with store.transaction() as db:
+        assert foundation_phase(db) == "legacy"
+        db.execute(text("DELETE FROM identity WHERE id <> 'google:legacy-founder'"))
+    activate_foundation(store)
+    assert len(store.list_identities("legacy-org")) == 1
+
+
+def test_head_checks_include_users_tables(head_store):
+    with head_store.engine.begin() as db:
+        db.exec_driver_sql("DROP TABLE linked_identities")
+    with pytest.raises(SchemaMismatch):
+        require_head(head_store.engine)
+
+
+@pytest.mark.parametrize("operation", ["create", "domain", "invite"])
+def test_signup_rolls_back_on_identity_failure(head_store, operation, monkeypatch):
+    from datetime import UTC, datetime
+
+    store = head_store
+    pending = PendingSignup("google:a", "a@example.org")
+    if operation != "create":
+        store.create_org("one", "One")
+        store.claim_domain("example.org", "one")
+        store.create_invite(
+            "single", org_id="one", team_id="team", expires_at=datetime(2099, 1, 1, tzinfo=UTC)
+        )
+    before = store.org_footprint("one")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("identity failed")
+
+    monkeypatch.setattr(store, "upsert_identity", fail)
+    with pytest.raises(RuntimeError, match="identity failed"):
+        if operation == "create":
+            provision_org(store, pending, "One")
+        elif operation == "domain":
+            join_domain_org(store, pending, "one")
+        else:
+            redeem_invite_join(store, pending.email, pending.identity_id, "single", None)
+    assert store.org_footprint("one") == before
+    if operation == "invite":
+        assert store.get_invite("single").uses_left == 1
+
+
+def test_unknown_member_identifier_is_an_unsuccessful_promotion(head_store):
+    head_store.create_org("one", "One")
+    assert head_store.set_identity_role("google:", "one", "founder") is False
+
+
+def test_domain_proof_holds_tenant_through_join(head_store):
+    from manthana.server.signup import domain_org_for
+    from sqlalchemy.exc import OperationalError
+
+    if head_store.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    head_store.create_org("one", "One")
+    head_store.claim_domain("example.org", "one")
+    with head_store.transaction() as joining:
+        assert domain_org_for(head_store, "a@example.org", db=joining) == "one"
+        with pytest.raises(OperationalError, match="could not obtain lock"):
+            with head_store.engine.begin() as purging:
+                purging.exec_driver_sql("SELECT id FROM org WHERE id='one' FOR UPDATE NOWAIT")
+
+
+def test_users_backfill_bounds_database_locks_and_restores_timeouts(legacy_db):
+    from manthana.server.migrations.runner import upgrade_connection
+    from sqlalchemy import event
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL transaction-local timeouts")
+    migrate(legacy_db, "0002_directory")
+    observed = []
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("SET LOCAL statement_timeout='23s'")
+        db.exec_driver_sql("SET LOCAL lock_timeout='17s'")
+
+        @event.listens_for(db, "before_cursor_execute")
+        def capture_timeouts(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().startswith("CREATE TABLE") and ".users " in statement:
+                observed.append(
+                    (
+                        conn.exec_driver_sql("SHOW statement_timeout").scalar_one(),
+                        conn.exec_driver_sql("SHOW lock_timeout").scalar_one(),
+                    )
+                )
+
+        upgrade_connection(db, "0003_users")
+        assert observed == [("5s", "5s")]
+        assert db.exec_driver_sql("SHOW statement_timeout").scalar_one() == "23s"
+        assert db.exec_driver_sql("SHOW lock_timeout").scalar_one() == "17s"

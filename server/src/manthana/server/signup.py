@@ -41,6 +41,7 @@ from typing import Annotated, Any
 
 from fastapi import Cookie, FastAPI, Query
 from fastapi.responses import RedirectResponse, Response
+from sqlmodel import Session
 
 from .auth import (
     AuthError,
@@ -122,7 +123,9 @@ def slugify(value: str) -> str:
 _MAX_ORG_ID_ATTEMPTS = 200
 
 
-def claim_org_id(store: ServerStore, base: str, name: str) -> str | None:
+def claim_org_id(
+    store: ServerStore, base: str, name: str, *, db: Session | None = None
+) -> str | None:
     """Create the org under the first free ``base``, ``base-2``, ``base-3``… and
     return the id that was actually taken, or None if the space is exhausted.
 
@@ -134,7 +137,7 @@ def claim_org_id(store: ServerStore, base: str, name: str) -> str | None:
     """
     for n in range(1, _MAX_ORG_ID_ATTEMPTS + 1):
         candidate = base if n == 1 else f"{base}-{n}"
-        if store.create_org_if_absent(candidate, name):
+        if store.create_org_if_absent(candidate, name, db=db):
             return candidate
     return None
 
@@ -258,12 +261,12 @@ def suggested_org_name(email: str) -> str:
     return email.partition("@")[0].replace(".", " ").title()
 
 
-def domain_org_for(store: ServerStore, email: str) -> str | None:
+def domain_org_for(store: ServerStore, email: str, *, db: Session | None = None) -> str | None:
     """The org that already claimed this WORK domain, if any. Always None for a
     public provider — a gmail.com claim would put every personal signup into one
     enormous shared org."""
     domain = email.rpartition("@")[2]
-    return None if is_public_domain(domain) else store.get_org_by_domain(domain)
+    return None if is_public_domain(domain) else store.get_org_by_domain(domain, db=db)
 
 
 def provision_org(
@@ -274,22 +277,23 @@ def provision_org(
     email = pending.email
     name = org_name.strip() or email.partition("@")[0]
 
-    org_id = claim_org_id(store, slugify(name), name)
-    if org_id is None:
-        return None
-    team_id = default_team_id(org_id)
-    store.create_team(team_id, org_id, "core")
-    # NO OrgQuotaRow is written: an absent row means the org falls back to
-    # config.llm_monthly_cap_usd. That is the current deliberate policy (grow
-    # first, meter later); to give self-serve orgs their own cap, write a row here.
-    domain = email.rpartition("@")[2]
-    if not is_public_domain(domain):
-        store.claim_domain(domain, org_id)
-    who = pending.display_name or None
-    store.upsert_actor(email, org_id, team_id, who)
-    store.upsert_identity(
-        pending.identity_id, email=email, org_id=org_id, role="founder", display_name=who
-    )
+    with store.transaction() as db:
+        org_id = claim_org_id(store, slugify(name), name, db=db)
+        if org_id is None:
+            return None
+        team_id = default_team_id(org_id)
+        store.create_team(team_id, org_id, "core", db=db)
+        # NO OrgQuotaRow is written: an absent row means the org falls back to
+        # config.llm_monthly_cap_usd. That is the current deliberate policy (grow
+        # first, meter later); to give self-serve orgs their own cap, write a row here.
+        domain = email.rpartition("@")[2]
+        if not is_public_domain(domain):
+            store.claim_domain(domain, org_id, db=db)
+        who = pending.display_name or None
+        store.upsert_actor(email, org_id, team_id, who, db=db)
+        store.upsert_identity(
+            pending.identity_id, email=email, org_id=org_id, role="founder", display_name=who, db=db
+        )
     _log.info("self-serve org created: org=%s by=%s", org_id, email)
     return org_id
 
@@ -303,16 +307,17 @@ def join_domain_org(store: ServerStore, pending: PendingSignup, org_id: str) -> 
     request: otherwise anyone could name an arbitrary org and join a tenant they
     have no relationship with.
     """
-    owner = domain_org_for(store, pending.email)
-    if owner is None or owner != org_id:
-        return None
-    team_id = store.onboarding_team(owner) or default_team_id(owner)
-    who = pending.display_name or None
-    store.upsert_actor(pending.email, owner, team_id, who)
-    store.upsert_identity(
-        pending.identity_id, email=pending.email, org_id=owner, role="engineer",
-        display_name=who,
-    )
+    with store.transaction() as db:
+        owner = domain_org_for(store, pending.email, db=db)
+        if owner is None or owner != org_id:
+            return None
+        team_id = store.onboarding_team(owner, db=db) or default_team_id(owner)
+        who = pending.display_name or None
+        store.upsert_actor(pending.email, owner, team_id, who, db=db)
+        store.upsert_identity(
+            pending.identity_id, email=pending.email, org_id=owner, role="engineer",
+            display_name=who, db=db,
+        )
     return owner
 
 
@@ -323,14 +328,15 @@ def redeem_invite_join(
     """Consume an invite and add the person to its org as an engineer. Returns the
     org id, or None when the invite is unknown, expired, or used up. Atomic, so a
     shared link cannot outlive its use count."""
-    invite = store.get_invite(code)
-    if invite is None or store.redeem_invite(code) is None:
-        return None
-    store.upsert_actor(pending_email, invite.org_id, invite.team_id, display_name)
-    store.upsert_identity(
-        identity_id, email=pending_email, org_id=invite.org_id, role="engineer",
-        display_name=display_name,
-    )
+    with store.transaction() as db:
+        invite = store.redeem_invite(code, db=db)
+        if invite is None:
+            return None
+        store.upsert_actor(pending_email, invite.org_id, invite.team_id, display_name, db=db)
+        store.upsert_identity(
+            identity_id, email=pending_email, org_id=invite.org_id, role="engineer",
+            display_name=display_name, db=db,
+        )
     return invite.org_id
 
 
@@ -422,12 +428,8 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
         display_name = profile.get("name") or None
 
         # 1. Someone we already know — straight back to where they belong.
-        known = store.get_identity(identity_id)
+        known = store.refresh_identity(identity_id, email=email, display_name=display_name)
         if known is not None:
-            store.upsert_identity(
-                identity_id, email=email, org_id=known.org_id, role=known.role,
-                display_name=display_name,
-            )
             token = session_token(
                 config, org_id=known.org_id, role=known.role, actor=email
             )

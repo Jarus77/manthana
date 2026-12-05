@@ -125,6 +125,8 @@ def reconcile_directory(db: Session) -> None:
 
 
 def activate_foundation(store: ServerStore) -> None:
+    from .identity import reconcile_identities
+
     with store.transaction() as db:
         require_head_connection(db.connection())
         if db.connection().dialect.name == "postgresql":
@@ -139,9 +141,10 @@ def activate_foundation(store: ServerStore) -> None:
             db.execute(
                 text(
                     "LOCK TABLE org, team, actor, invite, released_compaction, "
-                    "revoked_token IN SHARE MODE"
+                    "revoked_token, identity IN SHARE MODE"
                 )
             )
         reconcile_directory(db)
+        reconcile_identities(db)
         db.execute(text("DELETE FROM directory_journal"))
         db.execute(text("UPDATE foundation_state SET phase='active' WHERE id=1"))
