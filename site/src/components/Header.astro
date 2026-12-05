@@ -1,0 +1,19 @@
+---
+import Lockup from "./Lockup.astro";
+---
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast wrap">
+  <Lockup/>
+  <nav aria-label="Main navigation">
+    <a href="/#loop">The churning</a><a href="/#wiki">Team wiki</a><a href="/#open-source">Open source</a>
+  </nav>
+  <a class="sign" href="https://api.latentspaces.in">Sign in ↗</a>
+  <details class="mobile-menu"><summary>Index</summary><nav aria-label="Site index">
+    <a href="/#loop">The churning</a><a href="/#wiki">Team wiki</a><a href="/#open-source">Open source</a><a href="https://api.latentspaces.in">Sign in ↗</a>
+  </nav></details>
+</header>
+<script>
+  const menu = document.querySelector<HTMLDetailsElement>('.mobile-menu');
+  menu?.addEventListener('click', e => { if ((e.target as Element).closest('a')) menu.open = false; });
+  document.addEventListener('keydown', e => { if (menu?.open && e.key === 'Escape') { menu.open = false; menu.querySelector('summary')?.focus(); } });
+</script>

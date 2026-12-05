@@ -1,0 +1,144 @@
+---
+import Ink from "./Ink.astro";
+const frames = [
+  ["a", "35.06"],
+  ["b", "35.45"],
+  ["c", "36.60"],
+];
+---
+
+<section class="hero wrap" id="hero" aria-labelledby="hero-title">
+  <div class="hero-copy">
+    <div class="slug">
+      <i></i> Open-source team wiki <span>/ v0.7.9</span>
+    </div>
+    <h1 id="hero-title">
+      The <br />
+      <em>
+        Churning<span>.</span>
+        <Ink />
+      </em>
+    </h1>
+    <p>
+      Manthana builds your team’s wiki from the coding sessions you release.
+      Follow an article back to its sources.
+    </p>
+    <div class="actions">
+      <a class="stamp" href="https://api.latentspaces.in">
+        Try the pilot <span>↗</span>
+      </a>
+      <a class="ink-link" href="#loop">
+        Follow a correction ↓
+      </a>
+    </div>
+  </div>
+  <figure class="hero-art">
+    <div class="ink-plate">
+      <img
+        class="bloom"
+        src="/media/bloom.webp"
+        width="832"
+        height="762"
+        fetchpriority="high"
+        alt="A drop of dark blue ink opening into fine folds in water."
+      />
+      <video
+        class="cover-film"
+        id="drop-film"
+        muted
+        playsinline
+        preload="none"
+        poster="/media/bloom.webp"
+        data-src="/media/drop-study.mp4"
+        hidden
+        aria-label="Four-second film of blue ink spreading in water"
+      ></video>
+    </div>
+    <svg
+      class="register"
+      viewBox="0 0 620 450"
+      aria-hidden="true"
+      preserveAspectRatio="none"
+      fill="none"
+    >
+      <path
+        d="M21 212C10 100 132 11 315 13s285 89 283 214-132 210-286 208C155 432 35 362 19 269"
+        stroke="currentColor"
+        stroke-width=".9"
+      />
+      <path
+        d="m12 198 18-2m-6-9 2 18m562 38 22-1m-10-9 1 20M303 4v17m-9-9h19"
+        stroke="currentColor"
+      />
+    </svg>
+    <span class="deva cover-name" lang="sa" aria-hidden="true">
+      मंथन
+    </span>
+    <div class="filmstrip" aria-hidden="true">
+      {frames.map(([id, time]) => (
+        <div>
+          <img
+            src={"/media/still-" + id + ".webp"}
+            width="180"
+            height="172"
+            alt=""
+          />
+          <small>{time} s</small>
+        </div>
+      ))}
+    </div>
+    <figcaption>
+      <Ink kind="arrow" />
+      <button
+        type="button"
+        class="film-toggle"
+        aria-controls="drop-film"
+      >
+        <span class="film-action">Play ink study</span> <small>4 s</small>
+      </button>
+      <noscript><style is:inline>.film-toggle{display:none}</style><a href="/media/drop-study.mp4">Play ink study</a></noscript>
+    </figcaption>
+  </figure>
+  <div class="hero-foot">
+    <span>
+      <em>Manthana</em> means “churning” in Sanskrit.
+    </span>
+    <span class="folio">Latent Space Labs &nbsp; / &nbsp; Field notes</span>
+  </div>
+</section>
+
+<script>
+  const film = document.querySelector<HTMLVideoElement>(".cover-film")!;
+  const toggle = document.querySelector<HTMLButtonElement>(".film-toggle")!;
+  const label = toggle.querySelector(".film-action")!;
+  toggle.addEventListener("click", async () => {
+    if (!film.paused) {
+      film.pause();
+      return;
+    }
+    if (!film.src) film.src = film.dataset.src!;
+    try {
+      await film.play();
+    } catch {
+      film.hidden = true;
+      label.textContent = "Retry ink study";
+    }
+  });
+  film.addEventListener("playing", () => {
+    film.hidden = false;
+    label.textContent = "Pause study";
+  });
+  film.addEventListener("pause", () => {
+    label.textContent = "Play ink study";
+  });
+  film.addEventListener("ended", () => {
+    film.hidden = true;
+    label.textContent = "Replay ink study";
+  });
+  new IntersectionObserver(([entry]) => {
+    if (!entry.isIntersecting) film.pause();
+  }).observe(toggle);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) film.pause();
+  });
+</script>

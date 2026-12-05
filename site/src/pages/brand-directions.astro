@@ -1,0 +1,76 @@
+---
+import Page from "../layouts/Page.astro";
+import BotMark from "../components/BotMark.astro";
+import Lockup from "../components/Lockup.astro";
+import "@fontsource/newsreader/latin-400.css";
+import "@fontsource/barlow/latin-400.css";
+import "@fontsource/barlow-condensed/latin-600.css";
+import "@fontsource-variable/atkinson-hyperlegible-next/wght.css";
+const directions = [
+  {
+    name: "Marginalia",
+    type: "Spectral / Source Sans 3",
+    line: "A working edition of the team wiki.",
+    palette: ["#F7F5EF", "#202339", "#383E91", "#754900"],
+    specimen: "Release cutoff",
+    class: "marginalia",
+  },
+  {
+    name: "Soundings",
+    type: "Newsreader / Barlow",
+    line: "Field notes from the source.",
+    palette: ["#E8F4F3", "#103B42", "#005C69", "#84420D"],
+    specimen: "At the source",
+    class: "soundings",
+  },
+  {
+    name: "Workshop",
+    type: "Barlow Condensed / Atkinson Hyperlegible Next",
+    line: "A shared bench for work in progress.",
+    palette: ["#F1F0F4", "#24212D", "#832943", "#61522A"],
+    specimen: "The release desk",
+    class: "workshop",
+  },
+];
+---
+
+<Page title="Brand directions | Manthana" hidden>
+  <main class="wrap directions">
+    <Lockup />
+    <div class="eyebrow">
+      <i></i> Brand studies
+    </div>
+    <h1>
+      Three <em>directions.</em>
+    </h1>
+    <div class="direction-grid">
+      {directions.map((d, i) => (
+        <article
+          class={"direction " + d.class}
+          style={"--field:" + d.palette[0] + ";--tone:" + d.palette[2]}
+        >
+          <div class="direction-header">
+            <h2>{d.name}</h2>
+            {!i && <span class="badge live">Chosen</span>}
+          </div>
+          <div class="mini-hero">
+            <BotMark size={37} />
+            <h3>{d.specimen}</h3>
+            <p>{d.line}</p>
+          </div>
+          <div class="specimen">
+            Aa <small>{d.type}</small>
+          </div>
+          <div class="swatches">
+            {d.palette.map((c) => (
+              <div>
+                <i style={"background:" + c}></i>
+                <span>{c}</span>
+              </div>
+            ))}
+          </div>
+        </article>
+      ))}
+    </div>
+  </main>
+</Page>

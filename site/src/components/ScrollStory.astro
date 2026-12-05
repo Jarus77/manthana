@@ -1,0 +1,125 @@
+---
+import Ink from "./Ink.astro";
+const steps = [
+  ["Ask", "Ivo · Release thread", "When do we close submissions?", ""],
+  [
+    "Cite",
+    "Manthana · Reply",
+    "“Submit by Thursday.”",
+    "[1] Release checklist, revision 7",
+  ],
+  [
+    "Correct",
+    "Mira · Release owner",
+    "Thursday at 16:00 UTC.",
+    "The checklist left out the time.",
+  ],
+  [
+    "Learn",
+    "Manthana · Wants to learn",
+    "Add the cutoff time?",
+    "Sent to Mira for review.",
+  ],
+  [
+    "Accept",
+    "Release checklist · Revision 8",
+    "Submit by Thursday, 16:00 UTC.",
+    "Accepted by Mira · Cites her reply in the release thread",
+  ],
+];
+---
+
+<section class="loop band" id="loop" aria-labelledby="loop-title">
+  <div class="wrap">
+    <div class="running">
+      <span>01 / The churning loop</span>
+      <span>Design preview</span>
+    </div>
+    <div class="loop-layout">
+      <div class="loop-copy">
+        <h2 id="loop-title">
+          A correction
+          <br />
+          in the <em>margin.</em>
+        </h2>
+        <p>
+          Follow a release deadline from a team question to the line Mira
+          approves.
+        </p>
+        <div class="margin-edit" aria-hidden="true">
+          <s>Thursday</s> <span>at 16:00 UTC</span>
+          <Ink kind="arrow" />
+        </div>
+      </div>
+      <div class="proof-book">
+        <div class="proof-pages" aria-live="polite">
+          {steps.map(([verb, by, line, source], i) => (
+            <article class="proof" data-step={i} hidden={i !== 0}>
+              <div class="proof-top">
+                <span>Release desk</span>
+                <span>Slip 0{i + 1} / 05</span>
+              </div>
+              <span aria-hidden="true" class="slip-numeral">
+                0{i + 1}
+              </span>
+              <span class="step-verb">{i === 4 ? "Accepted" : verb}</span>
+              <p class="quote">
+                {line.includes("16:00 UTC") ? (
+                  <>
+                    {line.split("16:00 UTC")[0]}
+                    <span class="cutoff">
+                      16:00 UTC
+                      <Ink />
+                    </span>
+                    .
+                  </>
+                ) : (
+                  line
+                )}
+                {i === 1 && <sup>[1]</sup>}
+              </p>
+              <div class="by">{by}</div>
+              {source && <div class="proof-foot">{source}</div>}
+            </article>
+          ))}
+        </div>
+        <nav class="steps" aria-label="Steps in the churning loop">
+          {steps.map(([verb], i) => (
+            <button aria-pressed={i === 0} data-select={i}>
+              <small>0{i + 1}</small>
+              {verb}
+            </button>
+          ))}
+        </nav>
+      </div>
+    </div>
+  </div>
+</section>
+<noscript>
+  <style>
+    .proof-pages {
+      display: block !important;
+    }
+    .proof[hidden] {
+      display: block !important;
+      visibility: visible !important;
+    }
+    .steps {
+      display: none;
+    }
+  </style>
+</noscript>
+<script>
+  const buttons = [
+    ...document.querySelectorAll<HTMLButtonElement>("[data-select]"),
+  ];
+  const pages = [...document.querySelectorAll<HTMLElement>("[data-step]")];
+  buttons.forEach((button, i) =>
+    button.addEventListener("click", () => {
+      buttons.forEach((b, n) =>
+        b.setAttribute("aria-pressed", String(i === n)),
+      );
+      pages.forEach((p, n) => (p.hidden = n !== i));
+    }),
+  );
+</script>

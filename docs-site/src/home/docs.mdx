@@ -1,0 +1,52 @@
+---
+title: Documentation
+description: Guides for founders, invited engineers, solo users and operators, plus architecture, privacy, commands and environment settings.
+template: splash
+hero:
+  title: Manthana documentation
+  tagline: Find the next step for your role, or search for a command, setting or symptom.
+---
+
+## Pick your path
+
+<div class="path-grid not-content">
+
+<div class="path-card">
+  <h3><a href="/founders/">Founders &amp; admins</a></h3>
+  <p>Setting Manthana up for a team.</p>
+  <p>Provision an org, invite engineers, set the privacy posture and AI budget, read the wiki and the weekly digest.</p>
+</div>
+
+<div class="path-card">
+  <h3><a href="/engineers/">Engineers</a></h3>
+  <p>You were sent an invite.</p>
+  <p>Install in one command, know exactly what leaves your laptop and when, hold or hide anything you want to.</p>
+</div>
+
+<div class="path-card">
+  <h3><a href="/solo/">Solo &amp; independent use</a></h3>
+  <p>No company, no server, no API key.</p>
+  <p>Run <code>manthana solo</code> and get the whole thing locally: your own wiki, grounded questions over your own work, mined skills.</p>
+</div>
+
+<div class="path-card">
+  <h3><a href="/self-hosting/">Self-hosting</a></h3>
+  <p>Running the server for someone else.</p>
+  <p>Deploy the server + wiki client behind HTTPS, manage secrets, upgrade safely.</p>
+</div>
+
+</div>
+
+## Look up the details
+
+| Page | What's in it |
+|---|---|
+| [How Manthana works](/reference/architecture/) | The pipeline end to end, the two-layer model, where every piece of data lives |
+| [Privacy & security model](/reference/privacy/) | Local data, release and raw-turn sync, redaction, k-anonymity, `privacy_mode`, audit trails |
+| [CLI reference](/reference/cli/) | Every `manthana` and `manthana-server` command and flag |
+| [Environment variables](/reference/environment/) | Every `MANTHANA_*` variable, its default, and what it does |
+| [Troubleshooting](/troubleshooting/) | Symptom → cause → fix, starting with `doctor` |
+
+## Something missing from the wiki?
+
+Start with the diagnostic commands and check release, sync and server processing in order. [Troubleshoot](/troubleshooting/) · [Read the source](https://github.com/Jarus77/manthana)

@@ -1,0 +1,28 @@
+{
+  "name": "manthana-marketing",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@fontsource-variable/atkinson-hyperlegible-next": "^5.3.0",
+    "@fontsource-variable/source-sans-3": "^5.3.1",
+    "@fontsource/barlow": "^5.3.0",
+    "@fontsource/barlow-condensed": "^5.3.0",
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/kalam": "^5.3.0",
+    "@fontsource/newsreader": "^5.3.0",
+    "@fontsource/spectral": "^5.3.0",
+    "@fontsource/tiro-devanagari-sanskrit": "^5.3.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "astro": "~7.3.8",
+    "motion": "^12.43.0",
+    "tailwindcss": "^4.3.5",
+    "three": "^0.187.0"
+  }
+}

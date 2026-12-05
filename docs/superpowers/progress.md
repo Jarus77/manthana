@@ -11,14 +11,35 @@ Read this first after any context reset.
 
 ## Status
 - 2026-12-05: prod redeployed (v0.7.9, ECS desired 1). Design approved + pushed (e167037).
-- 2026-12-05: Codex drafting v0.8 plans: app (docs/superpowers/plans/2026-12-05-v0.8-foundation-app.md), infra (manthana-infra/docs/plans/2026-12-05-v0.8-staging-infra.md).
+- 2026-12-05: v0.8 plans written + critic-revised. App plan = 32 tasks (55c0165). Infra plan = 8 tasks (critic running). Landing plan: docs/superpowers/plans/landing-page.md.
+- 2026-12-05 18:35: Codex sandbox can't write .git → runner (run_tasks2.sh) now commits on Codex's behalf. App task 1 committed (6eed093: v0.7.9 schema fixture + SQLite/PG test lanes, 902 tests green). Infra runner restarted in PREPARE-ONLY mode, tasks 1,1B,2,2A,2B,2C,3.
+- 2026-12-05 18:29: app runner started on branch `v0.8-foundation`, tasks 1–8 (`~/code/orchestrator/run_tasks.sh`, log ~/code/codex-logs/v08app/run.log).
+
+- 2026-12-05 19:36: app tasks 1–2 done & pushed on `v0.8-foundation` (a0c6013). Infra: baseline drift fixed by merging `latentspaces-homepage` into infra main (5249252, avoided deleting live homepage resources); infra tasks 1, 1B, 2 prepared (prepare-only) on `v0.8-staging`. Runners now on app task 3 and infra task 2A.
+- Review policy: reviewers mark [BLOCKING]/[minor]; 3 fix rounds; REVIEW_EXTRA scopes severity (app: ~/code/orchestrator/app-review-extra.md). Deferred exotic findings: ~/code/orchestrator/deferred-findings.md.
+
+- 2026-12-05 21:25: PUBLIC SITE LIVE at https://docs.latentspaces.in (owner asked to publish). Built from landing-v1 (merged to main), s3 sync --delete to manthana-docs-086561632645 + CloudFront EWIVFW4ZR0KIU invalidation. Backup of the previous site: ~/code/orchestrator/site-backups/docs-20261205-2123 (restore = s3 sync that dir back --delete + invalidate).
+
+- 2026-12-05 22:50: MAIN SITE LIVE — https://latentspaces.in (+www) serves 'The Churning' (site/, merged from site-v1). Company page moved unchanged to https://labs.latentspaces.in. Docs unchanged at docs.latentspaces.in. Infra: site-apex merged to infra main; full terraform plan = no changes. Publish site: cd site && npm run build && aws s3 sync dist/ s3://manthana-site-086561632645 --delete && aws cloudfront create-invalidation --distribution-id E1JQ5Z2S48LSLC --paths '/*'.
+
+## Orchestration notes
+- ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
+- Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
+- Codex sandbox needs writable roots for ~/.cache/uv, ~/.npm (already in run_tasks.sh). Env notes for implementers: ~/code/orchestrator/env-notes.md.
 
 ## Owner requests (standing)
 - Use Claude in Chrome to walk the UI on staging/prod after each version and confirm everything works; send the owner links when ready for feedback.
 - Landing page (latentspaces.in apex + Manthana marketing pages) must clearly explain what the product does. Reference: promptql.io landing + all sub-pages (structure and clarity only, own brand). Track: draft during v0.9, ship with each version reflecting only what's live.
 - Parallelism approved: run several Codex sessions (and Codex subagents) at once. Parallel code tasks each get their own git worktree/branch (`codex exec --worktree` or `git worktree add`) and merge back after review, so they never clobber each other.
 - UI verification split: Codex runs the routine browser checks with its Playwright MCP (`playwright` server is enabled in ~/.codex/config.toml) after every staging deploy (click through flows, screenshots to ~/code/codex-logs/screens/, console errors); Claude does the final Chrome walkthrough at version boundaries before sending the owner links.
+- BRAND (owner, 2026-12-05): build a real brand, not just a page. Take UI/UX inspiration from promptql.io and best-in-class peers (Pinterest/Dribbble/galleries for inspiration only — never copy third-party assets). Design the bot character + state system, rooms/TV, learn cards. Original assets: code-native SVG/CSS/motion first; AI-generated raster/video (Higgsfield) for hero imagery. Track: docs/brand/ (Codex brand job running) → present 3 directions with a recommended one, proceed with recommended, owner can switch → apply tokens to web/ + docs-site/.
+- COPY (owner, 2026-12-05): all website/docs/API/UI copy must read human — apply ~/code/orchestrator/humanizer-rules.md (Humanizer skill: no AI tells, no not-X-but-Y, no forced triads, no sales fluff) to every public text.
+- DOMAINS (owner, 2026-12-05): Manthana becomes the main site at latentspaces.in + www. The current Latent Space company homepage moves unchanged to labs.latentspaces.in (linked from Manthana's footer). docs.latentspaces.in stays the docs. Terraform prepared in worktree ~/code/manthana-infra-site (branch site-apex); Claude applies after reviewing the plan (owner-approved). Launch the apex together with the brand pass so it goes live branded.
+- SITE LOOK (owner, 2026-12-05): not text-heavy. Visual storytelling, bold typographic hierarchy (varied sizes/weights/colors), scroll-driven animations, sections with different flavours (dark/light bands, gradients, bento grids, product mockups), studied from promptql.io and recent startup launch sites. Decision: the apex marketing site becomes a separate static Astro project `site/` (Tailwind + scroll/motion animations), deployed to the new manthana-site bucket; docs-site stays docs-only.
+- SITE v2 (owner verdict 2026-12-05: first pass "too AI-ish" — template shapes, rounded-square logo tile, stock buttons, generated mountains, no real photo/video/3D/craft). New direction "The Churning": real Unsplash/Pexels photos, real Pexels/Coverr/Mixkit video (ink in water, whirlpool), Devanagari "मंथन" calligraphy, hand-drawn SVG ink annotations, deckled paper/collage shapes, one three.js 3D moment, asymmetric editorial grid. Licensed sources only (Pinterest = inspiration only); every asset listed on /credits. AI-generated images dropped.
+- NO RELIGIOUS IMAGERY (owner, hard rule): no deities, Samudra Manthan art, myth references or storytelling anywhere in brand/site/app. Churning stays secular (ink in water, whirlpool, sorting notes).
 - Ask the owner only for genuinely critical decisions. They will re-run `aws login` periodically.
 
 ## Blockers needing the owner
-- (none yet)
+- **Live AWS changes (terraform apply, secrets, prod DB ACL) are NOT done autonomously** — Claude Code's safety classifier blocked delegating them. Codex prepares Terraform + saved plans in prepare-only mode; every pending apply with its exact commands and plan summary is in manthana-infra/docs/plans/v0.8-pending-applies.md for the owner to run/approve.
+- Staging Google OAuth client + Slack app credentials need the owner's Google Cloud / Slack accounts (listed as OWNER-NEEDED in the pending-applies doc).
