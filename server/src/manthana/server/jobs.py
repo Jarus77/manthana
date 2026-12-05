@@ -15,18 +15,24 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Engine, literal_column, text
+from sqlalchemy import Engine, Insert, literal_column, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session, col, select
 
 from .directory import foundation_phase
 from .store import ServerStore
-from .tables import JobReceiptRow, JobRow, ScheduleCursorRow
+from .tables import JobReceiptRow, JobRow, OrgRow, ScheduleCursorRow
 
 _ACTIVE = ("queued", "running")
 _LEASE_SECONDS = 60
 _MAX_ATTEMPTS = 5
+# Aggregate counts returned by the enrichment, consolidation and overview passes.
+_SYSTEM_COUNTERS = frozenset({
+    "enriched", "waiting", "rationale", "failed", "abandoned", "quota_blocked",
+    "consolidated", "new_notes", "supported", "disputed", "refined",
+    "written", "skipped_unchanged", "skipped_human", "insufficient",
+})
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,13 @@ def _db_clock(db: Session) -> float:
 
 def _insert(db: Session, model):
     return pg_insert(model) if db.get_bind().dialect.name == "postgresql" else sqlite_insert(model)
+
+
+def _applied(db: Session, stmt: Insert) -> bool:
+    # Each upsert affects zero or one row. SQLite before 3.35 cannot use RETURNING.
+    if db.get_bind().dialect.name == "sqlite":
+        return db.exec(stmt.inline()).rowcount == 1
+    return db.execute(stmt.returning(literal_column("1"))).scalar_one_or_none() is not None
 
 
 def _require_active(db: Session) -> None:
@@ -103,19 +116,22 @@ class JobQueue:
         db: Session | None = None,
         initiating_uid: str | None = None,
         grant_fingerprint: str | None = None,
+        grant_revocation_key: str | None = None,
         grant_expires_at: int | None = None,
     ) -> str:
         """Enqueue once per scope/kind/key. Global jobs carry only scheduling metadata."""
         if org_id is None and (payload or kind == "mine" or initiating_uid is not None):
             raise ValueError("Global jobs cannot carry tenant data")
-        delegation = (initiating_uid, grant_fingerprint, grant_expires_at)
+        delegation = (initiating_uid, grant_fingerprint, grant_revocation_key, grant_expires_at)
         if any(v is not None for v in delegation) and (
             not initiating_uid
-            or not grant_fingerprint
             or grant_expires_at is None
-            or not re.fullmatch(r"[0-9a-f]{64}", grant_fingerprint)
+            or not all(re.fullmatch(r"[0-9a-f]{64}", v or "")
+                       for v in (grant_fingerprint, grant_revocation_key))
         ):
-            raise ValueError("Delegated jobs require a UID, SHA-256 fingerprint and expiry")
+            raise ValueError(
+                "Delegated jobs require a UID, credential fingerprint, revocation key and expiry"
+            )
         with nullcontext(db) if db is not None else self._store.transaction() as session:
             _require_active(session)
             scope = _scope(org_id)
@@ -136,12 +152,12 @@ class JobQueue:
                     attempts=0,
                     initiating_uid=initiating_uid,
                     grant_fingerprint=grant_fingerprint,
+                    grant_revocation_key=grant_revocation_key,
                     grant_expires_at=grant_expires_at,
                 )
                 .on_conflict_do_nothing()
-                .returning(col(JobRow.id))
             )
-            if session.execute(stmt).scalar_one_or_none() is not None:
+            if _applied(session, stmt):
                 return jid
             row = session.exec(
                 select(JobRow).where(JobRow.scope == scope, JobRow.kind == kind, JobRow.key == key)
@@ -150,7 +166,8 @@ class JobQueue:
                 raise ValueError("Another mine is active for this project")
             if (
                 json.dumps(row.payload, sort_keys=True) != json.dumps(payload, sort_keys=True)
-                or (row.initiating_uid, row.grant_fingerprint, row.grant_expires_at) != delegation
+                or (row.initiating_uid, row.grant_fingerprint, row.grant_revocation_key,
+                    row.grant_expires_at) != delegation
             ):
                 raise ValueError("Conflicting payload or delegation for this job key")
             return row.id
@@ -191,6 +208,12 @@ class JobQueue:
 
     def _owned(self, db: Session, lease: JobLease) -> tuple[JobRow, float]:
         _require_active(db)
+        if lease.org_id is not None and db.get_bind().dialect.name == "postgresql":
+            # Match delete_org's parent-first lock order before an effect takes the receipt FK.
+            db.exec(
+                select(OrgRow.id).where(OrgRow.id == lease.org_id)
+                .with_for_update(read=True, key_share=True)
+            ).first()
         row = db.exec(
             select(JobRow)
             .where(JobRow.id == lease.id)
@@ -230,8 +253,11 @@ class JobQueue:
                 row, _ = self._owned(session, lease)
             except LeaseLost:
                 return False
-            if row.org_id is None and result:
-                raise ValueError("Global jobs cannot store tenant results")
+            if row.org_id is None and any(
+                key not in _SYSTEM_COUNTERS or type(value) is not int or value < 0
+                for key, value in result.items()
+            ):
+                raise ValueError("System job results require named, nonnegative integer counters")
             row.state, row.result, row.error = "done", result, None
             row.token = row.worker = None
             session.flush()
@@ -253,18 +279,17 @@ class JobQueue:
                 row.available_at = now + 5 * 2 ** (row.attempts - 1)
             return True
 
-    def record_receipt(self, db: Session, lease: JobLease, item_key: str) -> bool:
-        """Return true once per item. Apply its effect in the same transaction."""
+    def record_receipt(
+        self, db: Session, lease: JobLease, item_key: str, *, org_id: str | None = None
+    ) -> bool:
+        """Apply the effect in this transaction only if its org's receipt is new."""
         self.guard(db, lease)
-        if lease.org_id is None:
-            raise ValueError("Item receipts require a tenant job")
-        stmt = _insert(db, JobReceiptRow).values(job_id=lease.id, item_key=item_key)
-        return (
-            db.execute(
-                stmt.on_conflict_do_nothing().returning(col(JobReceiptRow.job_id))
-            ).scalar_one_or_none()
-            is not None
-        )
+        if org_id is None:
+            org_id = lease.org_id
+        if org_id is None or (lease.org_id is not None and lease.org_id != org_id):
+            raise ValueError("Receipt owner must be the affected org and match any tenant lease")
+        stmt = _insert(db, JobReceiptRow).values(job_id=lease.id, org_id=org_id, item_key=item_key)
+        return _applied(db, stmt.on_conflict_do_nothing())
 
     def schedule_due(
         self,
@@ -295,10 +320,9 @@ class JobQueue:
                     set_={"next_due": due},
                     where=col(ScheduleCursorRow.next_due) <= now,
                 )
-                .returning(col(ScheduleCursorRow.kind))
             )
             with session.begin_nested():
-                if session.execute(stmt).scalar_one_or_none() is None:
+                if not _applied(session, stmt):
                     return None
                 return self.enqueue(org_id, kind, f"schedule:{now}", payload, db=session)
 

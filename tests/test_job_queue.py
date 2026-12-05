@@ -8,10 +8,16 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
+from manthana.server import ServerConfig, ServerStore
+from manthana.server.auth import issue_user_session
 from manthana.server.db import create_db_engine
+from manthana.server.identity import provision_named_seat
 from manthana.server.jobs import LeaseLost, latest_mine, lookup_active_mine, open_queue
 from manthana.server.migrations.runner import migrate, require_head
-from sqlalchemy import inspect, text
+from manthana.server.permissions import resolve_principal
+from manthana.server.tables import OrgRow
+from sqlalchemy import event, inspect, text
+from sqlalchemy.exc import OperationalError
 
 
 @pytest.mark.parametrize("previous", [None, "0005_audit"])
@@ -21,6 +27,36 @@ def test_jobs_migration(db_engine, previous):
     for _ in range(2):
         assert migrate(db_engine, "0006_jobs") == "0006_jobs"
     assert {"jobs", "job_receipts", "schedule_cursors"} <= set(inspect(db_engine).get_table_names())
+
+
+def test_receipt_owner_upgrade_preserves_effects_and_fences_old_grants(db_engine):
+    migrate(db_engine, "0006_jobs")
+    store = ServerStore(db_engine)
+    store.create_org("alpha", "Alpha")
+    with store.transaction() as db:
+        db.execute(text("""
+            INSERT INTO jobs (id, org_id, scope, kind, key, state, payload, created_at,
+                              available_at, attempts, initiating_uid, grant_fingerprint,
+                              grant_expires_at, token, worker)
+            VALUES ('mine', 'alpha', 'org:alpha', 'mine', 'first', 'running', '{}', 0,
+                    60, 1, 'user', :fingerprint, 900, 'old-token', 'old-worker')
+        """), {"fingerprint": "a" * 64})
+        db.execute(text("INSERT INTO job_receipts (job_id, item_key) VALUES ('mine', 'item')"))
+    assert store.org_footprint("alpha")["job_receipts"] == 1
+    # Purge rehearsals also run on the original revision.
+    with store.transaction() as db:
+        assert store.delete_org("alpha", db=db)["job_receipts"] == 1
+        db.rollback()
+    for _ in range(2):
+        assert migrate(db_engine) == "0006_receipt_owners"
+    with store.transaction() as db:
+        assert db.execute(text("SELECT job_id, org_id, item_key FROM job_receipts")).one() == (
+            "mine", "alpha", "item"
+        )
+    queue = open_queue(db_engine)
+    row = queue.get("mine")
+    assert row and row.state == "dead" and row.token is None and row.error == "unauthorized"
+    assert store.delete_org("alpha")["job_receipts"] == 1
 
 
 def race(fn):
@@ -70,6 +106,24 @@ def test_pg_claim_skips_locked_first_job(head_store):
             db.rollback()  # unblock the contender even if its timeout assertion failed
 
 
+def test_tenant_guard_locks_org_before_receipt_and_purge(head_store):
+    if head_store.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    queue = open_queue(head_store.engine)
+    head_store.create_org("org", "Org")
+    queue.enqueue("org", "work", "once", {})
+    lease = queue.claim("worker")
+    assert lease
+    with head_store.transaction() as effect:
+        queue.guard(effect, lease)
+        # Purge must wait at its first row lock, before it can block this receipt's FK.
+        with pytest.raises(OperationalError) as blocked, head_store.transaction() as purge:
+            purge.execute(text("SELECT id FROM org WHERE id='org' FOR UPDATE NOWAIT"))
+        assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+        assert queue.record_receipt(effect, lease, "item")
+    assert head_store.delete_org("org")["job_receipts"] == 1
+
+
 def test_expiry_fences_effects_and_reclaim(head_store):
     now = [1000]
     queue = open_queue(head_store.engine, clock=lambda db: now[0])
@@ -112,6 +166,58 @@ def test_expiry_fences_effects_and_reclaim(head_store):
     assert not queue.finish(new, {"total": 2})
     row = queue.get(jid)
     assert row and row.state == "done" and row.result == {"total": 1}
+
+
+def test_system_pass_reclaim_skips_committed_effects_by_org(head_store):
+    now = [100]
+    queue = open_queue(head_store.engine, clock=lambda db: now[0])
+    for org in ("alpha", "beta"):
+        head_store.create_org(org, org)
+    jid = queue.schedule_due(None, "enrich", 300, {})
+    lease = queue.claim("first")
+    assert lease and lease.id == jid
+    with head_store.transaction() as db:
+        with pytest.raises(ValueError):
+            queue.record_receipt(db, lease, "same-item")
+        assert queue.record_receipt(db, lease, "same-item", org_id="alpha")
+        db.execute(text("UPDATE org SET name=name || '!' WHERE id='alpha'"))
+
+    now[0] += 60
+    new = queue.claim("second")
+    assert new and new.id == jid and new.attempt == 2
+    with head_store.transaction() as db:
+        with pytest.raises(LeaseLost):
+            queue.record_receipt(db, lease, "late", org_id="beta")
+        for org in ("alpha", "beta"):
+            if queue.record_receipt(db, new, "same-item", org_id=org):
+                db.execute(text("UPDATE org SET name=name || '!' WHERE id=:org"), {"org": org})
+    for org in ("alpha", "beta"):
+        assert head_store.get_org(org).name == org + "!"
+    for invalid in ({"alpha": 1}, {"orgs": ["alpha"]}, {"enriched": "alpha"},
+                    {"enriched": True}, {"enriched": -1}):
+        with pytest.raises(ValueError):
+            queue.finish(new, invalid)
+    assert queue.finish(new, {"enriched": 2})
+    assert jid
+    row = queue.get(jid)
+    assert row and row.state == "done" and row.result == {"enriched": 2}
+    assert head_store.delete_org("alpha")["job_receipts"] == 1
+    with head_store.transaction() as db:
+        assert db.execute(text("SELECT job_id, org_id, item_key FROM job_receipts")).all() == [
+            (jid, "beta", "same-item")
+        ]
+    assert queue.get(jid) is not None
+
+
+def test_tenant_receipt_cannot_name_another_org(head_store):
+    for org in ("alpha", "beta"):
+        head_store.create_org(org, org)
+    queue = open_queue(head_store.engine)
+    queue.enqueue("alpha", "work", "once", {})
+    lease = queue.claim("worker")
+    assert lease
+    with head_store.transaction() as db, pytest.raises(ValueError):
+        queue.record_receipt(db, lease, "item", org_id="beta")
 
 
 def test_retry_progression_and_dead_fifth_attempt(head_store):
@@ -174,27 +280,76 @@ def test_schedule_due_atomic_and_monotone(head_store):
     assert queue.schedule_due("org", "sweep", 30, {}) not in [None, *ids]
 
 
+def test_enqueue_flushes_parent_org_in_effect_transaction(head_store):
+    queue = open_queue(head_store.engine)
+    with head_store.transaction() as db:
+        db.add(OrgRow(id="new", name="New", created_at="2026-01-01T00:00:00Z"))
+        jid = queue.enqueue("new", "work", "once", {}, db=db)
+    row = queue.get(jid)
+    assert row and row.org_id == "new"
+
+
+def test_sqlite_upserts_work_without_returning(tmp_path):
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'queue.sqlite'}")
+    try:
+        migrate(engine)
+        store = ServerStore(engine)
+        store.create_org("org", "Org")
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def reject_returning(conn, cursor, statement, parameters, context, executemany):
+            assert "RETURNING" not in statement.upper()
+
+        now = [100]
+        queue = open_queue(engine, clock=lambda db: now[0])
+        jid = queue.schedule_due(None, "enrich", 30, {})
+        assert jid and queue.enqueue(None, "enrich", "schedule:100", {}) == jid
+        assert queue.schedule_due(None, "enrich", 30, {}) is None
+        lease = queue.claim("worker")
+        assert lease
+        with store.transaction() as db:
+            assert queue.record_receipt(db, lease, "item", org_id="org")
+            assert not queue.record_receipt(db, lease, "item", org_id="org")
+        now[0] += 30
+        later = queue.schedule_due(None, "enrich", 30, {})
+        assert later and later != jid
+    finally:
+        engine.dispose()
+
+
 def test_active_mine_unique_and_delegation_persisted(head_store):
     now = [100]
     queue = open_queue(head_store.engine, clock=lambda db: now[0])
     head_store.create_org("org", "Org")
+    config = ServerConfig(jwt_secret="s" * 40, admin_token="operator-test-secret")
+    with head_store.transaction() as db:
+        user = provision_named_seat(db, "org", "user", "founder")
+        token = issue_user_session(config.jwt_secret, user_id=user.id, org_id="org",
+                                   role="founder", expires_days=1, incarnation=user.incarnation)
+    p = resolve_principal(head_store, config, credential=token, ingress="console")
+    assert p.revocation_key != p.grant_ref
     jid = queue.enqueue(
         "org",
         "mine",
         "first",
         {},
-        initiating_uid="user",
-        grant_fingerprint="a" * 64,
-        grant_expires_at=900,
+        initiating_uid=p.user_id,
+        grant_fingerprint=p.grant_ref,
+        grant_revocation_key=p.revocation_key,
+        grant_expires_at=p.expires_at,
     )
     with pytest.raises(ValueError):
         queue.enqueue("org", "mine", "second", {})
     with pytest.raises(ValueError):
         queue.enqueue("org", "mine", "first", {})
+    head_store.revoke_token(token)
     with head_store.transaction() as db:
         row = lookup_active_mine(db, "org")
         assert row and row.id == jid and row.initiating_uid == "user"
-        assert row.grant_fingerprint == "a" * 64 and row.grant_expires_at == 900
+        assert row.grant_fingerprint == p.grant_ref and row.grant_expires_at == p.expires_at
+        assert row.grant_revocation_key == p.revocation_key
+        assert head_store.is_grant_revoked(db, row.grant_revocation_key, row.grant_fingerprint)
+        assert not head_store.is_grant_revoked(db, p.grant_ref, p.grant_ref)
     lease = queue.claim("worker")
     assert lease and queue.finish(lease, {})
     with head_store.transaction() as db:

@@ -393,14 +393,21 @@ class ServerStore:
             t
             for t in SERVER_TABLES
             if t.__tablename__ in installed and t.__tablename__ not in _DELETE_ORG_KEEP
-            and (t is JobReceiptRow or "org_id" in t.__table__.columns)  # type: ignore[attr-defined]
+            and "org_id" in t.__table__.columns  # type: ignore[attr-defined]
         ]
 
     @staticmethod
-    def _tenant_filter(table: type[SQLModel], org_id: str):
+    def _tenant_target(db: DBSession, table: type[SQLModel], org_id: str):
+        mapped_table = table.__table__  # type: ignore[attr-defined]
         if table is JobReceiptRow:
-            return col(JobReceiptRow.job_id).in_(select(JobRow.id).where(JobRow.org_id == org_id))
-        return table.__table__.c.org_id == org_id  # type: ignore[attr-defined]
+            conn = db.connection()
+            columns = inspect(conn).get_columns("job_receipts", schema=target_schema(conn))
+            if not any(c["name"] == "org_id" for c in columns):
+                # At 0006_jobs every receipt belonged to its parent job's org.
+                jobs = select(JobRow.id).where(JobRow.org_id == org_id)
+                # Core DELETE avoids ORM synchronization against the newer composite key.
+                return mapped_table, mapped_table.c.job_id.in_(jobs)
+        return table, mapped_table.c.org_id == org_id
 
     @staticmethod
     def _final_accounts(
@@ -463,13 +470,9 @@ class ServerStore:
             for table in self.org_scoped_tables(db=db):
                 if table is DirectoryJournalRow:
                     continue
-                # Reach for the mapped Column rather than the model attribute: the
-                # table is only known at runtime, so `table.org_id` is an untyped
-                # attribute lookup, while `__table__.c.org_id` is the real column.
+                target, belongs_to_org = self._tenant_target(db, table, org_id)
                 n = db.execute(
-                    select(func.count())
-                    .select_from(table)
-                    .where(self._tenant_filter(table, org_id))
+                    select(func.count()).select_from(target).where(belongs_to_org)
                 ).scalar_one()
                 if n:
                     name = str(table.__tablename__)
@@ -518,11 +521,8 @@ class ServerStore:
             db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
             deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
             for table in self.org_scoped_tables(db=db):
-                n = rows_affected(
-                    db.execute(
-                        sa_delete(table).where(self._tenant_filter(table, org_id))
-                    )
-                )
+                target, belongs_to_org = self._tenant_target(db, table, org_id)
+                n = rows_affected(db.execute(sa_delete(target).where(belongs_to_org)))
                 if n and table is not DirectoryJournalRow:
                     name = str(table.__tablename__)
                     deleted[name] = deleted.get(name, 0) + n

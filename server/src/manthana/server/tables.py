@@ -557,13 +557,15 @@ class JobRow(SQLModel, table=True):
     worker: str | None = None
     error: str | None = None
     initiating_uid: str | None = None
-    grant_fingerprint: str | None = None
+    grant_fingerprint: str | None = None  # SHA-256 of the exact credential used at enqueue
+    grant_revocation_key: str | None = None  # session-wide blocklist key for named grants
     grant_expires_at: int | None = None
 
 
 class JobReceiptRow(SQLModel, table=True):
     __tablename__ = "job_receipts"  # type: ignore[assignment]
     job_id: str = Field(primary_key=True, foreign_key="jobs.id", ondelete="CASCADE")
+    org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE", index=True)
     item_key: str = Field(primary_key=True)
 
 
