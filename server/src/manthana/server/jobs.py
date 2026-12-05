@@ -270,6 +270,18 @@ class JobQueue:
             session.flush()
             return True
 
+    def release(self, lease: JobLease) -> bool:
+        """Hand back a claim whose handler never started, without spending an attempt."""
+        with self._store.transaction() as db:
+            try:
+                row, now = self._owned(db, lease)
+            except LeaseLost:
+                return False
+            row.attempts -= 1
+            row.state, row.available_at = "queued", now
+            row.worker = row.token = None
+            return True
+
     def fail(self, lease: JobLease, reason: str) -> bool:
         with self._store.transaction() as db:
             try:

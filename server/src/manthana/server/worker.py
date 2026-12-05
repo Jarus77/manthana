@@ -49,6 +49,10 @@ def _handle(
             result.set_exception(exc)
 
     handler = Thread(target=invoke, name="manthana-job", daemon=True)
+    if stopping():
+        # SIGTERM arrived while claiming: nothing ran, so the attempt is not spent.
+        queue.release(lease)
+        return False
     if not stopping():
         handler.start()
         next_renewal = monotonic() + HEARTBEAT_SECONDS

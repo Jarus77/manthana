@@ -13,6 +13,15 @@ Handler = Callable[[JobLease, ServerStore, ServerConfig, ObjectStore], dict[str,
 HANDLERS: dict[str, Handler] = {}
 
 
+def _system_pass_enabled(kind: str, config: ServerConfig) -> bool:
+    flags = {
+        "enrich": config.enable_enrichment,
+        "consolidate": config.enable_consolidation,
+        "overview": config.enable_project_overview,
+    }
+    return flags.get(kind, True)
+
+
 def dispatch(
     lease: JobLease, store: ServerStore, config: ServerConfig, blobs: ObjectStore
 ) -> dict[str, Any]:
@@ -20,4 +29,8 @@ def dispatch(
         raise ValueError("System jobs cannot carry tenant data")
     if lease.payload.get("org_id", lease.org_id) != lease.org_id:
         raise ValueError("Job payload must match the leased project")
+    # A periodic pass queued before the operator turned it off must not run.
+    # Tenant-scoped admin one-shots carry an org and always run.
+    if lease.org_id is None and not _system_pass_enabled(lease.kind, config):
+        return {}
     return HANDLERS[lease.kind](lease, store, config, blobs)

@@ -16,6 +16,7 @@ from manthana.server.cli import app
 from manthana.server.db import create_db_engine
 from manthana.server.jobs import open_queue
 from manthana.server.migrations.runner import migrate
+from manthana.server.storage import make_object_store
 from manthana.server.tables import JobRow, ScheduleCursorRow
 from sqlalchemy import text
 from sqlmodel import col, select
@@ -155,6 +156,10 @@ def test_once_dispatches_one_scoped_job(head_store, worker_env, monkeypatch):
 def test_blocked_handler_renews_and_recovers(tmp_path, worker_env, monkeypatch, termination):
     url = f"sqlite:///{tmp_path / 'worker.sqlite'}"
     monkeypatch.setenv("MANTHANA_SERVER_DB_URL", url)
+    # System enrich jobs only dispatch while enrichment is enabled.
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_ENRICHMENT", "1")
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
+    monkeypatch.setenv("MANTHANA_SERVER_RAW_DIR", str(tmp_path / "raw"))
     engine = create_db_engine(url)
     script = """
 from threading import Event
@@ -217,7 +222,8 @@ raise SystemExit(worker.run_worker(ServerConfig.from_env()))
                 assert row.state == "running"
             # Advance DB time past the retry / expired lease and reclaim the original work.
             later = open_queue(store.engine, clock=lambda _: row.available_at + 61)
-            for _ in range(2):
+            # With enrichment on, the worker may also have scheduled its periodic pass.
+            for _ in range(3):
                 lease = later.claim("successor")
                 assert lease and later.finish(lease, {})
                 if lease.id == first:
@@ -227,3 +233,62 @@ raise SystemExit(worker.run_worker(ServerConfig.from_env()))
                 pytest.fail("original job was lost")
     finally:
         engine.dispose()
+
+
+def test_stop_during_claim_releases_without_spending_attempt(head_store, worker_env, monkeypatch):
+    from manthana.server import pass_jobs, worker
+
+    queue = open_queue(head_store.engine)
+    head_store.create_org("acme", "Acme")
+    job = queue.enqueue("acme", "enrich", "admin", {"org_id": "acme"})
+    with head_store.transaction() as db:
+        db.execute(text("UPDATE jobs SET attempts=4 WHERE id=:id"), {"id": job})
+    calls = []
+    monkeypatch.setitem(pass_jobs.HANDLERS, "enrich", lambda *a: calls.append(a) or {})
+    lease = queue.claim("w1")
+    assert lease is not None and lease.attempt == 5
+
+    config = ServerConfig.from_env()
+    ok = worker._handle(queue, lease, head_store, config, make_object_store(config), lambda: True)
+
+    assert ok is False and calls == []
+    row = queue.get(job)
+    assert row and row.state == "queued" and row.attempts == 4 and row.error is None
+    assert row.token is None and row.worker is None
+
+
+def test_disabled_system_pass_is_not_dispatched(head_store, worker_env, monkeypatch):
+    from manthana.server import pass_jobs, worker
+
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_CONSOLIDATION", "1")
+    queue = open_queue(head_store.engine)
+    worker.schedule_due(queue, ServerConfig.from_env())
+    calls = []
+    monkeypatch.setitem(pass_jobs.HANDLERS, "consolidate", lambda *a: calls.append(a) or {})
+
+    monkeypatch.delenv("MANTHANA_SERVER_ENABLE_CONSOLIDATION")
+    disabled = ServerConfig.from_env()
+    lease = queue.claim("w1")
+    assert lease is not None and lease.kind == "consolidate" and lease.org_id is None
+    assert worker._handle(
+        queue, lease, head_store, disabled, make_object_store(disabled), lambda: False
+    ) is True
+    assert calls == []
+    row = queue.get(lease.id)
+    assert row and row.state == "done" and row.result == {}
+
+
+def test_tenant_one_shot_runs_even_when_periodic_pass_disabled(head_store, worker_env, monkeypatch):
+    from manthana.server import pass_jobs, worker
+
+    queue = open_queue(head_store.engine)
+    head_store.create_org("acme", "Acme")
+    job = queue.enqueue("acme", "consolidate", "admin", {"org_id": "acme"})
+    monkeypatch.setitem(pass_jobs.HANDLERS, "consolidate", lambda *a: {"consolidated": 1})
+    lease = queue.claim("w1")
+    assert lease is not None and lease.id == job
+    config = ServerConfig.from_env()
+    blobs = make_object_store(config)
+    assert worker._handle(queue, lease, head_store, config, blobs, lambda: False)
+    row = queue.get(job)
+    assert row and row.state == "done" and row.result == {"consolidated": 1}
