@@ -4,6 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import uvicorn
@@ -23,7 +24,18 @@ def pilot_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for key in ("DB_URL", "JWT_SECRET", "ADMIN_TOKEN"):
         monkeypatch.delenv("MANTHANA_SERVER_" + key, raising=False)
     monkeypatch.setattr(cli, "_DEFAULT_DATA_DIR", tmp_path)
-    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+
+
+@pytest.fixture(autouse=True)
+def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    run = Mock()
+    monkeypatch.setattr(uvicorn, "run", run)
+    return run
+
+
+def assert_launched_ready(run: Mock):
+    run.assert_called_once()
+    assert TestClient(run.call_args.args[0]).get("/readyz").status_code == 200
 
 
 def configure(engine: Engine, monkeypatch: pytest.MonkeyPatch):
@@ -70,13 +82,14 @@ def test_app_rejects_injected_unmigrated_store(db_engine: Engine):
     assert inspect(db_engine).get_table_names() == []
 
 
-def test_migrate_then_start(db_engine: Engine, monkeypatch: pytest.MonkeyPatch):
+def test_migrate_then_start(db_engine: Engine, monkeypatch: pytest.MonkeyPatch, uvicorn_run: Mock):
     configure(db_engine, monkeypatch)
     runner = CliRunner()
-    for command in ("migrate", "migrate", "serve", "doctor"):
+    for command in ("migrate", "migrate", "doctor", "serve"):
         result = runner.invoke(cli.app, [command])
         assert result.exit_code == 0, result.output
     require_head(db_engine)
+    assert_launched_ready(uvicorn_run)
     assert TestClient(build_default_app()).get("/readyz").status_code == 200
 
 
@@ -95,14 +108,24 @@ def test_quickstart_preserves_existing_pilot(tmp_path: Path, partial: bool):
     assert path.read_bytes() == original
 
 
-def test_only_quickstart_initializes_fresh_pilot(tmp_path: Path):
-    path = tmp_path / "manthana-server.db"
+@pytest.mark.parametrize("env_secrets", [False, True], ids=["generated-secrets", "env-secrets"])
+def test_only_quickstart_initializes_fresh_pilot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uvicorn_run: Mock, env_secrets: bool,
+):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    if env_secrets:
+        monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+        monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "pilot-token")
+    path = (workdir if env_secrets else tmp_path) / "manthana-server.db"
     runner = CliRunner()
     for command in ("serve", "doctor"):
         assert runner.invoke(cli.app, [command, "--data", str(tmp_path)]).exit_code == 1
         assert not path.exists()
     result = runner.invoke(cli.app, ["quickstart", "--data", str(tmp_path)])
     assert result.exit_code == 0, result.output
+    assert_launched_ready(uvicorn_run)
     require_head(create_db_engine(f"sqlite:///{path}"))
 
 
@@ -139,6 +162,15 @@ def test_store_transaction_commits_together_and_rolls_back(head_store: ServerSto
             raise RuntimeError("abort")
     assert [team.id for team in store.list_teams("pilot")] == ["first"]
     assert store.list_actors("pilot") == []
+
+
+def test_store_transaction_rolls_back_released_savepoint(head_store: ServerStore):
+    with pytest.raises(RuntimeError, match="abort"):
+        with head_store.transaction() as db:
+            with db.begin_nested():
+                head_store.create_org("pilot", "Pilot", db=db)
+            raise RuntimeError("abort")
+    assert head_store.get_org("pilot") is None
 
 
 @pytest.mark.parametrize("query", ["uri=true", "mode=memory"])

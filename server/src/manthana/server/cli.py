@@ -13,6 +13,7 @@ from pathlib import Path
 
 import typer
 from manthana.schemas import encode_invite
+from sqlalchemy.engine import make_url
 
 from .auth import issue_team_token
 from .config import (
@@ -119,15 +120,17 @@ def _run_server(
     if k_anon is not None:
         config = replace(config, k_anon_floor=k_anon)
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
-    pilot_db = data_dir / "manthana-server.db"
     if (
         initialize_pilot
         and not os.environ.get("MANTHANA_SERVER_DB_URL")
-        and config.db_url == f"sqlite:///{pilot_db}"
+        and config.db_url.startswith("sqlite:///")
     ):
+        # Both local defaults are SQLite files. Env-provided secrets select the cwd default.
+        filename = make_url(config.db_url).database
+        assert filename is not None
         # An exclusive create also protects empty, partial, or symlinked pilot files.
         try:
-            pilot_db.touch(mode=0o600, exist_ok=False)
+            Path(filename).touch(mode=0o600, exist_ok=False)
         except FileExistsError:
             pass
         else:

@@ -16,6 +16,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -185,6 +186,13 @@ class ServerStore:
     def transaction(self) -> Iterator[DBSession]:
         """Commit the unit of work once, or roll it back on error."""
         with DBSession(self.engine) as session, session.begin():
+            if self.engine.dialect.name == "sqlite":
+                conn = session.connection()
+                driver = conn.connection.driver_connection
+                assert isinstance(driver, sqlite3.Connection)
+                # In legacy transaction mode sqlite3 can issue SAVEPOINT before BEGIN.
+                if not driver.in_transaction:
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
             yield session
 
     @contextmanager
