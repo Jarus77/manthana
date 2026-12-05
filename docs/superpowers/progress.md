@@ -12,6 +12,7 @@ Read this first after any context reset.
 ## Status
 - 2026-12-05: prod redeployed (v0.7.9, ECS desired 1). Design approved + pushed (e167037).
 - 2026-12-05: v0.8 plans written + critic-revised. App plan = 32 tasks (55c0165). Infra plan = 8 tasks (critic running). Landing plan: docs/superpowers/plans/landing-page.md.
+- 2026-12-05 18:35: Codex sandbox can't write .git → runner (run_tasks2.sh) now commits on Codex's behalf. App task 1 committed (6eed093: v0.7.9 schema fixture + SQLite/PG test lanes, 902 tests green). Infra runner restarted in PREPARE-ONLY mode, tasks 1,1B,2,2A,2B,2C,3.
 - 2026-12-05 18:29: app runner started on branch `v0.8-foundation`, tasks 1–8 (`~/code/orchestrator/run_tasks.sh`, log ~/code/codex-logs/v08app/run.log).
 
 ## Orchestration notes
@@ -27,4 +28,5 @@ Read this first after any context reset.
 - Ask the owner only for genuinely critical decisions. They will re-run `aws login` periodically.
 
 ## Blockers needing the owner
-- (none yet)
+- **Live AWS changes (terraform apply, secrets, prod DB ACL) are NOT done autonomously** — Claude Code's safety classifier blocked delegating them. Codex prepares Terraform + saved plans in prepare-only mode; every pending apply with its exact commands and plan summary is in manthana-infra/docs/plans/v0.8-pending-applies.md for the owner to run/approve.
+- Staging Google OAuth client + Slack app credentials need the owner's Google Cloud / Slack accounts (listed as OWNER-NEEDED in the pending-applies doc).
