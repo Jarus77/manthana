@@ -317,6 +317,7 @@ def test_old_writer_can_purge_and_recreate_tenant_after_migration(legacy_db):
     migrate(legacy_db)
     with legacy_db.begin() as db:
         db.exec_driver_sql("UPDATE team SET name='Late label'")
+        db.exec_driver_sql("UPDATE actor SET team_id='implicit'")
         for table in ("team", "actor", "identity", "invite", "released_compaction"):
             db.exec_driver_sql(f"DELETE FROM {table} WHERE org_id='legacy-org'")
         db.exec_driver_sql("DELETE FROM org WHERE id='legacy-org'")

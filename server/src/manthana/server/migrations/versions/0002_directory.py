@@ -21,7 +21,7 @@ def _record(table: str, row: str, *, deleted: bool = False) -> str:
     if deleted:
         label = "NULL"
     team = "NULL" if table == "team" else f"{row}.team_id"
-    return f"""
+    record = f"""
         INSERT INTO directory_journal (org_id, kind, id, team_id, label, deleted)
         SELECT {row}.org_id, '{table}', {row}.id, {team}, {label}, {str(deleted).upper()}
         WHERE EXISTS (SELECT 1 FROM org WHERE id={row}.org_id)
@@ -29,6 +29,16 @@ def _record(table: str, row: str, *, deleted: bool = False) -> str:
             label={"NULL" if deleted else "coalesce(excluded.label, directory_journal.label)"},
             deleted=excluded.deleted;
     """
+    if table == "actor":
+        # A move or actor deletion leaves its observed team in the directory.
+        # Only explicit team writes can change its label or clear a team tombstone.
+        record += f"""
+            INSERT INTO directory_journal (org_id, kind, id, deleted)
+            SELECT {row}.org_id, 'team', {row}.team_id, FALSE
+            WHERE {row}.team_id <> '' AND EXISTS (SELECT 1 FROM org WHERE id={row}.org_id)
+            ON CONFLICT (org_id, kind, id) DO NOTHING;
+        """
+    return record
 
 
 def _install_triggers(conn: Connection, schema: str, table: str) -> None:

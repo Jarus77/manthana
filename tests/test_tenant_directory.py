@@ -99,6 +99,8 @@ def test_activation_reconciles_surviving_evidence(legacy_db: Engine):
             "1, expires_at, created_at, NULL FROM invite WHERE code='legacy-invite'"
         )
         conn.exec_driver_sql("DELETE FROM team WHERE id='gone'")
+        conn.exec_driver_sql("INSERT INTO actor VALUES ('visitor','two','gone',NULL)")
+        conn.exec_driver_sql("DELETE FROM actor WHERE id='visitor'")
     activate_foundation(store)
     activate_foundation(store)
     config = Config(str(Path(__file__).resolve().parents[1] / "server" / "alembic.ini"))
@@ -304,6 +306,10 @@ def test_activation_retains_actor_label_only_until_deletion(legacy_db):
         conn.exec_driver_sql("DELETE FROM actor WHERE id='recreated'")
         conn.exec_driver_sql("INSERT INTO actor VALUES ('recreated','legacy-org','new',NULL)")
     activate_foundation(store)
+    assert teams(store, "legacy-org") == {
+        "legacy-team": "Engineering", "old": "old", "current": "current",
+        "latest": "latest", "new": "new",
+    }
     assert actors(store, "legacy-org")["sam"] == ("latest", "Sam")
     assert actors(store, "legacy-org")["recreated"] == ("new", None)
 

@@ -318,9 +318,30 @@ def test_founder_revokes_own_invite_but_not_another_orgs() -> None:
     ).status_code == 200
 
 
+def test_legacy_founder_invite_redeems_for_core_with_another_registered_team(legacy_db):
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    org = "legacy-org"
+    assert store.onboarding_team(org) == "legacy-team"
+    config = ServerConfig(jwt_secret=_SECRET, admin_token="adm")
+    client = TestClient(create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])))
+
+    default = client.post(
+        "/v1/founder/invites", json={"org_id": org}, headers=_founder_auth(org)
+    )
+    assert default.status_code == 200 and default.json()["team_id"] == "core"
+    redeemed = client.post("/v1/enroll", json={"code": default.json()["code"], "actor": "sam"})
+    assert redeemed.status_code == 200
+    claims = verify_team_token(_SECRET, redeemed.json()["token"])
+    assert (claims.org_id, claims.team_id) == (org, "core")
+
+
 def test_founder_invite_team_defaults_to_core_and_accepts_an_explicit_one() -> None:
     client, _config, store, _obj = _make()
     store.create_org("org-a", "Org A")
+    store.create_team("registered", "org-a", "Registered team")
 
     default = client.post(
         "/v1/founder/invites", json={"org_id": "org-a"}, headers=_founder_auth("org-a")

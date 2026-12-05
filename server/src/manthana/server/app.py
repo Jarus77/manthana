@@ -799,7 +799,7 @@ def _create_app(
         travels, only the code.
         """
         check_org(body.org_id)
-        team_id = (body.team_id or "").strip() or store.onboarding_team(body.org_id) or "core"
+        team_id = (body.team_id or "").strip() or "core"
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
         store.create_invite(
