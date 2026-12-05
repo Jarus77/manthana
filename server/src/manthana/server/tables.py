@@ -504,6 +504,20 @@ class ProjectMembershipRow(SQLModel, table=True):
     capture_actor_id: str | None = None
 
 
+class ProjectAuditRow(SQLModel, table=True):
+    __tablename__ = "project_audit"  # type: ignore[assignment]
+    id: str = Field(primary_key=True)
+    created_at: str
+    org_id: str = Field(foreign_key="org.id", ondelete="CASCADE", index=True)
+    user_id: str | None = None
+    kind: str
+    ingress: str
+    action: str
+    resource: str
+    outcome: str
+    grant_ref: str
+
+
 class AuthStateRow(SQLModel, table=True):
     """One-use browser or claim record. Only project-specific claims have an org."""
 
@@ -540,6 +554,7 @@ SERVER_TABLES = [
     ProjectTeamRow,
     ProjectMembershipRow,
     AuthStateRow,
+    ProjectAuditRow,
     UserRow,
     LinkedIdentityRow,
     ProjectActorRow,
@@ -578,6 +593,7 @@ __all__ = [
     "LinkedIdentityRow",
     "ProjectMembershipRow",
     "AuthStateRow",
+    "ProjectAuditRow",
     "ProjectActorRow",
     "DirectoryJournalRow",
     "FoundationStateRow",

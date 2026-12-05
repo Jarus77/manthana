@@ -26,7 +26,7 @@ from typing import Any
 import jwt
 from manthana.schemas import BaseCompaction, CompactionAdapter, KnowledgeNote, NoteStatus
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, text
+from sqlalchemy import func, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DBSession
@@ -35,7 +35,7 @@ from sqlmodel import SQLModel, col, select
 from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
 from .identity import GOOGLE_ISSUER, ROLES, find_user, google_key, register_google
-from .migrations.runner import migrate, require_head
+from .migrations.runner import migrate, require_head, target_schema
 from .tables import (
     SERVER_TABLES,
     ActionQueueRow,
@@ -364,7 +364,7 @@ class ServerStore:
             return list(session.exec(stmt.execution_options(populate_existing=True)))
 
     # ── tenant deletion ──────────────────────────────────────────────────
-    def org_scoped_tables(self) -> list[type[SQLModel]]:
+    def org_scoped_tables(self, *, db: DBSession | None = None) -> list[type[SQLModel]]:
         """Every table ``delete_org`` sweeps, discovered from the schema.
 
         Discovered rather than listed, and that is the whole point: a hand-written
@@ -372,10 +372,15 @@ class ServerStore:
         mode is a tenant's data surviving its own deletion. Anything carrying
         ``org_id`` is swept unless it is explicitly excused in ``_DELETE_ORG_KEEP``.
         """
+        # Upgrade rehearsals can purge at a previous revision. Only its installed
+        # tables participate, using the same schema and transaction as the sweep.
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            conn = session.connection()
+            installed = set(inspect(conn).get_table_names(schema=target_schema(conn)))
         return [
             t
             for t in SERVER_TABLES
-            if t.__tablename__ not in _DELETE_ORG_KEEP
+            if t.__tablename__ in installed and t.__tablename__ not in _DELETE_ORG_KEEP
             and "org_id" in t.__table__.columns  # type: ignore[attr-defined]
         ]
 
@@ -437,7 +442,7 @@ class ServerStore:
             counts.update(self._final_accounts(db, org_id, legacy=legacy))
             if db.get(OrgRow, org_id) is not None:
                 counts["org"] = 1
-            for table in self.org_scoped_tables():
+            for table in self.org_scoped_tables(db=db):
                 if table is DirectoryJournalRow:
                     continue
                 # Reach for the mapped Column rather than the model attribute: the
@@ -494,7 +499,7 @@ class ServerStore:
                 db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
             db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
             deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
-            for table in self.org_scoped_tables():
+            for table in self.org_scoped_tables(db=db):
                 n = rows_affected(
                     db.execute(
                         sa_delete(table).where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
@@ -733,7 +738,7 @@ class ServerStore:
         return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
 
     @classmethod
-    def _revocation_key(cls, token: str) -> str:
+    def revocation_key(cls, token: str) -> str:
         # This selects a blocklist key only. Authentication always verifies the JWT.
         # Direct store callers hold the same authority as the revocation endpoint.
         try:
@@ -750,8 +755,14 @@ class ServerStore:
     def lock_credential(cls, db: DBSession, token: str) -> None:
         """Order enrollment and revocation even when neither has a row yet."""
         if db.connection().dialect.name == "postgresql":
-            db.execute(text("SELECT pg_advisory_xact_lock(5134, hashtext(:key))"),
-                       {"key": cls._revocation_key(token)})
+            cls.lock_grant(db, cls.revocation_key(token))
+
+    @staticmethod
+    def lock_grant(db: DBSession, key: str, *, shared: bool = False) -> None:
+        """Fence use of a verified grant against revocation through commit."""
+        if db.connection().dialect.name == "postgresql":
+            lock = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+            db.execute(text(f"SELECT {lock}(5134, hashtext(:key))"), {"key": key})
 
     def revoke_token(
         self,
@@ -767,7 +778,7 @@ class ServerStore:
     ) -> str:
         """Blocklist a named session or an individual credential. For unverified
         input from the admin API, revoke only the exact supplied bytes."""
-        fp = self.token_fingerprint(token) if exact_only else self._revocation_key(token)
+        fp = self.token_fingerprint(token) if exact_only else self.revocation_key(token)
         with self.transaction() as db:
             self.lock_credential(db, token)
             db.merge(
@@ -787,9 +798,15 @@ class ServerStore:
     def is_token_revoked(self, token: str, *, db: DBSession | None = None) -> bool:
         """Check the named session or the exact legacy credential."""
         with nullcontext(db) if db is not None else DBSession(self.engine) as db:
-            keys = {self._revocation_key(token), self.token_fingerprint(token)}
-            return db.exec(select(RevokedTokenRow.token_hash)
-                           .where(col(RevokedTokenRow.token_hash).in_(keys))).first() is not None
+            return self.is_grant_revoked(
+                db, self.revocation_key(token), self.token_fingerprint(token)
+            )
+
+    @staticmethod
+    def is_grant_revoked(db: DBSession, key: str, fingerprint: str) -> bool:
+        return db.exec(select(RevokedTokenRow.token_hash).where(
+            col(RevokedTokenRow.token_hash).in_({key, fingerprint})
+        )).first() is not None
 
     def list_revoked_tokens(self, *, limit: int = 200) -> list[RevokedTokenRow]:
         with DBSession(self._engine) as db:

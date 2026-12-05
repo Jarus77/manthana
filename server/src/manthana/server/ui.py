@@ -17,7 +17,6 @@ would break.
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
-import hmac
 import html
 import logging
 import secrets
@@ -35,10 +34,10 @@ from sqlmodel import Session
 from .analyzer import analyze_counterfactual_costs
 from .auth import (
     AuthError,
+    authenticate_credential,
+    credential_org,
     issue_engineer_token,
-    verify_engineer_token,
-    verify_founder_token,
-    verify_user_session,
+    user_session_claims,
 )
 from .config import ServerConfig
 from .digest import build_weekly_digest
@@ -55,9 +54,10 @@ from .mining import (
     check_quota,
     run_mining,
 )
+from .permissions import Principal, record_audit, require_project, resolve_principal
 from .storage import ObjectStore
 from .store import ServerStore
-from .tables import OrgRow, ProjectMembershipRow
+from .tables import OrgRow
 
 _log = logging.getLogger(__name__)
 
@@ -115,12 +115,6 @@ _ROUTE_EXPLAINER = (
     "quietly dropped from the totals.</p>"
     "</div>"
 )
-
-
-def _ct_eq(a: str, b: str) -> bool:
-    """Constant-time compare on UTF-8 bytes — hmac.compare_digest raises TypeError on a
-    non-ASCII str, which must yield a failed-auth (401/redirect), never a 500."""
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 def _page(title: str, body: str) -> str:
@@ -185,67 +179,40 @@ def session_for(
     config: ServerConfig, cookie: str, store: ServerStore | None = None, *,
     db: Session | None = None, lock_membership: bool = False,
 ) -> ConsoleSession | None:
-    """Resolve the console cookie to a session, or None when not signed in.
-
-    The cookie holds the credential itself (admin token or a scoped JWT), so
-    sessions survive restarts without server-side state. Tried in order of
-    privilege; each verifier rejects the other scopes, so a token can only ever
-    authenticate as what it was issued for.
-
-    ``store`` is how a leaked JWT is killed without rotating the shared secret:
-    when supplied, a revoked token resolves to None (signed out) before any
-    scope is granted. It is optional only so pure-unit callers can skip the DB;
-    every real request path passes it.
-    """
-    if not cookie:
-        return None
-    if _ct_eq(cookie, config.admin_token):
-        return ConsoleSession(role="admin", org_id=None)
-    # A revoked JWT is dead on every path; the admin token above is a raw secret,
-    # not a JWT, and is rotated differently, so it is not blocklist-checked.
-    if store is not None:
+    """Resolve the cookie through the same credential checks as project actions."""
+    try:
+        claims = authenticate_credential(config.jwt_secret, config.admin_token, cookie)
+        if claims is None:
+            return ConsoleSession(role="admin", org_id=None)
+        scope = claims["scope"]
+        if scope == "agent":
+            return None
+        if store is None:
+            # Pure-unit callers can verify a legacy signature without a live directory.
+            if scope == "user":
+                return None
+            return ConsoleSession(role=scope, org_id=claims["org"],
+                                  actor=claims.get("sub") if scope == "engineer" else None)
         with nullcontext(db) if db is not None else Session(store.engine) as session:
             if store.is_token_revoked(cookie, db=session):
                 return None
-            try:
-                claims = verify_user_session(config.jwt_secret, cookie)
-            except AuthError:
-                pass
-            else:
-                if foundation_phase(session, read_only=True) != "active":
+            active = foundation_phase(session, read_only=not lock_membership) == "active"
+            if scope == "user":
+                if not active:
                     return None
-                if lock_membership:
-                    # Serialize promotions within the project and lock in purge order.
-                    session.get(OrgRow, claims.org_id, with_for_update=True)
-                try:
-                    claims.require_current_account(session)
-                except AuthError:
-                    return None
-                member = session.get(ProjectMembershipRow, (claims.org_id, claims.user_id),
-                                     with_for_update=lock_membership)
+                named = user_session_claims(claims)
+                member = named.current_membership(session, lock=lock_membership)
                 if member is None:
                     return None
-                return ConsoleSession(
-                    role=member.role, org_id=member.org_id, actor=member.capture_actor_id,
-                    user_id=member.user_id, expires_at=claims.expires_at,
-                )
-    try:
-        founder = verify_founder_token(config.jwt_secret, cookie, store=store, db=db)
-    except AuthError:
-        pass
-    else:
-        read_only = False
-        if store is not None:
-            with nullcontext(db) if db is not None else Session(store.engine) as session:
-                read_only = foundation_phase(session, read_only=True) == "active"
-        return ConsoleSession(role="founder", org_id=founder.org_id, read_only=read_only)
-    try:
-        engineer = verify_engineer_token(config.jwt_secret, cookie, store=store, db=db)
+                return ConsoleSession(role=member.role, org_id=member.org_id,
+                                      actor=member.capture_actor_id, user_id=member.user_id,
+                                      expires_at=named.expires_at)
+            org = credential_org(claims["org"], claims.get("generation"), store, session)
+            return ConsoleSession(role=scope, org_id=org,
+                                  actor=claims.get("sub") if scope == "engineer" else None,
+                                  read_only=active and scope == "founder")
     except AuthError:
         return None
-    return ConsoleSession(
-        role="engineer", org_id=engineer.org_id, actor=engineer.actor
-    )
 
 
 def scope_org(sess: ConsoleSession, requested: str) -> str:
@@ -258,25 +225,43 @@ def scope_org(sess: ConsoleSession, requested: str) -> str:
 def promote_console_member(config: ServerConfig, store: ServerStore, cookie: str,
                            identity_id: str, requested_org: str | None = None) -> str:
     """Authorize and update the role in one transaction on either console."""
-    with store.transaction() as db:
-        phase = foundation_phase(db)
-        store.lock_credential(db, cookie)
-        sess = session_for(config, cookie, store, db=db, lock_membership=True)
-        # The HTML console sends wiki-only sessions back through its login page.
-        if sess is None or (sess.is_engineer and requested_org is None):
-            raise HTTPException(401, "Sign-in required")
-        if phase == "active" and (sess.role != "founder" or sess.user_id is None):
-            raise HTTPException(403, "Named founder sign-in required")
-        if sess.is_engineer:
-            raise HTTPException(403, "Founder sign-in required")
-        org_id = scope_org(sess, requested_org or "")
-        if not org_id:
-            if requested_org is None:
-                raise HTTPException(403, "Sign in as a founder to manage members.")
-            raise HTTPException(400, "org_id is required")
-        if not store.set_identity_role(identity_id.strip(), org_id, "founder", db=db):
-            raise HTTPException(404, "That member is not in your organization.")
-        return org_id
+    principal: Principal | None = None
+    org_id = ""
+    try:
+        with store.transaction() as db:
+            if foundation_phase(db) == "active":
+                principal = resolve_principal(store, config, credential=cookie, ingress="console",
+                                              db=db)
+                org_id = principal.org_id or requested_org or ""
+                require_project(db, principal, org_id, action="members.manage")
+                if requested_org and requested_org != org_id:
+                    raise HTTPException(404, "That member is not in your organization.")
+            else:
+                store.lock_credential(db, cookie)
+                sess = session_for(config, cookie, store, db=db)
+                if sess is None or (sess.is_engineer and requested_org is None):
+                    raise HTTPException(401, "Sign-in required")
+                if sess.is_engineer:
+                    raise HTTPException(403, "Founder sign-in required")
+                org_id = scope_org(sess, requested_org or "")
+                if not org_id:
+                    if requested_org is None:
+                        raise HTTPException(403, "Sign in as a founder to manage members.")
+                    raise HTTPException(400, "org_id is required")
+            if not store.set_identity_role(identity_id.strip(), org_id, "founder", db=db):
+                raise HTTPException(404, "That member is not in your organization.")
+            if principal is not None:
+                record_audit(db, principal, org_id=org_id, action="members.manage",
+                             resource=identity_id, outcome="allow")
+    except HTTPException:
+        if principal is not None and org_id:
+            # The domain transaction has rolled back. Don't recreate a purged org's trail.
+            with store.transaction() as audit_db:
+                if audit_db.get(OrgRow, org_id, with_for_update={"read": True}) is not None:
+                    record_audit(audit_db, principal, org_id=org_id, action="members.manage",
+                                 resource=identity_id, outcome="deny")
+        raise
+    return org_id
 
 
 def _quota_page(exc: QuotaExceededError, back: str = "/ui") -> str:

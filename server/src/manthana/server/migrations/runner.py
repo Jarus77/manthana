@@ -346,6 +346,9 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
             additions.add("auth_state")
         if has_project_ids:
             additions.add("project_id_registry")
+        applied = scripts.iterate_revisions(revisions[0], "base")
+        if any(r.revision == "0005_audit" for r in applied):
+            additions.add("project_audit")
         if tables != expected.keys() | _METADATA | additions:
             raise SchemaMismatch(f"Unexpected table set at {revisions[0]}")
     if revisions[0] == _BASE:

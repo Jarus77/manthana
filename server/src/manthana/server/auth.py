@@ -24,11 +24,12 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import jwt
+from jwt.utils import base64url_encode
 
-from .tables import UserRow
+from .tables import OrgRow, ProjectMembershipRow, UserRow
 
 if TYPE_CHECKING:
     from sqlmodel import Session
@@ -77,9 +78,19 @@ class UserSessionClaims(ActiveSession):
 
     def require_current_account(self, db: Session, *, lock: bool = True) -> None:
         # Hold the account through the membership read or project-selection write.
-        user = db.get(UserRow, self.user_id, with_for_update={"read": True} if lock else None)
+        user = db.get(UserRow, self.user_id, populate_existing=True,
+                      with_for_update={"read": True} if lock else None)
         if user is None or user.incarnation != self.incarnation:
             raise AuthError("Account session expired")
+
+    def current_membership(
+        self, db: Session, *, lock: bool = False, lock_account: bool = True
+    ) -> ProjectMembershipRow | None:
+        if lock:
+            db.get(OrgRow, self.org_id, with_for_update=True)
+        self.require_current_account(db, lock=lock_account)
+        return db.get(ProjectMembershipRow, (self.org_id, self.user_id),
+                      populate_existing=True, with_for_update=lock)
 
 
 def issue_user_session(
@@ -97,20 +108,60 @@ def issue_user_session(
     }, secret, algorithm=ALGORITHM)
 
 
-def verify_user_session(secret: str, token: str) -> UserSessionClaims:
+def verify_project_token(secret: str, token: str) -> dict[str, Any]:
+    """Verify a project credential before using its scope to select an authority."""
     try:
-        claims = jwt.decode(token, secret, algorithms=[ALGORITHM], options={
-            "require": ["exp", "uid", "org", "role", "jti", "sid", "scope", "sub"],
-        })
-    except jwt.PyJWTError:
-        raise AuthError("Invalid user session") from None
-    sid = claims["sid"]
-    if (claims["scope"] != "user" or claims["role"] not in ("founder", "engineer")
+        decoded = jwt.decode_complete(token, secret, algorithms=[ALGORITHM],
+                                      options={"require": ["exp", "org", "scope"]})
+        claims = decoded["payload"]
+        # A blocklist fingerprint identifies the exact serialization issued by this server.
+        if base64url_encode(decoded["signature"]).decode("ascii") != token.rpartition(".")[2]:
+            raise AuthError("Invalid project credential")
+        if (not isinstance(claims["org"], str) or not claims["org"]
+                or not isinstance(claims["exp"], int)
+                or claims["scope"] not in ("user", "founder", "engineer", "agent")
+                or not isinstance(claims.get("generation", ""), str)):
+            raise AuthError("Invalid project credential")
+        if claims["scope"] in ("agent", "engineer") and not isinstance(claims.get("sub"), str):
+            raise AuthError("Missing actor")
+        if claims["scope"] == "agent" and not isinstance(claims.get("team"), str):
+            raise AuthError("Missing team")
+        return claims
+    except (jwt.PyJWTError, ValueError, TypeError, OverflowError, RecursionError):
+        raise AuthError("Invalid project credential") from None
+
+
+def authenticate_credential(secret: str, admin_token: str, token: str) -> dict[str, Any] | None:
+    """Return verified project claims, or None for an unambiguous static operator secret."""
+    if not isinstance(token, str) or not token:
+        raise AuthError("One credential required")
+    operator = hmac.compare_digest(token.encode(), admin_token.encode())
+    try:
+        claims = verify_project_token(secret, token)
+    except AuthError:
+        if operator:
+            return None
+        raise
+    if operator:
+        raise AuthError("Ambiguous credential")
+    return claims
+
+
+def user_session_claims(claims: dict[str, Any]) -> UserSessionClaims:
+    """Validate named-session fields in a signature-verified payload."""
+    sid = claims.get("sid")
+    if (claims["scope"] != "user" or claims.get("role") not in ("founder", "engineer")
             or not isinstance(sid, str) or not sid or not sid.isascii()
-            or claims["uid"] != claims["sub"] or not isinstance(claims["org"], str)):
+            or not isinstance(claims.get("uid"), str) or not claims["uid"]
+            or claims["uid"] != claims.get("sub") or not isinstance(claims.get("jti"), str)
+            or claims.get("account") is not None and not isinstance(claims["account"], str)):
         raise AuthError("Invalid user session")
     return UserSessionClaims(claims["uid"], claims["org"], claims["role"],
                              claims["exp"], sid, claims.get("account"))
+
+
+def verify_user_session(secret: str, token: str) -> UserSessionClaims:
+    return user_session_claims(verify_project_token(secret, token))
 
 
 def issue_team_token(
@@ -129,7 +180,7 @@ def issue_team_token(
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
-def _credential_org(org: str, generation: str | None, store: ServerStore | None,
+def credential_org(org: str, generation: str | None, store: ServerStore | None,
                     db: Session | None) -> str:
     if store is not None:
         from .store import OrgNotFoundError, RetiredProjectIdError
@@ -146,22 +197,11 @@ def _credential_org(org: str, generation: str | None, store: ServerStore | None,
 def verify_team_token(
     secret: str, token: str, *, store: ServerStore | None = None, db: Session | None = None,
 ) -> TeamClaims:
-    try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=[ALGORITHM],
-            options={"require": ["exp", "sub", "org", "team"], "verify_exp": True},
-        )
-    except jwt.PyJWTError as exc:
-        raise AuthError(str(exc)) from exc
+    payload = verify_project_token(secret, token)
     if payload.get("scope") != "agent":
         raise AuthError("not an agent token")
-    try:
-        org = _credential_org(payload["org"], payload.get("generation"), store, db)
-        return TeamClaims(actor=payload["sub"], org_id=org, team_id=payload["team"])
-    except KeyError as exc:
-        raise AuthError(f"missing claim: {exc}") from exc
+    org = credential_org(payload["org"], payload.get("generation"), store, db)
+    return TeamClaims(actor=payload["sub"], org_id=org, team_id=payload["team"])
 
 
 def issue_founder_token(
@@ -181,18 +221,10 @@ def issue_founder_token(
 def verify_founder_token(
     secret: str, token: str, *, store: ServerStore | None = None, db: Session | None = None,
 ) -> FounderClaims:
-    try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=[ALGORITHM],
-            options={"require": ["exp", "org"], "verify_exp": True},
-        )
-    except jwt.PyJWTError as exc:
-        raise AuthError(str(exc)) from exc
+    payload = verify_project_token(secret, token)
     if payload.get("scope") != "founder":
         raise AuthError("not a founder token")
-    org = _credential_org(payload["org"], payload.get("generation"), store, db)
+    org = credential_org(payload["org"], payload.get("generation"), store, db)
     return FounderClaims(org_id=org)
 
 
@@ -217,18 +249,10 @@ def issue_engineer_token(
 def verify_engineer_token(
     secret: str, token: str, *, store: ServerStore | None = None, db: Session | None = None,
 ) -> EngineerClaims:
-    try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=[ALGORITHM],
-            options={"require": ["exp", "sub", "org"], "verify_exp": True},
-        )
-    except jwt.PyJWTError as exc:
-        raise AuthError(str(exc)) from exc
+    payload = verify_project_token(secret, token)
     if payload.get("scope") != "engineer":
         raise AuthError("not an engineer token")
-    org = _credential_org(payload["org"], payload.get("generation"), store, db)
+    org = credential_org(payload["org"], payload.get("generation"), store, db)
     return EngineerClaims(org_id=org, actor=payload["sub"])
 
 
@@ -381,6 +405,9 @@ def verify_auth_reference(secret: str, purpose: str, token: str) -> str:
 
 __all__ = [
     "ActiveSession",
+    "authenticate_credential",
+    "credential_org",
+    "user_session_claims",
     "issue_user_session",
     "verify_user_session",
     "TeamClaims",

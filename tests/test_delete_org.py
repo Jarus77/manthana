@@ -476,3 +476,18 @@ def test_legacy_purge_of_current_owner_counts_and_removes_stale_membership(legac
     with legacy_db.connect() as db:
         for table in ("identity", "users", "linked_identities", "project_memberships"):
             assert db.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 0
+
+
+def test_project_action_audit_is_counted_and_swept_with_its_org(head_store):
+    from manthana.server.permissions import record_audit, resolve_principal
+
+    config = ServerConfig(jwt_secret="x" * 40, admin_token="adm")
+    p = resolve_principal(head_store, config, credential="adm", ingress="operator")
+    for org in ("first", "second"):
+        head_store.create_org(org, org)
+        with head_store.transaction() as db:
+            record_audit(db, p, org_id=org, action="members.manage",
+                         resource="project", outcome="deny")
+    assert head_store.delete_org("first")["project_audit"] == 1
+    assert head_store.org_footprint("first") == {}
+    assert head_store.org_footprint("second")["project_audit"] == 1
