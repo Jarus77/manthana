@@ -2,6 +2,7 @@
 
 import logging
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -16,9 +17,15 @@ from manthana.server import signin
 from manthana.server.auth import AuthError, sign_auth_reference, verify_auth_reference
 from manthana.server.config import ServerConfig
 from manthana.server.identity import IdentityKey
-from manthana.server.migrations.runner import SchemaMismatch, migrate, require_head
+from manthana.server.migrations.runner import (
+    SchemaMismatch,
+    migrate,
+    require_head,
+    upgrade_connection,
+)
 from manthana.server.store import ServerStore
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
 
 GOOGLE = "https://accounts.google.com"
 SLACK = "https://slack.com"
@@ -127,8 +134,13 @@ def exchange(config, keys, monkeypatch, token_responses):
 @pytest.mark.parametrize("issuer", [GOOGLE, "accounts.google.com"])
 def test_google_alias_and_key_rotation(exchange, issuer):
     for kid in ("first", "next"):
-        proof = exchange(kid=kid, published=[kid], changes={"iss": issuer})
+        proof = exchange(kid=kid, published=["first", "next"], changes={"iss": issuer})
         assert proof == signin.VerifiedIdentity(PROFILE_KEY, "human@example.org", "Human")
+
+
+def test_unpublished_kid_rejected_even_when_signer_is_published(exchange):
+    with pytest.raises(AuthError):
+        exchange(kid="unpublished", signer="first", published=["first", "next"])
 
 
 def test_google_accepts_string_verified_email(exchange):
@@ -195,6 +207,28 @@ def test_provider_exchange_redacts_secrets(exchange, token_responses, caplog):
     output = str(exc.value) + caplog.text
     for private in (failure["error"], "private-code", "g-secret", email, success["id_token"]):
         assert private not in output
+
+
+@pytest.mark.parametrize("proof", ["state", "pending"])
+def test_failed_auth_state_insert_redacts_parameters(head_store, config, monkeypatch, proof):
+    # Force a primary-key collision on the second insert.
+    monkeypatch.setattr(signin.secrets, "token_urlsafe", lambda size: "duplicate-id")
+    with head_store.transaction() as db:
+        start = signin.issue_state(db, config, "google", "signin")
+
+    invite = "private-invite-code"
+    email = "private-member@example.org"
+    profile = signin.VerifiedIdentity(PROFILE_KEY, email, None)
+    with pytest.raises(IntegrityError) as exc, head_store.transaction() as db:
+        if proof == "state":
+            signin.issue_state(db, config, "google", "signin", invite=invite)
+        else:
+            signin.issue_pending(db, config, profile, start.browser_cookie)
+
+    rendered = "".join(traceback.format_exception(exc.value))
+    assert "INSERT INTO auth_state" in rendered
+    assert invite not in rendered
+    assert email not in rendered
 
 
 @pytest.mark.parametrize(
@@ -368,3 +402,21 @@ def test_head_requires_auth_state_table(head_store):
         db.exec_driver_sql("DROP TABLE auth_state")
     with pytest.raises(SchemaMismatch):
         require_head(head_store.engine)
+
+
+def test_auth_state_bounds_and_restores_caller_lock_timeout(db_engine):
+    if db_engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL transaction-local lock timeout")
+    migrate(db_engine, "0003_users")
+    observed = []
+    with db_engine.begin() as db:
+        db.exec_driver_sql("SET LOCAL lock_timeout = '17s'")
+
+        @event.listens_for(db, "before_cursor_execute")
+        def capture_timeout(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().startswith("CREATE TABLE") and "auth_state" in statement:
+                observed.append(conn.exec_driver_sql("SHOW lock_timeout").scalar_one())
+
+        upgrade_connection(db, "0004_auth_state")
+        assert observed == ["5s"]
+        assert db.exec_driver_sql("SHOW lock_timeout").scalar_one() == "17s"

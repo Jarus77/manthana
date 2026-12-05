@@ -43,7 +43,7 @@ def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
         # The database lives on one connection. Lend it to one session at a time
         # so a concurrent checkout cannot commit or roll back another session.
         engine = create_engine(
-            "sqlite://", connect_args={"check_same_thread": False},
+            "sqlite://", hide_parameters=True, connect_args={"check_same_thread": False},
             poolclass=QueuePool, pool_size=1, max_overflow=0,
         )
     elif db_url.startswith("sqlite"):
@@ -53,11 +53,11 @@ def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
         ).startswith("file:")
         if existing_only and native_uri and url.query.get("mode") in (None, "rwc"):
             url = url.update_query_dict({"mode": "rw"})
-        engine = create_engine(url, connect_args={"check_same_thread": False})
+        engine = create_engine(url, hide_parameters=True, connect_args={"check_same_thread": False})
         if existing_only and not native_uri:
             event.listen(engine, "do_connect", _existing_sqlite_file)
     else:
-        engine = create_engine(db_url)
+        engine = create_engine(db_url, hide_parameters=True)
     if db_url.startswith("sqlite"):
         event.listen(engine, "connect", _sqlite_fk)
     return engine

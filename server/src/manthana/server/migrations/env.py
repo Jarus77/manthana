@@ -69,7 +69,9 @@ if supplied is not None:
     run(supplied)
 else:
     try:
-        engine = create_engine(os.environ["MANTHANA_SERVER_DB_URL"], poolclass=NullPool)
+        engine = create_engine(
+            os.environ["MANTHANA_SERVER_DB_URL"], poolclass=NullPool, hide_parameters=True
+        )
     except Exception:
         # Dialect and driver configuration errors can include the entire URL.
         raise CommandError("Could not configure the engine from MANTHANA_SERVER_DB_URL") from None

@@ -213,7 +213,7 @@ def _sqlite_reference() -> dict[str, tuple]:
     # Let the same SQLite library parse the frozen definitions, including implicit
     # PK indexes. The scratch database never shares a connection with the target.
     definitions = manifest("sqlite") | _ledger_definitions("sqlite")
-    engine = create_engine("sqlite://")
+    engine = create_engine("sqlite://", hide_parameters=True)
     try:
         with engine.connect() as conn:
             for spec in definitions.values():

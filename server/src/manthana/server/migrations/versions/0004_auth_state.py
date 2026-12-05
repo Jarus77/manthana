@@ -11,7 +11,13 @@ depends_on = None
 
 
 def upgrade() -> None:
-    schema = target_schema(op.get_bind())
+    conn = op.get_bind()
+    schema = target_schema(conn)
+    caller_lock_timeout = None
+    if conn.dialect.name == "postgresql":
+        # Adding the foreign key must wait for any in-flight org writer.
+        caller_lock_timeout = conn.exec_driver_sql("SHOW lock_timeout").scalar_one()
+        conn.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
     op.create_table(
         "auth_state",
         sa.Column("id", sa.String(), primary_key=True),
@@ -24,6 +30,11 @@ def upgrade() -> None:
     )
     for column in ("org_id", "expires_at"):
         op.create_index(f"ix_auth_state_{column}", "auth_state", [column], schema=schema)
+    if caller_lock_timeout is not None:
+        conn.execute(
+            sa.text("SELECT pg_catalog.set_config('lock_timeout', :timeout, true)"),
+            {"timeout": caller_lock_timeout},
+        )
 
 
 def downgrade() -> None:
