@@ -53,6 +53,9 @@ def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
         ).startswith("file:")
         if existing_only and native_uri and url.query.get("mode") in (None, "rwc"):
             url = url.update_query_dict({"mode": "rw"})
+        # Bound contention between queue/API writers and preserve an explicit URI timeout.
+        if "timeout" not in url.query:
+            url = url.update_query_dict({"timeout": "5"})
         engine = create_engine(url, hide_parameters=True, connect_args={"check_same_thread": False})
         if existing_only and not native_uri:
             event.listen(engine, "do_connect", _existing_sqlite_file)

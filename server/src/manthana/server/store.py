@@ -47,6 +47,8 @@ from .tables import (
     FounderQueryAuditRow,
     IdentityRow,
     InviteRow,
+    JobReceiptRow,
+    JobRow,
     KnowledgeEdgeRow,
     KnowledgeNoteRow,
     KnowledgeNoteVectorRow,
@@ -391,8 +393,14 @@ class ServerStore:
             t
             for t in SERVER_TABLES
             if t.__tablename__ in installed and t.__tablename__ not in _DELETE_ORG_KEEP
-            and "org_id" in t.__table__.columns  # type: ignore[attr-defined]
+            and (t is JobReceiptRow or "org_id" in t.__table__.columns)  # type: ignore[attr-defined]
         ]
+
+    @staticmethod
+    def _tenant_filter(table: type[SQLModel], org_id: str):
+        if table is JobReceiptRow:
+            return col(JobReceiptRow.job_id).in_(select(JobRow.id).where(JobRow.org_id == org_id))
+        return table.__table__.c.org_id == org_id  # type: ignore[attr-defined]
 
     @staticmethod
     def _final_accounts(
@@ -461,7 +469,7 @@ class ServerStore:
                 n = db.execute(
                     select(func.count())
                     .select_from(table)
-                    .where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
+                    .where(self._tenant_filter(table, org_id))
                 ).scalar_one()
                 if n:
                     name = str(table.__tablename__)
@@ -512,7 +520,7 @@ class ServerStore:
             for table in self.org_scoped_tables(db=db):
                 n = rows_affected(
                     db.execute(
-                        sa_delete(table).where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
+                        sa_delete(table).where(self._tenant_filter(table, org_id))
                     )
                 )
                 if n and table is not DirectoryJournalRow:

@@ -11,7 +11,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import JSON, CheckConstraint, Column, ForeignKeyConstraint, Index, text
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Column,
+    ForeignKeyConstraint,
+    Index,
+    UniqueConstraint,
+    text,
+)
 from sqlmodel import Field, SQLModel
 
 
@@ -518,6 +526,56 @@ class ProjectAuditRow(SQLModel, table=True):
     grant_ref: str
 
 
+_ACTIVE_MINE = text("kind = 'mine' AND state IN ('queued','running')")
+_SCOPE_CHECK = (
+    "(org_id IS NULL AND scope = 'system') OR (org_id IS NOT NULL AND scope = 'org:' || org_id)"
+)
+
+
+class JobRow(SQLModel, table=True):
+    __tablename__ = "jobs"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("scope", "kind", "key"),
+        CheckConstraint(_SCOPE_CHECK),
+        CheckConstraint("state IN ('queued','running','done','dead')"),
+        Index("uq_active_mine", "org_id", unique=True,
+              sqlite_where=_ACTIVE_MINE, postgresql_where=_ACTIVE_MINE),
+        Index("ix_jobs_due", "state", "available_at"),
+    )
+    id: str = Field(primary_key=True)
+    org_id: str | None = Field(foreign_key="org.id", ondelete="CASCADE", index=True)
+    scope: str
+    kind: str
+    key: str
+    payload: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
+    result: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
+    state: str
+    created_at: float
+    available_at: float  # next retry or expiration of the current lease, in Unix seconds
+    attempts: int
+    token: str | None = None
+    worker: str | None = None
+    error: str | None = None
+    initiating_uid: str | None = None
+    grant_fingerprint: str | None = None
+    grant_expires_at: int | None = None
+
+
+class JobReceiptRow(SQLModel, table=True):
+    __tablename__ = "job_receipts"  # type: ignore[assignment]
+    job_id: str = Field(primary_key=True, foreign_key="jobs.id", ondelete="CASCADE")
+    item_key: str = Field(primary_key=True)
+
+
+class ScheduleCursorRow(SQLModel, table=True):
+    __tablename__ = "schedule_cursors"  # type: ignore[assignment]
+    __table_args__ = (CheckConstraint(_SCOPE_CHECK),)
+    scope: str = Field(primary_key=True)
+    kind: str = Field(primary_key=True)
+    org_id: str | None = Field(foreign_key="org.id", ondelete="CASCADE", index=True)
+    next_due: float
+
+
 class AuthStateRow(SQLModel, table=True):
     """One-use browser or claim record. Only project-specific claims have an org."""
 
@@ -555,6 +613,9 @@ SERVER_TABLES = [
     ProjectMembershipRow,
     AuthStateRow,
     ProjectAuditRow,
+    JobReceiptRow,  # delete children before jobs
+    JobRow,
+    ScheduleCursorRow,
     UserRow,
     LinkedIdentityRow,
     ProjectActorRow,
@@ -594,6 +655,9 @@ __all__ = [
     "ProjectMembershipRow",
     "AuthStateRow",
     "ProjectAuditRow",
+    "JobReceiptRow",
+    "JobRow",
+    "ScheduleCursorRow",
     "ProjectActorRow",
     "DirectoryJournalRow",
     "FoundationStateRow",

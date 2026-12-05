@@ -495,3 +495,21 @@ def test_project_action_audit_is_counted_and_swept_with_its_org(head_store):
     assert head_store.delete_org("first")["project_audit"] == 1
     assert head_store.org_footprint("first") == {}
     assert head_store.org_footprint("second")["project_audit"] == 1
+
+
+def test_queue_rows_and_receipts_are_counted_and_purged(head_store):
+    from manthana.server.jobs import open_queue
+
+    queue = open_queue(head_store.engine)
+    head_store.create_org("org", "Org")
+    job = queue.schedule_due("org", "scheduled", 30, {"customer": "data"})
+    lease = queue.claim("worker")
+    assert lease and lease.id == job
+    with head_store.transaction() as db:
+        assert queue.record_receipt(db, lease, "item")
+    system = queue.enqueue(None, "tick", "key", {})
+    counts = {"org": 1, "jobs": 1, "job_receipts": 1, "schedule_cursors": 1}
+    assert head_store.org_footprint("org") == counts
+    assert head_store.delete_org("org") == counts
+    assert queue.get(lease.id) is None and queue.get(system) is not None
+    assert not queue.finish(lease, {})
