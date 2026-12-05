@@ -143,8 +143,14 @@ def test_unpublished_kid_rejected_even_when_signer_is_published(exchange):
         exchange(kid="unpublished", signer="first", published=["first", "next"])
 
 
+def test_google_keeps_signed_hosted_domain(exchange):
+    assert exchange(changes={"hd": "example.org"}).hosted_domain == "example.org"
+
+
 def test_google_accepts_string_verified_email(exchange):
     assert exchange(changes={"email_verified": "true"}).key == PROFILE_KEY
+    with pytest.raises(signin.UnverifiedEmail):
+        exchange(changes={"email_verified": False})
 
 
 def test_slack_requires_boolean_verified_email(exchange):

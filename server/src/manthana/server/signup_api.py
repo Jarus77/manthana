@@ -30,7 +30,14 @@ from pydantic import BaseModel
 from sqlmodel import Session
 
 from . import signin
-from .auth import ActiveSession, AuthError, PendingSignup, issue_founder_token
+from .auth import (
+    ActiveSession,
+    AuthError,
+    PendingSignup,
+    UserSessionClaims,
+    issue_founder_token,
+    verify_user_session,
+)
 from .config import ServerConfig
 from .directory import foundation_phase
 from .signup import (
@@ -105,7 +112,7 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
     def pending(request: Request) -> dict[str, Any]:
         with store.transaction() as db:
             p = pending_profile(db, request, consume=False)
-            existing = domain_org_for(store, p.email, db=db)
+            existing = domain_org_for(store, p, db=db)
             org = db.get(OrgRow, existing) if existing else None
             name = p.display_name if isinstance(p, PendingSignup) else p.name
             return {
@@ -123,7 +130,7 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                 if isinstance(p, PendingSignup):
                     org_id = provision_org(store, p, body.org_name, db=db)
                 else:
-                    org_id = create_project(store, db, p.email, body.org_name)
+                    org_id = create_project(store, db, p, body.org_name)
                 if org_id is None:
                     raise HTTPException(409, "Please pick a different organization name.")
             else:
@@ -131,12 +138,10 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                 if isinstance(p, PendingSignup):
                     org_id = join_domain_org(store, p, body.org_id, db=db)
                 else:
-                    org_id = domain_org_for(store, p.email, db=db)
+                    org_id = domain_org_for(store, p, db=db)
                 if not org_id or org_id != body.org_id:
                     raise HTTPException(400, "That organization is not open to your email domain.")
             resp = JSONResponse({"org_id": org_id, "next": target})
-            resp.delete_cookie(PENDING_COOKIE, path="/ui")
-            resp.delete_cookie(BROWSER_COOKIE, path="/ui")
             if isinstance(p, PendingSignup):
                 token = session_token(config, org_id=org_id, role=role, actor=p.email)
                 return set_session_cookie(config, resp, token)
@@ -153,29 +158,6 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
     @app.post(f"{API}/join")
     def join(body: JoinOrgBody, request: Request) -> Response:
         return place(request, body)
-
-    def named_credentials(request: Request, db: Session) -> tuple[str, int]:
-        session = session_for(config, request.cookies.get(COOKIE, ""), store, db=db)
-        if session is None or session.user_id is None or session.expires_at is None:
-            raise HTTPException(401, "Named sign-in required")
-        return session.user_id, session.expires_at
-
-    @app.get("/ui/api/projects")
-    def projects(request: Request) -> dict[str, Any]:
-        with store.transaction() as db:
-            uid, _ = named_credentials(request, db)
-            return {"items": signin.project_choices(db, uid)}
-
-    @app.post("/ui/api/projects/{org_id}/select")
-    def select_project(org_id: str, request: Request) -> Response:
-        with store.transaction() as db:
-            uid, expires_at = named_credentials(request, db)
-            member = db.get(ProjectMembershipRow, (org_id, uid), with_for_update=True)
-            if member is None:
-                raise HTTPException(403, "Project membership required")
-            resp = JSONResponse({"org_id": org_id, "role": member.role})
-            return named_cookie(config, resp, ActiveSession(uid, org_id, member.role),
-                                expires_at=expires_at)
 
     # ── invite links ──────────────────────────────────────────────────────
     @app.get(f"{API}/invite")
@@ -255,4 +237,33 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
         return {"token": token}
 
 
-__all__ = ["mount_signup_api", "API", "INSTALL_LINE"]
+def mount_project_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> None:
+    def named_credentials(request: Request, db: Session) -> UserSessionClaims:
+        token = request.cookies.get(COOKIE, "")
+        try:
+            claims = verify_user_session(config.jwt_secret, token)
+        except AuthError as exc:
+            raise HTTPException(401, "Named sign-in required") from exc
+        if foundation_phase(db) != "active" or store.is_token_revoked(token, db=db):
+            raise HTTPException(401, "Named sign-in required")
+        return claims
+
+    @app.get("/ui/api/projects")
+    def projects(request: Request) -> dict[str, Any]:
+        with store.transaction() as db:
+            claims = named_credentials(request, db)
+            return {"items": signin.project_choices(db, claims.user_id)}
+
+    @app.post("/ui/api/projects/{org_id}/select")
+    def select_project(org_id: str, request: Request) -> Response:
+        with store.transaction() as db:
+            claims = named_credentials(request, db)
+            member = db.get(ProjectMembershipRow, (org_id, claims.user_id), with_for_update=True)
+            if member is None:
+                raise HTTPException(403, "Project membership required")
+            resp = JSONResponse({"org_id": org_id, "role": member.role})
+            return named_cookie(config, resp, ActiveSession(claims.user_id, org_id, member.role),
+                                expires_at=claims.expires_at)
+
+
+__all__ = ["mount_signup_api", "mount_project_api", "API", "INSTALL_LINE"]

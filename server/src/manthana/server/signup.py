@@ -13,6 +13,7 @@ import re
 import secrets
 import urllib.parse
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -25,6 +26,7 @@ from .auth import (
     ActiveSession,
     AuthError,
     PendingSignup,
+    google_controls_mailbox,
     issue_engineer_token,
     issue_founder_token,
     issue_oauth_state,
@@ -192,8 +194,9 @@ def session_token(config: ServerConfig, *, org_id: str, role: str, actor: str) -
 
 
 def set_session_cookie(config: ServerConfig, resp: Response, token: str) -> Response:
-    """Same cookie contract as ui.py's token login — name, path, and flags must
-    match exactly or the console will not see the session."""
+    """Set the console session and discard any other account waiting in the chooser."""
+    resp.delete_cookie(PENDING_COOKIE, path="/ui")
+    resp.delete_cookie(BROWSER_COOKIE, path="/ui")
     resp.set_cookie(
         COOKIE, token, httponly=True, samesite="lax", path="/ui",
         secure=config.cookie_secure,
@@ -244,21 +247,27 @@ def suggested_org_name(email: str) -> str:
     return email.partition("@")[0].replace(".", " ").title()
 
 
-def domain_org_for(store: ServerStore, email: str, *, db: Session | None = None) -> str | None:
-    """The org that already claimed this WORK domain, if any. Always None for a
-    public provider — a gmail.com claim would put every personal signup into one
-    enormous shared org."""
-    domain = email.rpartition("@")[2]
-    return None if is_public_domain(domain) else store.get_org_by_domain(domain, db=db)
+def _work_domain(profile: PendingSignup | signin.VerifiedIdentity) -> str | None:
+    domain = profile.email.strip().lower().rpartition("@")[2]
+    return domain if profile.mailbox_verified and not is_public_domain(domain) else None
 
 
-def create_project(store: ServerStore, db: Session, email: str, org_name: str) -> str | None:
-    name = org_name.strip() or email.partition("@")[0]
+def domain_org_for(
+    store: ServerStore, profile: PendingSignup | signin.VerifiedIdentity, *,
+    db: Session | None = None,
+) -> str | None:
+    domain = _work_domain(profile)
+    return store.get_org_by_domain(domain, db=db) if domain else None
+
+
+def create_project(
+    store: ServerStore, db: Session, profile: PendingSignup | signin.VerifiedIdentity, org_name: str
+) -> str | None:
+    name = org_name.strip() or profile.email.partition("@")[0]
     org_id = claim_org_id(store, slugify(name), name, db=db)
     if org_id is not None:
         store.create_team(default_team_id(org_id), org_id, "core", db=db)
-        domain = email.rpartition("@")[2]
-        if not is_public_domain(domain):
+        if domain := _work_domain(profile):
             store.claim_domain(domain, org_id, db=db)
     return org_id
 
@@ -268,7 +277,7 @@ def provision_org(
 ) -> str | None:
     email = pending.email
     with nullcontext(db) if db is not None else store.transaction() as db:
-        org_id = create_project(store, db, email, org_name)
+        org_id = create_project(store, db, pending, org_name)
         if org_id is None:
             return None
         team_id = default_team_id(org_id)
@@ -293,7 +302,7 @@ def join_domain_org(
     have no relationship with.
     """
     with nullcontext(db) if db is not None else store.transaction() as db:
-        owner = domain_org_for(store, pending.email, db=db)
+        owner = domain_org_for(store, pending, db=db)
         if owner is None or owner != org_id:
             return None
         team_id = store.onboarding_team(owner, db=db) or default_team_id(owner)
@@ -308,7 +317,7 @@ def join_domain_org(
 
 def redeem_invite_join(
     store: ServerStore, pending_email: str, identity_id: str, code: str,
-    display_name: str | None, *, db: Session | None = None,
+    display_name: str | None, *, hosted_domain: str | None = None, db: Session | None = None,
 ) -> str | None:
     """Consume an invite and add the person to its org as an engineer. Returns the
     org id, or None when the invite is unknown, expired, or used up. Atomic, so a
@@ -316,9 +325,12 @@ def redeem_invite_join(
     with nullcontext(db) if db is not None else store.transaction() as db:
         invite = store.locked_invite(db, code, for_join=True)
         now = datetime.now(UTC)
-        if (invite is None or not store.invite_available(invite, now)
-                or (invite.actor is not None
-                    and invite.actor.strip().lower() != pending_email.strip().lower())):
+        if invite is None or not store.invite_available(invite, now):
+            return None
+        if invite.actor is not None and (
+            not google_controls_mailbox(pending_email, hosted_domain)
+            or invite.actor.strip().lower() != pending_email.strip().lower()
+        ):
             return None
         store.consume_invite_use(invite, now)
         store.upsert_actor(pending_email, invite.org_id, invite.team_id, display_name, db=db)
@@ -398,7 +410,8 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
         #    they are.
         if invite:
             org_id = redeem_invite_join(
-                store, email, identity_id, invite, display_name, db=db
+                store, email, identity_id, invite, display_name,
+                hosted_domain=profile.get("hd"), db=db,
             )
             if org_id is None:
                 return _fail("invite")
@@ -415,8 +428,10 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
             identity_id=identity_id,
             email=email,
             display_name=display_name or "",
+            hosted_domain=profile.get("hd"),
         )
         resp = _to(CLIENT_CHOOSE)
+        resp.delete_cookie(COOKIE, path="/ui")
         resp.delete_cookie(STATE_COOKIE, path="/ui")
         resp.set_cookie(
             PENDING_COOKIE, pending, httponly=True, samesite="lax", path="/ui",
@@ -495,11 +510,11 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                             return _fail("expired")
                         return legacy_finish(db, raw, invite)
                 profile = signin.exchange_profile(config, provider, code, uri, nonce)
+            except signin.UnverifiedEmail:
+                return _fail("unverified" if provider == "google" else provider)
             except AuthError:
                 return _fail(provider)
-            profile = signin.VerifiedIdentity(
-                profile.key, profile.email.strip().lower(), profile.name,
-            )
+            profile = replace(profile, email=profile.email.strip().lower())
             try:
                 with store.transaction() as db:
                     cookie = request.cookies.get(COOKIE, "")
@@ -515,6 +530,7 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                     else:
                         pending = signin.issue_pending(db, config, result.profile, browser)
                         resp = _to(CLIENT_CHOOSE)
+                        resp.delete_cookie(COOKIE, path="/ui")
                         for key, value in ((PENDING_COOKIE, pending), (BROWSER_COOKIE, browser)):
                             resp.set_cookie(key, value, httponly=True, samesite="lax", path="/ui",
                                             secure=config.cookie_secure, max_age=1800)

@@ -19,7 +19,13 @@ import jwt
 from sqlalchemy import delete, select, text, update
 from sqlmodel import Session, col
 
-from .auth import ActiveSession, AuthError, sign_auth_reference, verify_auth_reference
+from .auth import (
+    ActiveSession,
+    AuthError,
+    google_controls_mailbox,
+    sign_auth_reference,
+    verify_auth_reference,
+)
 from .config import ServerConfig
 from .directory import foundation_phase
 from .identity import GOOGLE_ISSUER, ROLES, IdentityKey, attach_identity, find_user, set_membership
@@ -48,11 +54,22 @@ _PROVIDERS = {
 }
 
 
+class UnverifiedEmail(AuthError):
+    """The provider did not verify the email on this sign-in."""
+
+
 @dataclass(frozen=True)
 class VerifiedIdentity:
     key: IdentityKey
     email: str
     name: str | None
+    hosted_domain: str | None = None
+
+    @property
+    def mailbox_verified(self) -> bool:
+        if self.key.provider == "google":
+            return google_controls_mailbox(self.email, self.hosted_domain)
+        return self.key.provider == "slack"
 
 
 def _redirect_uri(config: ServerConfig, provider: str) -> str:
@@ -138,7 +155,7 @@ def exchange_profile(
             raise AuthError("Invalid authorized party")
         email_verified = claims.get("email_verified")
         if email_verified is not True and not (provider == "google" and email_verified == "true"):
-            raise AuthError("Verified email required")
+            raise UnverifiedEmail("Verified email required")
         issuer = endpoints.issuers[0]
         if provider == "slack":
             issuer += "/" + _required_text(claims.get(f"{_SLACK}/team_id"))
@@ -146,6 +163,7 @@ def exchange_profile(
             IdentityKey(provider, issuer, _required_text(claims["sub"])),
             _required_text(claims.get("email")),
             _required_text(claims["name"]) if claims.get("name") else None,
+            claims.get("hd") if provider == "google" else None,
         )
     except (
         httpx.HTTPError,
@@ -312,7 +330,10 @@ def read_pending(
                 or record.binding != binding):
             raise AuthError("Invalid or spent sign-in proof")
         details = record.details
-    return VerifiedIdentity(IdentityKey(**details["key"]), details["email"], details["name"])
+    return VerifiedIdentity(
+        IdentityKey(**details["key"]), details["email"], details["name"],
+        hosted_domain=details.get("hosted_domain"),
+    )
 
 
 def consume_pending(
@@ -376,8 +397,12 @@ def finish_signin(
     if invite:
         # Purge locks the parent org before its users. Hold the invite until commit.
         row = ServerStore.locked_invite(db, invite, for_join=True)
-        if row is None or (row.actor is not None and
-                           row.actor.strip().lower() != profile.email.strip().lower()):
+        if row is None:
+            raise AuthError("Invalid invitation")
+        if row.actor is not None and (
+            not profile.mailbox_verified
+            or row.actor.strip().lower() != profile.email.strip().lower()
+        ):
             raise AuthError("Invalid invitation")
         user = _profile_user(db, profile, create=True)
         assert user is not None

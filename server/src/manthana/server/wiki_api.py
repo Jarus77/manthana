@@ -71,6 +71,7 @@ from .pages import (
     person_page,
     project_page,
 )
+from .signup import set_session_cookie
 from .store import ServerStore
 from .teach import NoteNotFoundError, confirm, create, edit, revert
 from .ui import COOKIE, ConsoleSession, scope_org, session_for
@@ -202,11 +203,7 @@ def mount_wiki_api(
         resp = JSONResponse(
             {"role": sess.role, "org_id": sess.org_id, "actor": sess.actor}
         )
-        resp.set_cookie(
-            COOKIE, body.token, httponly=True, samesite="lax", path="/ui",
-            secure=config.cookie_secure,
-        )
-        return resp
+        return set_session_cookie(config, resp, body.token)
 
     @app.post(f"{API}/logout")
     def wiki_logout() -> Response:

@@ -227,6 +227,16 @@ def verify_oauth_state(secret: str, token: str) -> OAuthState:
     return OAuthState(nonce=payload["nonce"], invite=payload.get("invite", ""))
 
 
+def google_controls_mailbox(email: str, hosted_domain: str | None) -> bool:
+    """Third-party Google addresses can stay verified after the mailbox changes hands."""
+    local, _, domain = email.strip().lower().rpartition("@")
+    if not local or not domain:
+        return False
+    return domain == "gmail.com" or (
+        isinstance(hosted_domain, str) and domain == hosted_domain.lower()
+    )
+
+
 @dataclass(frozen=True)
 class PendingSignup:
     """A Google profile we have VERIFIED but not yet placed in an org — held for the
@@ -243,6 +253,11 @@ class PendingSignup:
     identity_id: str
     email: str
     display_name: str = ""
+    hosted_domain: str | None = None
+
+    @property
+    def mailbox_verified(self) -> bool:
+        return google_controls_mailbox(self.email, self.hosted_domain)
 
 
 def issue_pending_signup(
@@ -251,12 +266,14 @@ def issue_pending_signup(
     identity_id: str,
     email: str,
     display_name: str = "",
+    hosted_domain: str | None = None,
     expires_minutes: int = 30,
 ) -> str:
     payload = {
         "sub": identity_id,
         "email": email,
         "name": display_name,
+        "hd": hosted_domain,
         "scope": "signup_pending",
         "exp": datetime.now(UTC) + timedelta(minutes=expires_minutes),
     }
@@ -279,6 +296,7 @@ def verify_pending_signup(secret: str, token: str) -> PendingSignup:
         identity_id=payload["sub"],
         email=payload["email"],
         display_name=payload.get("name", "") or "",
+        hosted_domain=payload.get("hd"),
     )
 
 

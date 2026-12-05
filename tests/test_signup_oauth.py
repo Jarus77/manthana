@@ -35,7 +35,7 @@ from manthana.server.auth import (
 from manthana.server.identity import GOOGLE_ISSUER, IdentityKey
 from manthana.server.llm import ScriptedProvider
 from manthana.server.signin import VerifiedIdentity
-from manthana.server.signup import PENDING_COOKIE, STATE_COOKIE
+from manthana.server.signup import BROWSER_COOKIE, PENDING_COOKIE, STATE_COOKIE
 from manthana.server.storage import InMemoryObjectStore
 from manthana.server.tables import OrgQuotaRow
 from manthana.server.ui import COOKIE
@@ -81,9 +81,10 @@ def _profile(monkeypatch, sub: str, email: str, name: str = "", verified: bool =
 
     def exchange(config, provider, code, redirect_uri, nonce):
         if not verified:
-            raise AuthError("Verified email required")
+            raise signin.UnverifiedEmail("Verified email required")
         assert provider == "google" and nonce
-        return VerifiedIdentity(IdentityKey("google", GOOGLE_ISSUER, sub), email, name)
+        return VerifiedIdentity(IdentityKey("google", GOOGLE_ISSUER, sub), email, name,
+                                hosted_domain=email.rpartition("@")[2])
 
     monkeypatch.setattr(signin, "exchange_profile", exchange)
 
@@ -455,7 +456,7 @@ def test_unverified_google_email_is_refused(monkeypatch) -> None:
         params={"code": "c", "state": state},
     )
     assert resp.status_code == 303
-    assert resp.headers["location"] == "/signup?error=google"
+    assert resp.headers["location"] == "/signup?error=unverified"
     assert store.list_orgs() == []
 
 
@@ -469,11 +470,51 @@ def test_an_oauth_state_cannot_be_used_as_a_verified_profile() -> None:
         verify_pending_signup(_SECRET, state)
 
 
-def test_forged_pending_cookie_cannot_create_an_org() -> None:
+def test_forged_pending_cookie_cannot_create_an_org(monkeypatch) -> None:
     client, _, store = _make()
-    client.cookies.set(PENDING_COOKIE, "not-a-jwt")
+    _sign_in(client, monkeypatch, "new", "new@gmail.com")
+    assert client.cookies[BROWSER_COOKIE]
+    original = client.cookies[PENDING_COOKIE]
+    header, payload, signature = original.split(".")
+    changed = ("A" if signature[0] != "A" else "B") + signature[1:]
+    client.cookies.set(PENDING_COOKIE, f"{header}.{payload}.{changed}",
+                       domain="testserver.local", path="/ui")
     assert _create(client, "Acme").status_code == 401
     assert store.list_orgs() == []
+    client.cookies.set(PENDING_COOKIE, original, domain="testserver.local", path="/ui")
+    assert _create(client, "Acme").status_code == 200
+
+
+@pytest.mark.parametrize("return_via", ["google", "token"])
+def test_switching_accounts_replaces_the_browser_identity(monkeypatch, return_via):
+    client, _, _ = _make()
+    _sign_in(client, monkeypatch, "founder", "founder@gmail.com")
+    assert _create(client, "First").status_code == 200
+    founder_token = client.cookies[COOKIE]
+    _sign_in(client, monkeypatch, "new", "new@gmail.com")
+    assert client.get(f"{API}/pending").json()["email"] == "new@gmail.com"
+    assert COOKIE not in client.cookies
+    assert client.get("/ui/api/projects").status_code == 401
+
+    if return_via == "google":
+        _sign_in(client, monkeypatch, "founder", "founder@gmail.com")
+    else:
+        assert client.post("/ui/api/wiki/login", json={"token": founder_token}).status_code == 200
+    assert _named_founder_org(client.cookies[COOKIE]) == "first"
+    assert PENDING_COOKIE not in client.cookies and BROWSER_COOKIE not in client.cookies
+    assert _create(client, "Second").status_code == 401
+
+
+def test_named_projects_available_with_signup_disabled(monkeypatch):
+    client, _, store = _make()
+    _sign_in(client, monkeypatch, "founder", "founder@gmail.com")
+    assert _create(client, "First").status_code == 200
+    closed, _, _ = _make(signup=False, store=store)
+    closed.cookies.set(COOKIE, client.cookies[COOKIE], domain="testserver.local", path="/ui")
+    assert closed.get("/ui/api/projects").json() == {"items": [
+        {"org_id": "first", "name": "First", "role": "founder"},
+    ]}
+    assert closed.post("/ui/api/projects/first/select", json={}).status_code == 200
 
 
 def test_a_correctly_signed_pending_cookie_is_honoured(legacy_db) -> None:
@@ -489,6 +530,7 @@ def test_a_correctly_signed_pending_cookie_is_honoured(legacy_db) -> None:
     )
     assert _create(client, "Acme").status_code == 200
     assert store.get_identity("google:sub-1") is not None
+    assert store.get_org_by_domain("acmeco.com") is None
 
 
 # ── the feature flag ───────────────────────────────────────────────────────
@@ -587,6 +629,8 @@ def test_revoked_session_stops_working(monkeypatch) -> None:
     assert (r.json()["scope"], r.json()["org_id"]) == ("user", "acme-co")
     assert store.list_revoked_tokens()[0].actor == uid
     assert client.get(f"{API}/welcome").status_code == 401
+    assert client.get("/ui/api/projects").status_code == 401
+    assert client.post("/ui/api/projects/acme-co/select", json={}).status_code == 401
 
 
 # ── CSRF ───────────────────────────────────────────────────────────────────

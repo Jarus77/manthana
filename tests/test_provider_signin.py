@@ -31,7 +31,7 @@ PROJECTS = "/ui/api/projects"
 API = "/ui/api/signup"
 
 
-def browser(store, monkeypatch, *, google=True):
+def browser(store, monkeypatch, *, google=True, hosted_domain=None):
     config = ServerConfig(
         jwt_secret=SECRET, admin_token="admin", enable_self_serve_signup=True,
         google_client_id="g" if google else "", google_client_secret="g" if google else "",
@@ -43,7 +43,9 @@ def browser(store, monkeypatch, *, google=True):
         subject, email = code.split("|")
         issuer = GOOGLE_ISSUER if provider == "google" else "https://slack.com/T1"
         assert redirect_uri == f"https://example.org/ui/auth/{provider}/callback" and nonce
-        return signin.VerifiedIdentity(IdentityKey(provider, issuer, subject), email, "Person")
+        return signin.VerifiedIdentity(
+            IdentityKey(provider, issuer, subject), email, "Person", hosted_domain,
+        )
 
     monkeypatch.setattr(signin, "exchange_profile", exchange)
     return TestClient(app, follow_redirects=False), config
@@ -107,11 +109,15 @@ def test_returning_subject_projects_and_capture_attribution(head_store, monkeypa
     assert login(client, "U", "renamed@company.test") == "/ui"
     client.cookies.clear()
     assert login(client, "U", "renamed@company.test") == "/ui/home"  # sorted fallback
+    assert client.post(f"{PROJECTS}/zulu/select", json={}).status_code == 200
     with head_store.transaction() as db:
         db.execute(text("DELETE FROM project_memberships WHERE org_id='zulu'"))
+    assert session_for(config, client.cookies[COOKIE], head_store) is None
     assert client.post(f"{PROJECTS}/zulu/select", json={}).status_code == 403
     assert client.get(PROJECTS).json()["items"] == [
         {"org_id": "alpha", "name": "Alpha", "role": "engineer"}]
+    assert client.post(f"{PROJECTS}/alpha/select", json={}).status_code == 200
+    assert claims(client)["org"] == "alpha"
 
 
 def test_cancelled_callback_spends_state(head_store, monkeypatch):
@@ -137,6 +143,27 @@ def test_bound_invite_requires_verified_recipient(head_store, monkeypatch):
     assert not head_store.list_identities("one")
     assert login(client, "b", "bob@example.org", invite="one") == "/ui/home"
     assert head_store.get_invite("one").uses_left == 0
+
+
+@pytest.mark.parametrize("hd", [None, "different.org"])
+def test_google_work_address_without_matching_hd_has_no_address_grants(head_store, monkeypatch, hd):
+    client, _ = browser(head_store, monkeypatch, hosted_domain=hd)
+    head_store.create_org("one", "One")
+    head_store.claim_domain("example.org", "one")
+    invitation(head_store, "one", actor="u@example.org")
+
+    assert login(client, "U", "u@example.org", provider="google") == "/signup/choose"
+    assert client.get(f"{API}/pending").json()["join_org_id"] is None
+    assert client.post(f"{API}/join", json={"org_id": "one"}).status_code == 400
+    assert login(client, "U", "u@example.org", provider="google", invite="one") == (
+        "/signup?error=invite"
+    )
+    assert head_store.get_invite("one").uses_left == 1
+    assert not head_store.list_identities("one")
+
+    assert login(client, "V", "v@unclaimed.org", provider="google") == "/signup/choose"
+    assert client.post(f"{API}/create", json={"org_name": "New"}).status_code == 200
+    assert head_store.get_org_by_domain("unclaimed.org") is None
 
 
 def test_pending_rolls_back_with_failed_create_and_replay(head_store, monkeypatch):

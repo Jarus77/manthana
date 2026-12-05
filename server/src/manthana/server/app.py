@@ -66,7 +66,7 @@ from .overview import overview_provider_for, refresh_org_overviews, run_overview
 from .purge import PurgeSelector, purge
 from .purge import delete_org as delete_org_tenant
 from .signup import mount_signup
-from .signup_api import mount_signup_api
+from .signup_api import mount_project_api, mount_signup_api
 from .storage import ObjectStore, make_object_store
 from .store import OrgNotFoundError, ServerStore
 from .ui import mount_ui
@@ -1496,6 +1496,7 @@ def _create_app(
     mount_console_write_api(
         app, config, store, provider, provider_for=org_provider, mine_runs=mine_runs
     )
+    mount_project_api(app, config, store)
     # Self-serve onboarding. Mounted last and only when enabled, so a self-hosted
     # deploy exposes no signup surface at all and onboarding stays operator-driven.
     if config.enable_self_serve_signup:

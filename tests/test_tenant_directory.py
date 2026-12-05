@@ -285,7 +285,7 @@ def test_onboarding_keeps_registered_team_across_activation(legacy_db):
         assert (claims.org_id, claims.team_id) == ("acme", "acme-core")
 
     store.claim_domain("acme.example", "acme")
-    pending = PendingSignup("google:new", "new@acme.example")
+    pending = PendingSignup("google:new", "new@acme.example", hosted_domain="acme.example")
     assert join_domain_org(store, pending, "acme") == "acme"
     assert actors(store, "acme")[pending.email][0] == "acme-core"
 
