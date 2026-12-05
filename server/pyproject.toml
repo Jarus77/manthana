@@ -8,6 +8,7 @@ dependencies = [
     "manthana-schemas==0.7.9",
     "manthana-skills==0.7.9",
     "fastapi>=0.115",
+    "filelock>=4.2.4",
     "uvicorn>=0.30",
     "python-multipart>=0.0.9",
     "sqlmodel>=0.0.22",

@@ -58,7 +58,9 @@ def test_explicit_shared_directory(
     config = ServerConfig.from_env() if env_secrets else _resolve_config(str(pilot))
     reader = make_object_store(config)
     assert [reader.get(key) for key in keys] == [key.encode() for key in keys]
-    files = [path for path in root.rglob("*") if path.is_file()]
+    lock = root / ".manthana-upload.lock"
+    files = [path for path in root.rglob("*") if path.is_file() and path != lock]
+    assert not lock.exists() or lock.read_bytes() == b""
     assert len(files) == len(keys)
     assert all(re.fullmatch(r"[0-9a-f]{64}", path.name) for path in files)
     assert all(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0 for path in files)
@@ -112,3 +114,70 @@ else:
     subprocess.run([sys.executable, "-c", child, str(tmp_path)], timeout=20, check=True)
     assert store.get("session") == b"complete"
     assert set(tmp_path.rglob("*")) == files_before
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["restarted", "already-running"])
+def test_purge_after_writer_dies_before_replace(tmp_path: Path, restart: bool):
+    from manthana.server import ServerStore
+    from manthana.server.purge import delete_org
+
+    config = _resolve_config(str(tmp_path))
+    objects = make_object_store(config)
+    key = "acme/team/session"
+    objects.put(key, b"original transcript")
+    db = ServerStore.open("sqlite://")
+    db.create_org("acme", "Acme")
+    db.record_raw("session", "acme", key)
+    child = """
+import os, sys
+from pathlib import Path
+from manthana.server.cli import _resolve_config
+from manthana.server.storage import make_object_store
+
+def die_before_replace(src, dst):
+    assert Path(src).read_bytes() == b"replacement transcript"
+    os._exit(23)
+
+objects = make_object_store(_resolve_config(sys.argv[1]))
+os.replace = die_before_replace
+objects.put(sys.argv[2], b"replacement transcript")
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(tmp_path), key], timeout=20)
+    assert result.returncode == 23
+    if restart:
+        objects = make_object_store(config)
+        assert b"replacement transcript" not in [
+            p.read_bytes() for p in Path(config.raw_dir).iterdir()
+        ]
+    assert objects.get(key) == b"original transcript"
+    report = delete_org(db, objects, org_id="acme", confirm=True)
+    assert report.error is None and report.blobs_deleted == 1
+    assert objects.get(key) is None
+    assert all(b"transcript" not in p.read_bytes() for p in Path(config.raw_dir).rglob("*")
+               if p.is_file())
+
+
+def test_restart_preserves_in_flight_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    config = _resolve_config(str(tmp_path))
+    writer = make_object_store(config)
+    ready, resume = Event(), Event()
+    replace = os.replace
+
+    def pause_before_replace(src, dst):
+        ready.set()
+        assert resume.wait(timeout=10)
+        replace(src, dst)
+
+    with ThreadPoolExecutor() as pool:
+        monkeypatch.setattr(os, "replace", pause_before_replace)
+        upload = pool.submit(writer.put, "key", b"complete")
+        try:
+            assert ready.wait(timeout=10)
+            restarted = make_object_store(config)
+        finally:
+            resume.set()
+        upload.result(timeout=10)
+    assert restarted.get("key") == b"complete"

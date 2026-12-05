@@ -14,8 +14,9 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Protocol, runtime_checkable
+
+from filelock import FileLock, Timeout
 
 from .config import ServerConfig
 
@@ -58,19 +59,32 @@ class FileObjectStore:
     def __init__(self, root: Path) -> None:
         self.root = root.expanduser().resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # A pilot has one staging slot. The OS releases the writer's lock on
+        # process death, including when the API and worker start independently.
+        self._pending = self.root / ".manthana-upload.pending"
+        self._lock = FileLock(self.root / ".manthana-upload.lock", mode=0o600,
+                              fallback_to_soft=False)
+        if self._pending.exists():
+            try:
+                with self._lock.acquire(timeout=0):
+                    self._pending.unlink(missing_ok=True)
+            except Timeout:
+                pass  # A live writer or deleter owns cleanup.
 
     def _path(self, key: str) -> Path:
         return self.root / hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def put(self, key: str, data: bytes) -> str:
         dest = self._path(key)
-        temp = NamedTemporaryFile(dir=self.root, delete=False)
-        try:
-            with temp:
-                temp.write(data)
-            os.replace(temp.name, dest)
-        finally:
-            Path(temp.name).unlink(missing_ok=True)
+        with self._lock:
+            self._pending.unlink(missing_ok=True)
+            fd = os.open(self._pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as temp:
+                    temp.write(data)
+                os.replace(self._pending, dest)
+            finally:
+                self._pending.unlink(missing_ok=True)
         return key
 
     def get(self, key: str) -> bytes | None:
@@ -81,7 +95,10 @@ class FileObjectStore:
 
     def delete(self, key: str) -> bool:
         try:
-            self._path(key).unlink(missing_ok=True)
+            with self._lock:
+                # Another process may have died since this store was opened.
+                self._pending.unlink(missing_ok=True)
+                self._path(key).unlink(missing_ok=True)
         except OSError:
             return False
         return True

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -58,14 +57,22 @@ def _configured_db_url(data_dir: Path) -> str:
     return f"sqlite:///{data_dir / 'manthana-server.db'}"
 
 
-def _resolve_config(data: str = "") -> ServerConfig:
+def _resolve_config(data: str = "", *, existing_secrets_only: bool = False) -> ServerConfig:
     """Config for the admin CLI. Prod (env secrets set) → ``from_env``. Otherwise the
     zero-infra quickstart path: persisted secrets + a data-dir SQLite DB, so `quickstart`,
     `enroll`, and `invites` all share one server + DB with no env wiring."""
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
     if _has_env_secrets():
         return ServerConfig.from_env()
-    jwt, admin = persisted_secrets(data_dir)
+    if existing_secrets_only and (os.getenv("MANTHANA_SERVER_JWT_SECRET")
+                                  or os.getenv("MANTHANA_SERVER_ADMIN_TOKEN")):
+        raise typer.BadParameter("Set both server secrets or use the server's data directory")
+    try:
+        jwt, admin = persisted_secrets(data_dir, existing_only=existing_secrets_only)
+    except (OSError, ValueError, TypeError):
+        if existing_secrets_only:
+            raise typer.BadParameter("Existing server secrets required in --data") from None
+        raise
     db_url = _configured_db_url(data_dir)
     settings = dict(os.environ)
     settings.update(
@@ -152,22 +159,7 @@ def _open_server_store(config: ServerConfig) -> ServerStore:
 
 @contextmanager
 def _operator_database(data: str) -> Iterator[tuple[ServerConfig, Session]]:
-    directory = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
-    configured = (os.environ.get("MANTHANA_SERVER_JWT_SECRET"),
-                  os.environ.get("MANTHANA_SERVER_ADMIN_TOKEN"))
-    if all(configured):
-        config = ServerConfig.from_env()
-    elif any(configured):
-        raise typer.BadParameter("Set both server secrets or use the server's data directory")
-    else:
-        try:
-            with (directory / "server-secrets.toml").open("rb") as f:
-                secrets_config = tomllib.load(f)["secrets"]
-            config = ServerConfig(jwt_secret=secrets_config["jwt_secret"],
-                                  admin_token=secrets_config["admin_token"],
-                                  db_url=_configured_db_url(directory), object_store="memory")
-        except (OSError, KeyError, ValueError, TypeError):
-            raise typer.BadParameter("Existing server secrets required in --data") from None
+    config = _resolve_config(data, existing_secrets_only=True)
     store = _open_server_store(config)
     try:
         with store.transaction() as db:
@@ -902,7 +894,7 @@ def doctor(data: str = "") -> None:
     """Health check for the org server — exits non-zero if a critical check fails."""
     import os as _os
 
-    from .storage import make_object_store
+    from .storage import FileObjectStore, make_object_store
 
     failed = False
 
@@ -924,11 +916,15 @@ def doctor(data: str = "") -> None:
     store = _open_server_store(config)
     check(store.ping(), "database reachable")
     try:
-        make_object_store(config)
+        objects = make_object_store(config)
         os_ok = True
+        if isinstance(objects, FileObjectStore):
+            probe = objects.put(f"doctor/{secrets.token_hex(32)}", b"doctor")
+            os_ok = objects.delete(probe)
     except Exception:  # noqa: BLE001 - report initialization failure without exposing credentials
         os_ok = False
-    check(os_ok, "object store", config.object_store, critical=config.enable_enrichment)
+    check(os_ok, "object store", config.object_store,
+          critical=config.enable_enrichment or config.object_store == "filesystem")
     if config.llm_provider == "anthropic":
         check(
             bool(_os.environ.get("ANTHROPIC_API_KEY")),

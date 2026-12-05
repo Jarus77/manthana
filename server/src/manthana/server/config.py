@@ -506,16 +506,22 @@ class ServerConfig:
         )
 
 
-def persisted_secrets(data_dir: Path) -> tuple[str, str]:
+def persisted_secrets(data_dir: Path, *, existing_only: bool = False) -> tuple[str, str]:
     """Load ``(jwt_secret, admin_token)`` from ``<data_dir>/server-secrets.toml``, generating
     and persisting them (chmod 0600) on first run. Stable across restarts — regenerating would
     invalidate every already-issued agent token (they're signed with ``jwt_secret``). Used by
     ``manthana-server quickstart`` for a zero-config secure boot."""
     path = data_dir / "server-secrets.toml"
-    if path.exists():
+    if existing_only or path.exists():
         data = tomllib.loads(path.read_text())
         sec = data.get("secrets", {})
+        if not isinstance(sec, dict):
+            raise ValueError("Invalid server secrets")
         jwt, admin = sec.get("jwt_secret"), sec.get("admin_token")
+        if existing_only and not (
+            isinstance(jwt, str) and jwt and isinstance(admin, str) and admin
+        ):
+            raise ValueError("Existing server secrets required")
         if jwt and admin:
             return str(jwt), str(admin)
     data_dir.mkdir(parents=True, exist_ok=True)
