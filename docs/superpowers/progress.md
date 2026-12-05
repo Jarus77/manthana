@@ -15,6 +15,9 @@ Read this first after any context reset.
 - 2026-12-05 18:35: Codex sandbox can't write .git → runner (run_tasks2.sh) now commits on Codex's behalf. App task 1 committed (6eed093: v0.7.9 schema fixture + SQLite/PG test lanes, 902 tests green). Infra runner restarted in PREPARE-ONLY mode, tasks 1,1B,2,2A,2B,2C,3.
 - 2026-12-05 18:29: app runner started on branch `v0.8-foundation`, tasks 1–8 (`~/code/orchestrator/run_tasks.sh`, log ~/code/codex-logs/v08app/run.log).
 
+- 2026-12-05 19:36: app tasks 1–2 done & pushed on `v0.8-foundation` (a0c6013). Infra: baseline drift fixed by merging `latentspaces-homepage` into infra main (5249252, avoided deleting live homepage resources); infra tasks 1, 1B, 2 prepared (prepare-only) on `v0.8-staging`. Runners now on app task 3 and infra task 2A.
+- Review policy: reviewers mark [BLOCKING]/[minor]; 3 fix rounds; REVIEW_EXTRA scopes severity (app: ~/code/orchestrator/app-review-extra.md). Deferred exotic findings: ~/code/orchestrator/deferred-findings.md.
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
