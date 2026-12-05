@@ -204,10 +204,9 @@ curl -X POST https://manthana.acme.com/v1/engineer-tokens \
   -d '{"org_id":"acme","actor":"alice@acme.com"}'
 ```
 
-Or use the **Mint engineer token** control in the `/ui` console. An engineer
-token grants the **wiki only** — read and teach — never the oversight surfaces.
-It's deliberately founder-callable rather than admin-only, so you can onboard
-your own team without routing every hire through whoever runs the server.
+You can also use **Mint engineer token** in the `/ui` console. After foundation
+activation, the minted token gives the engineer read-only access to the project
+wiki. To teach the wiki, the engineer must sign in with their named project account.
 
 ## Rotating and removing people
 

@@ -19,9 +19,10 @@ import hashlib
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import copy
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Any
 
 import jwt
@@ -170,10 +171,20 @@ def _no_downgrade_merge(
     return merged, str(merged.get("outcome") or incoming_outcome)
 
 
+_ReadSessionFactory = Callable[[], AbstractContextManager[DBSession]]
+
+
 class ServerStore:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+        self._read_session: _ReadSessionFactory = partial(DBSession, engine)
         self._audit_write: Callable[[DBSession], None] | None = None
+
+    def with_read_session(self, read_session: _ReadSessionFactory) -> ServerStore:
+        """Use the caller's authority transaction for founder retrievals on this request."""
+        scoped = copy(self)
+        scoped._read_session = read_session
+        return scoped
 
     def with_write_audit(self, audit: Callable[[DBSession], None]) -> ServerStore:
         """Give a maintenance request its own audit hook, leaving other writers independent."""
@@ -367,7 +378,7 @@ class ServerStore:
     def list_actors(
         self, org_id: str, *, db: DBSession | None = None
     ) -> list[ActorRow | ProjectActorRow]:
-        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+        with nullcontext(db) if db is not None else self._read_session() as session:
             phase = foundation_phase(session, read_only=True)
             model = ActorRow if phase == "legacy" else ProjectActorRow
             stmt = select(model).where(model.org_id == org_id)
@@ -850,7 +861,7 @@ class ServerStore:
     def list_projects(self, org_id: str) -> list[str]:
         """Distinct project slugs that have at least one released compaction in this org.
         Used by the founder pipeline to resolve a free-text project name to a real slug."""
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             stmt = (
                 select(ReleasedCompactionRow.project)
                 .where(ReleasedCompactionRow.org_id == org_id)
@@ -867,7 +878,7 @@ class ServerStore:
 
     # ── compaction vectors (semantic retrieval cache; released-only) ──────
     def vector_meta(self, org_id: str) -> dict[str, tuple[int, str]]:
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             stmt = select(ReleasedCompactionVectorRow).where(
                 ReleasedCompactionVectorRow.org_id == org_id
             )
@@ -893,7 +904,7 @@ class ServerStore:
         in SQL (org + id IN + dim), chunked under SQLite's 999-variable limit."""
         wanted = list(dict.fromkeys(ids))
         out: dict[str, list[float]] = {}
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             for i in range(0, len(wanted), 900):
                 chunk = wanted[i : i + 900]
                 stmt = (
@@ -983,7 +994,7 @@ class ServerStore:
         until: str | None = None,
         limit: int | None = None,
     ) -> list[BaseCompaction]:
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             stmt = (
                 select(ReleasedCompactionRow)
                 .where(ReleasedCompactionRow.org_id == org_id)
@@ -1020,7 +1031,7 @@ class ServerStore:
     # ── raw transcript release (org-namespaced; ownership enforced by caller) ─
     def get_raw_key(self, compaction_id: str, org_id: str) -> str | None:
         """Object-store key for a compaction's released raw transcript (org-scoped)."""
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             row = db.exec(
                 select(RawTranscriptRow)
                 .where(RawTranscriptRow.compaction_id == compaction_id)
@@ -1310,7 +1321,7 @@ class ServerStore:
         ``query_compactions``: it is what makes all-time cursor pagination work
         on the wiki's browse-by-kind pages, where ``since``-windowing would hide
         everything older than the feed window."""
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             stmt = select(KnowledgeNoteRow).where(KnowledgeNoteRow.org_id == org_id)
             if kind is not None:
                 stmt = stmt.where(KnowledgeNoteRow.kind == kind)
@@ -1529,7 +1540,7 @@ class ServerStore:
 
     # ── note vectors (semantic retrieval cache for the wiki/Q&A layer) ────
     def note_vector_meta(self, org_id: str) -> dict[str, tuple[int, str]]:
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             stmt = select(KnowledgeNoteVectorRow).where(KnowledgeNoteVectorRow.org_id == org_id)
             return {r.note_id: (r.dim, r.text_hash) for r in db.exec(stmt)}
 
@@ -1551,7 +1562,7 @@ class ServerStore:
     def get_note_vectors(self, org_id: str, ids: list[str], *, dim: int) -> dict[str, list[float]]:
         wanted = list(dict.fromkeys(ids))
         out: dict[str, list[float]] = {}
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             for i in range(0, len(wanted), 900):
                 chunk = wanted[i : i + 900]
                 stmt = (
@@ -1960,7 +1971,7 @@ class ServerStore:
 
     def get_llm_usage(self, org_id: str, month: str) -> LlmUsageRow:
         """The org's usage bucket for a month (a zeroed row when none exists yet)."""
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             row = db.get(LlmUsageRow, f"{org_id}::{month}")
             return row or LlmUsageRow(
                 id=f"{org_id}::{month}", org_id=org_id, month=month
@@ -1990,13 +2001,13 @@ class ServerStore:
 
     def get_org_privacy(self, org_id: str) -> str | None:
         """The org's privacy mode override ('open' | 'k_anon'), or None for default."""
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             row = db.get(OrgPrivacyRow, org_id)
             return row.mode if row else None
 
     def get_org_quota(self, org_id: str) -> float | None:
         """The org's cap override, or None when the server default applies."""
-        with DBSession(self._engine) as db:
+        with self._read_session() as db:
             row = db.get(OrgQuotaRow, org_id)
             return row.monthly_cap_usd if row else None
 

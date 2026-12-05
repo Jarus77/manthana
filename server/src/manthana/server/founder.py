@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .config import ServerConfig
 from .llm import LLMProvider
 from .metering import QuotaExceededError
+from .permissions import FounderAccessError
 from .store import ServerStore
 from .vectors import ensure_vectors
 
@@ -112,6 +113,8 @@ def _index_and_rank(
     try:
         vectors = ensure_vectors(store, org_id, candidates, embedder)
         return rank(query, candidates, vectors, embedder, k=k)
+    except FounderAccessError:
+        raise
     except Exception:  # noqa: BLE001 - embedder/index failure degrades to unranked, never 500s
         _log.exception("founder retrieval: embedder/index failed, returning unranked")
         return candidates[:k], Coverage(matched=len(candidates), used=min(k, len(candidates)))
@@ -204,9 +207,7 @@ def parse_filter(
     # exception reach the client.
     try:
         raw = provider.complete(_PARSE_PROMPT.format(query=query, today=now.date().isoformat()))
-    except QuotaExceededError:
-        # Quota exhaustion must surface as 429 to the caller, never degrade to a
-        # misleading "insufficient data" answer.
+    except (FounderAccessError, QuotaExceededError):
         raise
     except Exception:  # noqa: BLE001 - any provider failure degrades gracefully
         _log.exception("founder filter parse: provider call failed")
@@ -434,8 +435,8 @@ def run_query(
                 coverage=coverage.note(),
             )
         ).strip()
-    except QuotaExceededError:
-        raise  # surface as 429, never as "insufficient data"
+    except (FounderAccessError, QuotaExceededError):
+        raise
     except Exception:  # noqa: BLE001 - provider failure → withhold narrative, keep rollup
         _log.exception("founder narrative: provider call failed")
         return FounderResult(

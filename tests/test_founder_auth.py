@@ -87,6 +87,36 @@ def test_founder_token_roundtrip_and_scope_exclusivity() -> None:
         verify_founder_token(_SECRET, agent)
 
 
+@pytest.mark.parametrize("route", ["query", "ask", "digest"])
+def test_revocation_after_ranking_prevents_narrative_prompt(route, monkeypatch):
+    provider = ScriptedProvider(["{}"])
+    client, _, store, _ = _make(provider)
+    _seed_two_orgs(store)
+    token = named_founder_token(store, _SECRET, "org-a")
+    headers = {"Authorization": f"Bearer {token}"}
+    get_vectors = ServerStore.get_vectors
+    ranked_ids = []
+
+    def revoke_after_vector_read(scoped_store, org, ids, *, dim):
+        vectors = get_vectors(scoped_store, org, ids, dim=dim)
+        ranked_ids.extend(ids)
+        store.revoke_token(token)
+        return vectors
+
+    monkeypatch.setattr(ServerStore, "get_vectors", revoke_after_vector_read)
+    path = "/v1/founder/" + route
+    if route == "digest":
+        response = client.get(path, headers=headers, params={
+            "org_id": "org-a", "since": "2026-01-01", "until": "2026-01-02",
+        })
+    else:
+        response = client.post(path, headers=headers, json={"org_id": "org-a", "query": "why?"})
+    assert ranked_ids
+    assert response.status_code == 401
+    assert len(provider.calls) == 1
+    assert not store.list_founder_audit("org-a")
+
+
 def test_mint_founder_token_requires_admin() -> None:
     client, _, store, _ = _make()
     store.create_org("org-a", "Org A")
@@ -344,6 +374,22 @@ def test_legacy_founder_invite_redeems_for_core_with_another_registered_team(leg
     assert redeemed.status_code == 200
     claims = verify_team_token(_SECRET, redeemed.json()["token"])
     assert (claims.org_id, claims.team_id) == (org, "core")
+
+
+def test_operator_can_revoke_existing_invite_until_activation(legacy_db):
+    from manthana.server.directory import activate_foundation
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    config = ServerConfig(jwt_secret=_SECRET, admin_token="adm")
+    client = TestClient(create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])))
+    body = {"org_id": "legacy-org", "code": "legacy-invite"}
+    path = "/v1/founder/invites/revoke"
+    assert client.post(path, json=body, headers=ADMIN).status_code == 200
+    assert store.get_invite("legacy-invite") is None
+    activate_foundation(store)
+    assert client.post(path, json=body, headers=ADMIN).status_code == 403
 
 
 def test_founder_invite_team_defaults_to_core_and_accepts_an_explicit_one() -> None:

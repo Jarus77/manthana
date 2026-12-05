@@ -46,6 +46,7 @@ from .founder import (
     parse_filter,
 )
 from .metering import QuotaExceededError
+from .permissions import FounderAccessError
 from .vectors import ensure_note_vectors, ensure_vectors
 
 if TYPE_CHECKING:
@@ -147,6 +148,8 @@ def _rank_notes(
         vectors = ensure_note_vectors(store, org_id, notes, embedder)
         ranked, _cov = rank_scored(query, notes, vectors, embedder, k=NOTES_K)
         return [(score, n) for score, n in ranked]  # type: ignore[misc]
+    except FounderAccessError:
+        raise
     except Exception:  # noqa: BLE001 - embedder failure degrades to unranked, never 500s
         _log.exception("ask: note retrieval failed, returning unranked")
         return [(0.0, n) for n in notes[:NOTES_K]]
@@ -278,6 +281,8 @@ def ask(
         try:
             vectors = ensure_vectors(store, org_id, candidates, embedder)
             sessions, coverage = rank(query, candidates, vectors, embedder, k=DRILL_K)
+        except FounderAccessError:
+            raise
         except Exception:  # noqa: BLE001 - degrade to unranked, never 500
             _log.exception("ask: session retrieval failed, returning unranked")
             sessions = candidates[:DRILL_K]
@@ -308,8 +313,8 @@ def ask(
                 coverage=coverage.note() if coverage else result.coverage_note(),
             )
         ).strip()
-    except QuotaExceededError:
-        raise  # surface as 429, never as a misleading "insufficient data"
+    except (FounderAccessError, QuotaExceededError):
+        raise
     except Exception:  # noqa: BLE001 - provider failure → withhold, don't guess
         _log.exception("ask: narrative provider call failed")
         result.narrative = INSUFFICIENT

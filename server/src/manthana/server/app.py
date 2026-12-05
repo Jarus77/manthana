@@ -21,6 +21,7 @@ import logging
 import secrets
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -371,19 +372,22 @@ def _create_app(
     app = FastAPI(title="Manthana Server", lifespan=lifespan)
     install_hardening(app, config)
 
-    def org_provider(org_id: str, usage_store: ServerStore = store) -> LLMProvider:
+    def org_provider(
+        org_id: str, usage_store: ServerStore = store, *, access: FounderAccess | None = None,
+    ) -> LLMProvider:
         # Per-org metered view of the shared provider: the org's cap override, or
         # the server default. Cheap per-request construction; enforcement raises
         # QuotaExceededError → the 429 handler below.
         cap = usage_store.get_org_quota(org_id)
         if cap is None:
             cap = config.llm_monthly_cap_usd
-        return MeteredProvider(provider, usage_store, org_id, cap, purpose="founder")
+        return MeteredProvider(provider, usage_store, org_id, cap, purpose="founder",
+                               before_call=partial(access.check, org_id) if access else None)
 
-    def privacy_open(org_id: str) -> bool:
+    def privacy_open(org_id: str, read_store: ServerStore) -> bool:
         """True when this org waived anonymization (named, per-individual
         results). Per-org override wins over the server default."""
-        return (store.get_org_privacy(org_id) or config.privacy_mode) == "open"
+        return (read_store.get_org_privacy(org_id) or config.privacy_mode) == "open"
 
     @app.exception_handler(RetiredProjectIdError)
     def retired_project(_request: Request, exc: RetiredProjectIdError) -> JSONResponse:
@@ -606,16 +610,16 @@ def _create_app(
         body: FounderQueryBody,
         access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
-        access.admit(body.org_id)
-        allow_individual = privacy_open(body.org_id)
+        read_store = access.start_retrieval(body.org_id)
+        allow_individual = privacy_open(body.org_id, read_store)
         result = run_query(
-            store, config, org_id=body.org_id, query=body.query,
-            provider=org_provider(body.org_id), source=body.source,
+            read_store, config, org_id=body.org_id, query=body.query,
+            provider=org_provider(body.org_id, read_store, access=access), source=body.source,
             allow_individual=allow_individual,
         )
         # ``individual`` is driven by allow_individual itself: whenever the query
         # could resolve to a named person, the audit row says so.
-        with access.transaction(body.org_id) as (db, _):
+        with access.transaction(body.org_id, audit=False) as (db, _):
             store.record_founder_query(
                 db=db,
                 org_id=body.org_id,
@@ -641,12 +645,12 @@ def _create_app(
         """Ask the org wiki. Answers from consolidated notes first, drilling into
         session digests only when the notes don't cover the question. No k-anon
         gate on this path (see ask.py / pages.py)."""
-        access.admit(body.org_id)
+        read_store = access.start_retrieval(body.org_id)
         result = ask(
-            store, config, org_id=body.org_id, query=body.query,
-            provider=org_provider(body.org_id),
+            read_store, config, org_id=body.org_id, query=body.query,
+            provider=org_provider(body.org_id, read_store, access=access),
         )
-        with access.transaction(body.org_id) as (db, _):
+        with access.transaction(body.org_id, audit=False) as (db, _):
             store.record_founder_query(
                 db=db,
                 org_id=body.org_id,
@@ -670,12 +674,12 @@ def _create_app(
         org_id: str,
         access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
-        access.admit(org_id)
+        read_store = access.start_retrieval(org_id)
         # Emergent topic clusters across the team. De-identified (>= floor
         # contributors, names dropped) unless the org waived anonymization.
-        named = privacy_open(org_id)
-        tops, cov = team_topics(store, config, org_id, named=named)
-        with access.transaction(org_id) as (db, _):
+        named = privacy_open(org_id, read_store)
+        tops, cov = team_topics(read_store, config, org_id, named=named)
+        with access.transaction(org_id, audit=False) as (db, _):
             store.record_founder_query(
                 db=db,
                 org_id=org_id, query="[topics]", insufficient=False, citations=[],
@@ -703,10 +707,10 @@ def _create_app(
     ) -> dict[str, Any]:
         """The arc of one session across its released slices. Org-scoped: a founder
         token for another org gets 403. Named-ness follows the org's privacy mode."""
-        access.admit(body.org_id)
-        named = privacy_open(body.org_id)
-        comps = thread(store, body.org_id, body.session_id)
-        with access.transaction(body.org_id) as (db, _):
+        read_store = access.start_retrieval(body.org_id)
+        named = privacy_open(body.org_id, read_store)
+        comps = thread(read_store, body.org_id, body.session_id)
+        with access.transaction(body.org_id, audit=False) as (db, _):
             store.record_founder_query(
                 db=db,
                 org_id=body.org_id,
@@ -731,10 +735,11 @@ def _create_app(
     ) -> dict[str, Any]:
         # Tier-2 raw drill-down, org-scoped + audited. Returns the released raw
         # transcript, which was already redacted at sync (redact_turn per turn).
-        access.admit(body.org_id)
-        key = store.get_raw_key(body.compaction_id, body.org_id)
+        read_store = access.start_retrieval(body.org_id)
+        key = read_store.get_raw_key(body.compaction_id, body.org_id)
         turns: list[Any] = []
         if key:
+            access.check(body.org_id)
             blob = object_store.get(key)
             if blob:
                 for line in blob.decode("utf-8", "replace").splitlines():
@@ -744,8 +749,8 @@ def _create_app(
                         turns.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-        named = privacy_open(body.org_id)
-        with access.transaction(body.org_id) as (db, _):
+        named = privacy_open(body.org_id, read_store)
+        with access.transaction(body.org_id, audit=False) as (db, _):
             store.record_founder_query(
                 db=db,
                 org_id=body.org_id,
@@ -839,7 +844,8 @@ def _create_app(
         access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         """List the founder's own org's invites and their remaining uses/expiry."""
-        with access.transaction(org_id) as (db, principal):
+        access.admit(org_id)
+        with access.transaction(org_id, audit=False) as (db, principal):
             hide_codes = principal.kind == "legacy" and foundation_phase(db) == "active"
             return {
                 "invites": [
@@ -878,12 +884,13 @@ def _create_app(
     ) -> dict[str, Any]:
         """The weekly digest, reachable with an org-scoped founder token (the
         /v1/admin/digest route below stays admin-only for compatibility)."""
-        access.admit(org_id)
+        read_store = access.start_retrieval(org_id)
         result = build_weekly_digest(
-            store, config, org_id=org_id, provider=org_provider(org_id),
+            read_store, config, org_id=org_id,
+            provider=org_provider(org_id, read_store, access=access),
             since=since or None, until=until or None,
         ).as_dict()
-        with access.transaction(org_id):
+        with access.transaction(org_id, audit=False):
             return result
 
     @app.get("/v1/founder/audit")
@@ -898,7 +905,8 @@ def _create_app(
         it mirrors the ``allow_individual`` the query ran with, which is exactly
         the org's privacy mode ('open' = named, 'k_anon' = de-identified). So the
         flag stays truthful now that named access is the founder's own."""
-        with access.transaction(org_id) as (db, _):
+        access.admit(org_id)
+        with access.transaction(org_id, audit=False) as (db, _):
             rows = store.list_founder_audit(org_id, db=db)
             return {
                 "entries": [

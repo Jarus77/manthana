@@ -10,9 +10,11 @@ from fastapi.testclient import TestClient
 from manthana.server import ServerConfig, create_app
 from manthana.server import app as app_module
 from manthana.server.auth import issue_founder_token
-from manthana.server.llm import ScriptedProvider
+from manthana.server.llm import ResilientProvider, ScriptedProvider
+from manthana.server.metering import month_key
 from manthana.server.storage import InMemoryObjectStore
-from manthana.server.tables import ProjectAuditRow
+from manthana.server.tables import ProjectAuditRow, ProjectMembershipRow
+from sqlalchemy import event
 from sqlmodel import select
 
 SECRET = "f" * 40
@@ -101,3 +103,67 @@ def test_management_uses_named_founder_and_redacts_legacy_invite_list(ingress, h
         assert sum(r.outcome == "deny" for r in records) == 6
         assert all(code not in str(r.model_dump()) and "sensitive" not in str(r.model_dump())
                    for r in records)
+
+
+@pytest.mark.parametrize("route", ["query", "ask", "digest"])
+def test_removal_during_filter_stops_retrieval_and_model(ingress, head_store, monkeypatch, route):
+    client, provider, founder, _ = ingress
+
+    def remove_member(prompt):
+        with head_store.transaction() as db:
+            db.delete(db.get_one(ProjectMembershipRow, ("one", "first")))
+        return "{}"
+
+    complete = Mock(side_effect=remove_member)
+    monkeypatch.setattr(provider, "complete", complete)
+    reads = []
+
+    @event.listens_for(head_store.engine, "before_cursor_execute")
+    def track_content_reads(conn, cursor, statement, parameters, context, executemany):
+        if "FROM released_compaction " in statement or "FROM knowledge_note " in statement:
+            reads.append(statement)
+
+    path = "/v1/founder/" + route
+    if route == "digest":
+        response = client.get(path, params={"org_id": "one"}, headers=bearer(founder))
+    else:
+        response = client.post(path, json={"org_id": "one", "query": "why?"},
+                               headers=bearer(founder))
+    assert response.status_code == 403
+    complete.assert_called_once()
+    assert not reads
+    with head_store.transaction() as db:
+        assert sorted(r.outcome for r in db.exec(select(ProjectAuditRow))) == ["allow", "deny"]
+
+
+def test_quota_exhausted_query_records_named_founder_at_admission(ingress, head_store):
+    client, provider, founder, _ = ingress
+    head_store.set_org_quota("one", 1)
+    head_store.add_llm_usage("one", month_key(), input_tokens=0, output_tokens=0, est_cost_usd=1)
+    response = client.post("/v1/founder/query", json={"org_id": "one", "query": "why?"},
+                           headers=bearer(founder))
+    assert response.status_code == 429
+    assert not provider.calls
+    with head_store.transaction() as db:
+        row = db.exec(select(ProjectAuditRow)).one()
+        assert (row.org_id, row.user_id, row.grant_ref) == (
+            "one", "first", head_store.token_fingerprint(founder),
+        )
+        assert (row.ingress, row.action, row.outcome) == ("rest", "oversight.read", "allow")
+
+
+def test_revocation_during_provider_backoff_stops_retry(ingress, head_store, monkeypatch):
+    _, provider, founder, _ = ingress
+
+    class RateLimitError(Exception):
+        pass
+
+    complete = Mock(side_effect=RateLimitError())
+    monkeypatch.setattr(provider, "complete", complete)
+    retrying = ResilientProvider(provider, sleep=lambda _: head_store.revoke_token(founder))
+    config = ServerConfig(jwt_secret=SECRET, admin_token="adm")
+    client = TestClient(create_app(config, head_store, InMemoryObjectStore(), retrying))
+    response = client.post("/v1/founder/query", json={"org_id": "one", "query": "why?"},
+                           headers=bearer(founder))
+    assert response.status_code == 401
+    complete.assert_called_once()

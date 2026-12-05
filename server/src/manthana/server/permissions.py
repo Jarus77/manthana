@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import Literal
 from uuid import uuid4
 
@@ -176,6 +177,10 @@ def record_audit(db: Session, p: Principal, *, org_id: str, action: str, resourc
     db.flush()
 
 
+class FounderAccessError(HTTPException):
+    """An authorized retrieval must stop if its access transaction fails."""
+
+
 @dataclass(frozen=True)
 class FounderAccess:
     store: ServerStore
@@ -206,10 +211,14 @@ class FounderAccess:
                     principal.kind == "legacy" and principal.role != "founder"
                 ):
                     raise HTTPException(401, "Founder credential required")
-                if self.admin_header and action == "oversight.read":
-                    # Existing REST oversight clients use the explicit X-Admin-Token header.
-                    foundation_phase(db)
-                    if db.get(OrgRow, org, with_for_update={"read": True}) is None:
+                if self.admin_header:
+                    phase = foundation_phase(db)
+                    if action != "oversight.read" and not (
+                        phase == "legacy" and action == "members.manage"
+                    ):
+                        raise HTTPException(403, "Project action unavailable")
+                    lock = {"read": action != "members.manage"}
+                    if db.get(OrgRow, org, with_for_update=lock) is None:
                         raise HTTPException(404, "Project unavailable")
                 else:
                     require_project(db, principal, org, action=action)
@@ -228,9 +237,25 @@ class FounderAccess:
                             and can_attribute_denial(db, principal, own_org)):
                         record_audit(db, principal, org_id=own_org, action=action,
                                      resource=target, outcome="deny")
-            raise
+            raise FounderAccessError(exc.status_code, exc.detail, headers=exc.headers) from exc
 
-    def admit(self, org_id: str | None, *, resource: str | None = None) -> str:
+    @contextmanager
+    def read_session(self, org_id: str) -> Iterator[Session]:
+        """Hold current authority through one database read, releasing it before external I/O."""
+        with self.transaction(org_id, audit=False) as (db, _):
+            db.expire_on_commit = False  # callers use detached actor and usage rows
+            yield db
+
+    def admit(self, org_id: str) -> None:
+        """Commit the authorization decision before retrieval or external work can fail."""
+        with self.transaction(org_id):
+            pass
+
+    def start_retrieval(self, org_id: str) -> ServerStore:
+        self.admit(org_id)
+        return self.store.with_read_session(partial(self.read_session, org_id))
+
+    def check(self, org_id: str | None, *, resource: str | None = None) -> str:
         with self.transaction(org_id, resource=resource, audit=False) as (_, principal):
             org = org_id if org_id is not None else principal.org_id
             assert org is not None  # transaction verified the project

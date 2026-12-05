@@ -16,6 +16,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -94,6 +95,7 @@ class MeteredProvider:
         cap_usd: float,
         *,
         purpose: str = "",
+        before_call: Callable[[], object] | None = None,
     ) -> None:
         self._inner = inner
         self._store = store
@@ -103,6 +105,7 @@ class MeteredProvider:
         #: ask). Attribution only — the CAP stays whole-org, so no purpose mix
         #: can sneak past the budget.
         self._purpose = purpose
+        self._before_call = before_call
 
     def complete(self, prompt: str) -> str:
         month = month_key()
@@ -110,7 +113,13 @@ class MeteredProvider:
             spent = self._store.get_llm_usage(self._org_id, month).est_cost_usd
             if spent >= self._cap_usd:
                 raise QuotaExceededError(self._org_id, self._cap_usd, spent)
-        text = self._inner.complete(prompt)
+        if self._before_call is None:
+            text = self._inner.complete(prompt)
+        elif isinstance(self._inner, ResilientProvider):
+            text = self._inner.complete(prompt, before_call=self._before_call)
+        else:
+            self._before_call()
+            text = self._inner.complete(prompt)
         base = _unwrap(self._inner)
         usage = getattr(base, "last_usage", None)
         if usage:

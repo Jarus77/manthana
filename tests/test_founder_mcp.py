@@ -7,6 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from unittest.mock import Mock
@@ -319,16 +320,16 @@ def test_mcp_rechecks_membership_between_http_and_tool_admission(monkeypatch):
     store = _store()
     cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
     token = named_founder_token(store, cfg.jwt_secret, "acme")
-    admit = founder_mcp.FounderAccess.admit
+    check = founder_mcp.FounderAccess.check
 
     def remove_after_http_admission(access, org, **kwargs):
-        admitted = admit(access, org, **kwargs)
+        admitted = check(access, org, **kwargs)
         if org is None:  # The transport derives the project from the bearer.
             with store.transaction() as db:
                 db.delete(db.get_one(ProjectMembershipRow, (admitted, "owner-acme")))
         return admitted
 
-    monkeypatch.setattr(founder_mcp.FounderAccess, "admit", remove_after_http_admission)
+    monkeypatch.setattr(founder_mcp.FounderAccess, "check", remove_after_http_admission)
     lookup = Mock(wraps=founder_mcp.tool_list_projects)
     monkeypatch.setattr(founder_mcp, "tool_list_projects", lookup)
     with TestClient(create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))) as client:
@@ -362,3 +363,23 @@ def test_mcp_revocation_during_retrieval_blocks_publication(monkeypatch):
     with store.transaction() as db:
         rows = db.exec(select(ProjectAuditRow)).all()
         assert sorted(r.outcome for r in rows) == ["allow", "deny"]
+
+
+def test_mcp_database_transactions_run_off_event_loop(monkeypatch):
+    store = _store()
+    cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
+    token = named_founder_token(store, cfg.jwt_secret, "acme")
+    transaction = founder_mcp.FounderAccess.transaction
+    checked = []
+
+    def worker_transaction(access, org, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        checked.append(org)
+        return transaction(access, org, **kwargs)
+
+    monkeypatch.setattr(founder_mcp.FounderAccess, "transaction", worker_transaction)
+    with TestClient(create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))) as client:
+        result = _tool_result(_call_tool(client, token, "list_projects"))
+    assert not result["isError"]
+    assert checked == [None, "acme", "acme"]

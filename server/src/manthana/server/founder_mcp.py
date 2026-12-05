@@ -19,12 +19,14 @@ from __future__ import annotations
 import contextvars
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from fastapi import HTTPException
 from manthana.skills.embed import Embedder, default_embedder
+from starlette.concurrency import run_in_threadpool
 
 from .founder import _index_and_rank
 from .founder import thread as _thread
@@ -60,7 +62,7 @@ def _require_org(tool: str, detail: str = "") -> Iterator[str]:
         access.store.record_founder_query(org_id=org, query=f"[mcp] {tool} {detail}"[:500],
                                           insufficient=False, citations=[], db=db)
     yield org
-    access.admit(org, resource=tool)
+    access.check(org, resource=tool)
 
 
 INSTALL_HINT = "MCP SDK not installed — run: uv sync --extra mcp"
@@ -245,6 +247,19 @@ def tool_list_engineers(store: ServerStore, org_id: str) -> list[dict[str, Any]]
     ]
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _worker_tool(fn: Callable[_P, _R]) -> Callable[_P, Awaitable[_R]]:
+    """FastMCP runs sync tools inline. Offload the whole call with its request context."""
+    @wraps(fn)
+    async def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return await run_in_threadpool(fn, *args, **kwargs)
+
+    return run
+
+
 def build_founder_mcp(
     store: ServerStore, object_store: ObjectStore, config: ServerConfig
 ) -> Any:  # pragma: no cover - SDK/ASGI transport wiring (verified via live MCP client)
@@ -278,6 +293,7 @@ def build_founder_mcp(
     )
 
     @server.tool()
+    @_worker_tool
     def list_sessions(
         project: str | None = None, engineer: str | None = None, outcome: str | None = None,
         since: str | None = None, until: str | None = None, limit: int = 50,
@@ -291,6 +307,7 @@ def build_founder_mcp(
             )
 
     @server.tool()
+    @_worker_tool
     def search(query: str, k: int = 20) -> dict[str, Any]:
         """Rank this org's sessions by relevance to a question (meaning + keywords).
         A starting point for drill-down; check `coverage` to see how much was searched."""
@@ -298,6 +315,7 @@ def build_founder_mcp(
             return tool_search(store, org, query, k=k)
 
     @server.tool()
+    @_worker_tool
     def grep(pattern: str, max_hits: int = 50) -> dict[str, Any]:
         """Exact/regex search across the raw session turns — use when `search` isn't
         precise enough. Returns matching lines with their session; `truncated` flags a cap."""
@@ -305,6 +323,7 @@ def build_founder_mcp(
             return tool_grep(store, object_store, org, pattern, max_hits=max_hits)
 
     @server.tool()
+    @_worker_tool
     def read_session(compaction_id: str) -> dict[str, Any] | None:
         """The full structured digest of one session (intent, approach, outcome,
         friction, files, tokens). 'Read the summary.'"""
@@ -312,6 +331,7 @@ def build_founder_mcp(
             return tool_read_session(store, org, compaction_id)
 
     @server.tool()
+    @_worker_tool
     def read_raw(
         compaction_id: str, start: int = 0, end: int | None = None
     ) -> list[dict[str, Any]]:
@@ -321,18 +341,21 @@ def build_founder_mcp(
             return tool_read_raw(store, object_store, org, compaction_id, start=start, end=end)
 
     @server.tool()
+    @_worker_tool
     def thread(session_id: str) -> list[dict[str, Any]]:
         """The arc of one session across its resumed slices."""
         with _require_org("thread", session_id) as org:
             return tool_thread(store, org, session_id)
 
     @server.tool()
+    @_worker_tool
     def list_projects() -> list[str]:
         """The org's project slugs — orientation before a targeted query."""
         with _require_org("list_projects") as org:
             return tool_list_projects(store, org)
 
     @server.tool()
+    @_worker_tool
     def list_engineers() -> list[dict[str, Any]]:
         """The org's engineers (id + name) — who to filter or ask about."""
         with _require_org("list_engineers") as org:
@@ -363,7 +386,7 @@ def founder_mcp_asgi(
             if scheme.lower() != "bearer":
                 raise HTTPException(401, "Founder bearer token required")
             access = FounderAccess(store, config, token, "mcp", "mcp")
-            org = access.admit(None)
+            org = await run_in_threadpool(access.check, None)
         except HTTPException as exc:
             await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(
                 scope, receive, send

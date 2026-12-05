@@ -381,9 +381,11 @@ class ResilientProvider:
         self.backoff = backoff
         self._sleep = sleep
 
-    def complete(self, prompt: str) -> str:
+    def complete(self, prompt: str, *, before_call: Callable[[], object] | None = None) -> str:
         last: BaseException | None = None
         for attempt in range(self.retries + 1):
+            if before_call is not None:
+                before_call()
             try:
                 return self.inner.complete(prompt)
             except Exception as exc:  # noqa: BLE001 - classify, maybe retry, else re-raise
