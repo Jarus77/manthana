@@ -475,7 +475,8 @@ All require the `X-Admin-Token` header unless noted.
 | `POST /v1/admin/mine-skills` | Run org skill mining |
 | `GET /v1/admin/router-analysis?org_id=` · `GET /v1/admin/digest?org_id=` | HTTP twins of the CLI commands |
 | `POST /v1/admin/founder-tokens` | Mint an org-scoped founder token |
-| `POST /v1/engineer-tokens` | Mint a wiki login for one named engineer. Founder-callable, not admin-only, and grants the **wiki only** — read and teach, never the oversight surfaces. |
+| `POST /v1/engineer-tokens` | Mint an engineer wiki login. After foundation activation this requires a named founder bearer for the project. |
+| `POST /v1/founder/invites` · `POST /v1/founder/invites/revoke` | Create or revoke a project invite. After foundation activation these require a named founder bearer. Operators create invites at `POST /v1/admin/invites` with `X-Admin-Token`. |
 | `GET /v1/admin/audit?org_id=` | Every founder query and drill-down |
 | `POST /v1/admin/purge` | Purge an org's compactions. Dry run unless `confirm: true`, refuses an unfiltered request, always audited. |
 | `POST /v1/admin/delete-org` | Delete an entire tenant. Dry run unless `confirm: true`, returns per-table counts, `404`s an unknown org, always audited. |

@@ -136,18 +136,16 @@ An individual is just an org of one:
 manthana-server onboard-org jane "Jane" --server-url https://api.example.com --emails jane.txt
 ```
 
-## Self-serve invites (founder token — no admin token)
+## Self-serve invites
 
-Once your org exists, you don't need the operator every time you hire someone.
-The **founder token** from your welcome block can mint invites for **your own
-org**, and only your own — so on a shared server, one startup can never create
-invites for, or even see, another's.
-
-This uses the founder bearer token, not the server-wide admin token (which the
-operator keeps, because it spans every tenant). Point it at your org:
+After foundation activation, use a named founder bearer for your project to create
+or revoke invites. A legacy founder bearer can list invite metadata, including
+remaining uses and expiry. Only the named founder or operator can see redeemable
+codes in that list. Operators can create invites with `X-Admin-Token` at
+`POST /v1/admin/invites`.
 
 ```bash
-FDR="…"          # your founder token from the welcome block
+FDR="…"          # your named founder bearer for this project
 API="https://api.example.com"
 
 # Mint a shared, multi-use invite for your team (defaults to the "core" team):
@@ -196,7 +194,8 @@ before they ask you.
 ## Giving engineers wiki access
 
 The team token lets an engineer's agent *push*. Reading the wiki in a browser is
-a separate, narrower credential:
+a separate credential. After foundation activation, set `FOUNDER_TOKEN` to a
+named founder bearer for the project before minting an engineer login.
 
 ```bash
 curl -X POST https://manthana.acme.com/v1/engineer-tokens \

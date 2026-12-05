@@ -56,11 +56,11 @@ def _require_org(tool: str, detail: str = "") -> Iterator[str]:
         raise RuntimeError("no authenticated org in MCP request context")
     # SDK dispatch may run after admission. Check again before retrieval and at
     # publication, without holding locks across object storage or embedding calls.
-    access.admit(org)
-    yield org
     with access.transaction(org, resource=tool) as (db, _):
         access.store.record_founder_query(org_id=org, query=f"[mcp] {tool} {detail}"[:500],
                                           insufficient=False, citations=[], db=db)
+    yield org
+    access.admit(org, resource=tool)
 
 
 INSTALL_HINT = "MCP SDK not installed — run: uv sync --extra mcp"

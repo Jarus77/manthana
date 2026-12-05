@@ -7,9 +7,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import (
     EngineeringCompaction,
@@ -18,7 +21,7 @@ from manthana.schemas import (
     Outcome,
     Surface,
 )
-from manthana.server import ServerConfig, ServerStore, create_app
+from manthana.server import ServerConfig, ServerStore, create_app, founder_mcp
 from manthana.server.auth import issue_founder_token
 from manthana.server.founder_mcp import (
     available,
@@ -33,6 +36,8 @@ from manthana.server.founder_mcp import (
 )
 from manthana.server.llm import ScriptedProvider
 from manthana.server.storage import InMemoryObjectStore
+from manthana.server.tables import ProjectAuditRow, ProjectMembershipRow
+from sqlmodel import select
 
 _T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -209,8 +214,6 @@ def test_unavailable_reason_tells_absent_apart_from_incompatible(monkeypatch) ->
     two failures must never collapse into one message again."""
     import builtins
 
-    from manthana.server import founder_mcp
-
     real_import = builtins.__import__
 
     def fake(name, *args, **kw):
@@ -236,14 +239,21 @@ def test_unavailable_reason_tells_absent_apart_from_incompatible(monkeypatch) ->
     assert founder_mcp.available() is False
 
 
+def _call_tool(client, token, name, **arguments):
+    rpc = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+           "params": {"name": name, "arguments": arguments}}
+    return client.post("/mcp/", json=rpc, headers={
+        **_MCP_HEADERS, "Authorization": f"Bearer {token}", "Mcp-Session-Id": "reused",
+    })
+
+
+def _tool_result(response):
+    assert response.status_code == 200
+    event = next(s[6:] for s in response.text.splitlines() if s.startswith("data: "))
+    return json.loads(event)["result"]
+
+
 def test_stateless_mcp_tool_rechecks_each_grant_on_reused_transport(monkeypatch):
-    import json
-
-    from auth_helpers import named_founder_token
-    from manthana.server import founder_mcp
-    from manthana.server.tables import ProjectAuditRow, ProjectMembershipRow
-    from sqlmodel import select
-
     store = _store()
     secret = "x" * 40
     cfg = ServerConfig(jwt_secret=secret, admin_token="adm", enable_founder_mcp=True)
@@ -252,20 +262,10 @@ def test_stateless_mcp_tool_rechecks_each_grant_on_reused_transport(monkeypatch)
     legacy = issue_founder_token(secret, org_id="acme")
     expired = issue_founder_token(secret, org_id="acme", expires_days=-1)
     app = create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))
-    rpc = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-           "params": {"name": "list_projects", "arguments": {}}}
     with TestClient(app) as client:
-        def call(token):
-            return client.post("/mcp/", json=rpc, headers={
-                **_MCP_HEADERS, "Authorization": f"Bearer {token}", "Mcp-Session-Id": "reused",
-            })
-
         for token, expected in ((first, {"checkout", "pipeline"}), (other, {"secret"}),
                                 (legacy, {"checkout", "pipeline"})):
-            response = call(token)
-            assert response.status_code == 200
-            event = next(s[6:] for s in response.text.splitlines() if s.startswith("data: "))
-            result = json.loads(event)["result"]
+            result = _tool_result(_call_tool(client, token, "list_projects"))
             assert not result["isError"]
             assert {x["text"] for x in result["content"]} == expected
 
@@ -277,7 +277,7 @@ def test_stateless_mcp_tool_rechecks_each_grant_on_reused_transport(monkeypatch)
         with store.transaction() as db:
             db.delete(db.get_one(ProjectMembershipRow, ("acme", "owner-acme")))
         for token, status in ((other, 401), (expired, 401), (first, 403)):
-            assert call(token).status_code == status
+            assert _call_tool(client, token, "list_projects").status_code == status
     assert len(store.list_founder_audit("acme")) == 2
     assert len(store.list_founder_audit("other")) == 1
     with store.transaction() as db:
@@ -288,3 +288,77 @@ def test_stateless_mcp_tool_rechecks_each_grant_on_reused_transport(monkeypatch)
                 ("acme", first, "deny"), ("other", other, "deny"), ("acme", expired, "deny"),
             )
         }
+
+
+def test_mcp_failed_raw_read_keeps_both_admission_records(head_store, monkeypatch):
+    cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
+    head_store.create_org("acme", "Acme")
+    token = named_founder_token(head_store, cfg.jwt_secret, "acme")
+    head_store.record_raw("c1", "acme", "acme/c1.jsonl")
+    objects = InMemoryObjectStore()
+
+    def fail_storage(key):
+        assert key == "acme/c1.jsonl"
+        assert [r.query for r in head_store.list_founder_audit("acme")] == ["[mcp] read_raw c1"]
+        with head_store.transaction() as db:
+            row = db.exec(select(ProjectAuditRow)).one()
+            assert (row.org_id, row.user_id, row.grant_ref) == (
+                "acme", "owner-acme", head_store.token_fingerprint(token),
+            )
+            assert (row.ingress, row.action, row.outcome) == ("mcp", "oversight.read", "allow")
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(objects, "get", fail_storage)
+    with TestClient(create_app(cfg, head_store, objects, ScriptedProvider([]))) as client:
+        result = _tool_result(_call_tool(client, token, "read_raw", compaction_id="c1"))
+    assert result["isError"]
+    assert "storage unavailable" in result["content"][0]["text"]
+
+
+def test_mcp_rechecks_membership_between_http_and_tool_admission(monkeypatch):
+    store = _store()
+    cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
+    token = named_founder_token(store, cfg.jwt_secret, "acme")
+    admit = founder_mcp.FounderAccess.admit
+
+    def remove_after_http_admission(access, org, **kwargs):
+        admitted = admit(access, org, **kwargs)
+        if org is None:  # The transport derives the project from the bearer.
+            with store.transaction() as db:
+                db.delete(db.get_one(ProjectMembershipRow, (admitted, "owner-acme")))
+        return admitted
+
+    monkeypatch.setattr(founder_mcp.FounderAccess, "admit", remove_after_http_admission)
+    lookup = Mock(wraps=founder_mcp.tool_list_projects)
+    monkeypatch.setattr(founder_mcp, "tool_list_projects", lookup)
+    with TestClient(create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))) as client:
+        result = _tool_result(_call_tool(client, token, "list_projects"))
+    assert result["isError"]
+    lookup.assert_not_called()
+    assert not store.list_founder_audit("acme")
+    with store.transaction() as db:
+        row = db.exec(select(ProjectAuditRow)).one()
+        assert (row.user_id, row.grant_ref, row.outcome) == (
+            "owner-acme", store.token_fingerprint(token), "deny",
+        )
+
+
+def test_mcp_revocation_during_retrieval_blocks_publication(monkeypatch):
+    store = _store()
+    cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
+    token = named_founder_token(store, cfg.jwt_secret, "acme")
+
+    def revoke_during_lookup(store, org):
+        projects = store.list_projects(org)
+        store.revoke_token(token)
+        return projects
+
+    monkeypatch.setattr(founder_mcp, "tool_list_projects", revoke_during_lookup)
+    with TestClient(create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))) as client:
+        result = _tool_result(_call_tool(client, token, "list_projects"))
+    assert result["isError"]
+    assert "checkout" not in str(result) and "pipeline" not in str(result)
+    assert len(store.list_founder_audit("acme")) == 1
+    with store.transaction() as db:
+        rows = db.exec(select(ProjectAuditRow)).all()
+        assert sorted(r.outcome for r in rows) == ["allow", "deny"]

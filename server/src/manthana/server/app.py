@@ -25,6 +25,7 @@ from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from manthana.schemas import CompactionAdapter, NoteKind
 from pydantic import BaseModel, ValidationError
 
@@ -412,19 +413,33 @@ def _create_app(
     inspect = operator_access("oversight.read")
     mine = operator_access("mine.start")
 
-    def founder_access(request: Request) -> FounderAccess:
+    founder_bearer = HTTPBearer(scheme_name="FounderBearer", auto_error=False)
+    operator_header = APIKeyHeader(name="X-Admin-Token", scheme_name="OperatorToken",
+                                   auto_error=False)
+
+    def founder_access(
+        request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(founder_bearer)],
+    ) -> FounderAccess:
         admin = request.headers.getlist("X-Admin-Token")
         auth = request.headers.getlist("Authorization")
         if len(admin) + len(auth) != 1:
             raise HTTPException(401, "One founder credential required")
         if admin:
             credential = admin[0]
+        elif bearer is not None:
+            credential = bearer.credentials
         else:
-            scheme, _, credential = auth[0].partition(" ")
-            if scheme.lower() != "bearer":
-                raise HTTPException(401, "Bearer token required")
+            raise HTTPException(401, "Bearer token required")
         return FounderAccess(store, config, credential, "rest", request.scope["route"].name,
                              admin_header=bool(admin))
+
+    def founder_read_access(
+        access: Annotated[FounderAccess, Depends(founder_access)],
+        _operator: Annotated[str | None, Depends(operator_header)],
+    ) -> FounderAccess:
+        """Oversight reads also accept the operator header checked by founder_access."""
+        return access
 
     def require_team(authorization: Annotated[str, Header()] = "") -> TeamClaims:
         if not authorization.startswith("Bearer "):
@@ -589,7 +604,7 @@ def _create_app(
     @app.post("/v1/founder/query")
     def founder_query(
         body: FounderQueryBody,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         access.admit(body.org_id)
         allow_individual = privacy_open(body.org_id)
@@ -621,7 +636,7 @@ def _create_app(
     @app.post("/v1/founder/ask")
     def founder_ask(
         body: AskBody,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         """Ask the org wiki. Answers from consolidated notes first, drilling into
         session digests only when the notes don't cover the question. No k-anon
@@ -653,7 +668,7 @@ def _create_app(
     @app.get("/v1/founder/topics")
     def founder_topics(
         org_id: str,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         access.admit(org_id)
         # Emergent topic clusters across the team. De-identified (>= floor
@@ -684,7 +699,7 @@ def _create_app(
     @app.post("/v1/founder/thread")
     def founder_thread(
         body: FounderThreadBody,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         """The arc of one session across its released slices. Org-scoped: a founder
         token for another org gets 403. Named-ness follows the org's privacy mode."""
@@ -712,7 +727,7 @@ def _create_app(
     @app.post("/v1/founder/drill")
     def founder_drill(
         body: FounderDrillBody,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         # Tier-2 raw drill-down, org-scoped + audited. Returns the released raw
         # transcript, which was already redacted at sync (redact_turn per turn).
@@ -798,13 +813,10 @@ def _create_app(
         body: FounderInviteBody,
         access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
-        """Mint an onboarding invite for the founder's OWN org.
+        """Create a redeemable onboarding invite for this project.
 
-        The same capability the operator has via /v1/admin/invites, scoped to the
-        caller's org — so a hosted startup onboards its own engineers without the
-        operator admin token (which is server-wide and would expose every other
-        tenant). Same output an engineer redeems at /v1/enroll; the token never
-        travels, only the code.
+        After activation this requires a named founder bearer. Operators create
+        invites with X-Admin-Token at POST /v1/admin/invites.
         """
         team_id = (body.team_id or "").strip() or "core"
         code = secrets.token_urlsafe(8)
@@ -824,7 +836,7 @@ def _create_app(
     @app.get("/v1/founder/invites")
     def founder_list_invites(
         org_id: str,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         """List the founder's own org's invites and their remaining uses/expiry."""
         with access.transaction(org_id) as (db, principal):
@@ -848,8 +860,8 @@ def _create_app(
         body: FounderRevokeInviteBody,
         access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
-        """Revoke one of the founder's own org's invites. A code from another org
-        (or an unknown one) is a 404 — never a signal that it exists elsewhere."""
+        """Revoke an invite for this project. After activation this requires a named
+        founder bearer. Unknown and foreign invite codes return 404."""
         with access.transaction(
             body.org_id, action="members.manage", resource=body.code
         ) as (db, _):
@@ -860,7 +872,7 @@ def _create_app(
     @app.get("/v1/founder/digest")
     def founder_digest(
         org_id: str,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
         since: str = "",
         until: str = "",
     ) -> dict[str, Any]:
@@ -877,7 +889,7 @@ def _create_app(
     @app.get("/v1/founder/audit")
     def founder_audit(
         org_id: str,
-        access: Annotated[FounderAccess, Depends(founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_read_access)],
     ) -> dict[str, Any]:
         """The org's founder-query audit trail (same shape as /v1/admin/audit) —
         a founder can see who queried THEIR org.

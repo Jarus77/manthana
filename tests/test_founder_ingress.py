@@ -2,10 +2,13 @@
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
+from unittest.mock import Mock
+
 import pytest
 from auth_helpers import named_member_token
 from fastapi.testclient import TestClient
 from manthana.server import ServerConfig, create_app
+from manthana.server import app as app_module
 from manthana.server.auth import issue_founder_token
 from manthana.server.llm import ScriptedProvider
 from manthana.server.storage import InMemoryObjectStore
@@ -31,13 +34,22 @@ def ingress(head_store):
     return client, provider, founder, engineer
 
 
-@pytest.mark.parametrize(("route", "fields"), [
-    ("query", {"query": "sensitive question"}), ("ask", {"query": "sensitive question"}),
-    ("topics", None), ("thread", {"session_id": "sensitive session"}),
-    ("drill", {"compaction_id": "sensitive compaction"}), ("digest", None), ("audit", None),
+@pytest.mark.parametrize(("route", "fields", "retrieval"), [
+    ("query", {"query": "sensitive question"}, "run_query"),
+    ("ask", {"query": "sensitive question"}, "ask"),
+    ("topics", None, "team_topics"),
+    ("thread", {"session_id": "sensitive session"}, "thread"),
+    ("drill", {"compaction_id": "sensitive compaction"}, "get_raw_key"),
+    ("digest", None, "build_weekly_digest"),
+    ("audit", None, "list_founder_audit"),
 ])
-def test_founder_reads_check_project_before_retrieval(ingress, head_store, route, fields):
+def test_founder_reads_check_project_before_retrieval(
+    ingress, head_store, monkeypatch, route, fields, retrieval,
+):
     client, provider, founder, engineer = ingress
+    target = head_store if route in {"drill", "audit"} else app_module
+    lookup = Mock(wraps=getattr(target, retrieval))
+    monkeypatch.setattr(target, retrieval, lookup)
 
     def read(token, org):
         path = "/v1/founder/" + route
@@ -47,11 +59,16 @@ def test_founder_reads_check_project_before_retrieval(ingress, head_store, route
 
     assert read(founder, "two").status_code == 403
     assert read(engineer, "one").status_code == 403
+    lookup.assert_not_called()
     assert not provider.calls and not head_store.list_founder_audit("one")
+    lookup.reset_mock()
     assert read(founder, "one").status_code == 200
+    lookup.assert_called_once()
     legacy = issue_founder_token(SECRET, org_id="one")
     assert read(legacy, "one").status_code == 200
+    lookup.reset_mock()
     assert read(legacy, "two").status_code == 403
+    lookup.assert_not_called()
     with head_store.transaction() as db:
         rows = db.exec(select(ProjectAuditRow)).all()
         assert all(r.org_id == "one" and "sensitive" not in str(r.model_dump()) for r in rows)

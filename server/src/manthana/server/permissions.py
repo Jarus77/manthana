@@ -230,8 +230,8 @@ class FounderAccess:
                                      resource=target, outcome="deny")
             raise
 
-    def admit(self, org_id: str | None) -> str:
-        with self.transaction(org_id, audit=False) as (_, principal):
+    def admit(self, org_id: str | None, *, resource: str | None = None) -> str:
+        with self.transaction(org_id, resource=resource, audit=False) as (_, principal):
             org = org_id if org_id is not None else principal.org_id
             assert org is not None  # transaction verified the project
             return org

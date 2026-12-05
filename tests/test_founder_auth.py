@@ -374,3 +374,31 @@ def test_operator_provisions_through_admin_invites() -> None:
     resp = client.post("/v1/admin/invites", json=body, headers=ADMIN)
     assert resp.status_code == 200
     assert store.get_invite(resp.json()["code"]) is not None
+
+
+def test_founder_openapi_documents_credentials_for_reads_and_management():
+    client, _, _, _ = _make()
+    schema = client.get("/openapi.json").json()
+    schemes = schema["components"]["securitySchemes"]
+    bearer = next(k for k, v in schemes.items() if v.get("scheme") == "bearer")
+    operator = next(k for k, v in schemes.items() if v.get("name") == "X-Admin-Token")
+    for path, operations in schema["paths"].items():
+        if not (path.startswith("/v1/founder/") or path == "/v1/engineer-tokens"):
+            continue
+        for method, operation in operations.items():
+            management = method == "post" and path in {
+                "/v1/engineer-tokens", "/v1/founder/invites", "/v1/founder/invites/revoke",
+            }
+            choices = operation["security"]
+            assert {bearer: []} in choices
+            assert ({operator: []} in choices) == (not management)
+
+
+def test_founder_rejects_duplicate_or_mixed_credentials():
+    client, store = _two_orgs_with_teams()
+    bearer = next(iter(_named_auth(store, "org-a").items()))
+    operator = ("X-Admin-Token", "adm")
+    for headers in ([bearer, bearer], [operator, operator], [operator, bearer]):
+        assert client.get("/v1/founder/audit?org_id=org-a", headers=headers).status_code == 401
+        assert client.post("/v1/founder/invites", json={"org_id": "org-a"},
+                           headers=headers).status_code == 401
