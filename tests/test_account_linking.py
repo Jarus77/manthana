@@ -7,11 +7,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
-from manthana.server import ServerConfig, cli, create_app, signin
+from manthana.server import ServerConfig, ServerStore, cli, create_app, signin
 from manthana.server.auth import issue_founder_token, issue_user_session, verify_user_session
 from manthana.server.identity import GOOGLE_ISSUER, IdentityKey, find_user
 from manthana.server.llm import ScriptedProvider
 from manthana.server.migrations.runner import migrate
+from manthana.server.purge import delete_org
 from manthana.server.storage import InMemoryObjectStore
 from manthana.server.tables import AuthStateRow, UserRow
 from manthana.server.ui import COOKIE, session_for
@@ -93,6 +94,21 @@ def test_named_link_requires_two_fresh_proofs_and_preserves_project(head_store, 
     assert claims(separate)["uid"] == original["uid"]
 
 
+@pytest.mark.parametrize(("configured", "origin", "status"), [
+    ("https://EXAMPLE.org:443", "https://example.org", 200),
+    ("https://example.org:8443", "https://example.org:8443", 200),
+    ("https://example.org:8443", "https://example.org", 403),
+])
+def test_link_uses_canonical_public_origin(head_store, configured, origin, status):
+    config = ServerConfig(jwt_secret=SECRET, admin_token="admin", public_url=configured,
+                          google_client_id="g", google_client_secret="g",
+                          enable_self_serve_signup=True)
+    client = TestClient(create_app(config, head_store, InMemoryObjectStore(), ScriptedProvider([])))
+    head_store.create_org("one", "One")
+    founder(client)
+    assert link(client, "google", origin).status_code == status
+
+
 def test_token_login_cannot_supply_provider_freshness(head_store, monkeypatch):
     client, _ = browser(head_store, monkeypatch)
     assert login(client, "S", EMAIL) == "/signup/choose"
@@ -130,7 +146,7 @@ def test_legacy_pending_approval_and_single_credential_binding(head_store, monke
     assert approve(monkeypatch).exit_code != 0
 
 
-def test_spent_founder_credential_survives_project_recreation(head_store, monkeypatch):
+def test_old_founder_cannot_read_same_name_replacement(head_store, monkeypatch):
     client, _ = browser(head_store, monkeypatch)
     head_store.create_org("one", "One")
     token = founder(client)
@@ -140,9 +156,20 @@ def test_spent_founder_credential_survives_project_recreation(head_store, monkey
     assert finish(client, begin(client)).headers["location"] == "/ui"
 
     assert head_store.delete_org("one")["org"] == 1
-    head_store.create_org("one", "Recreated")
-    token_login(client, token)
-    assert link(client, "google").status_code == 409
+    replacement = TestClient(client.app, follow_redirects=False)
+    assert login(replacement, "replacement", EMAIL) == "/signup/choose"
+    assert replacement.post(API + "/create", json={"org_name": "One"}).status_code == 200
+    assert claims(replacement)["org"] == "one-2"
+    assert client.post("/v1/admin/orgs", headers={"X-Admin-Token": "admin"},
+                       json={"org_id": "one", "name": "Recreated"}).status_code == 409
+
+    client.cookies.clear()
+    client.cookies.set(COOKIE, token)
+    assert client.get("/ui/api/console/members").status_code == 401
+    assert client.get("/v1/founder/topics", params={"org_id": "one"},
+                      headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    assert client.post("/ui/api/wiki/login", json={"token": token}).status_code == 401
+    assert link(client, "google").status_code == 401
     with head_store.transaction() as db:
         fingerprint = head_store.token_fingerprint(token)
         receipt = db.get_one(AuthStateRow, "founder:" + fingerprint)
@@ -150,9 +177,29 @@ def test_spent_founder_credential_survives_project_recreation(head_store, monkey
         assert receipt.consumed and receipt.expires_at == expiry
 
 
-def test_upgrade_detaches_existing_spent_receipts(db_engine):
-    from manthana.server import ServerStore
+def test_upgrade_denies_old_founder_after_audited_id_reuse(db_engine, monkeypatch):
+    migrate(db_engine, "0004_founder_receipts")
+    store = ServerStore(db_engine)
+    store.create_org("one", "Original")
+    store.create_org("two", "Survivor")
+    token = issue_founder_token(SECRET, org_id="one")
+    survivor_token = issue_founder_token(SECRET, org_id="two")
+    delete_org(store, InMemoryObjectStore(), org_id="one", confirm=True)
+    delete_org(store, InMemoryObjectStore(), org_id="two", confirm=False)
+    store.create_org("one", "Replacement")
+    migrate(db_engine)
 
+    client, _ = browser(store, monkeypatch)
+    client.cookies.set(COOKIE, token)
+    assert client.get("/ui/api/console/members").status_code == 401
+    assert client.get("/v1/founder/topics", params={"org_id": "one"},
+                      headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    client.cookies.clear()
+    token_login(client, survivor_token)
+    assert client.get("/ui/api/console/members").status_code == 200
+
+
+def test_upgrade_detaches_existing_spent_receipts(db_engine):
     migrate(db_engine, "0004_domain_proof")
     store = ServerStore(db_engine)
     store.create_org("old", "Old")

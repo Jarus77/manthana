@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
 import typer
 import typer.main
 from fastapi.testclient import TestClient
@@ -168,7 +169,8 @@ def test_a_blob_failure_deletes_nothing_at_all() -> None:
 #: one. The org row is removed by primary key. The phase belongs to the installation.
 #: Anything landing here in future needs a deliberate decision, which is what the
 #: test below forces.
-_NOT_ORG_SCOPED = frozenset({"org", "foundation_state", "users", "linked_identities"})
+_NOT_ORG_SCOPED = frozenset({"org", "project_id_registry", "foundation_state", "users",
+                             "linked_identities"})
 
 
 def test_every_table_is_swept_excused_or_known_unscoped() -> None:
@@ -310,9 +312,10 @@ def test_cli_requires_an_explicit_confirm_flag() -> None:
     assert confirm.default is False  # dry run unless asked otherwise
 
 
-def test_old_writer_can_purge_and_recreate_tenant_after_migration(legacy_db):
+def test_old_writer_can_purge_but_cannot_reassign_retired_id(legacy_db):
     from manthana.server.directory import activate_foundation
     from manthana.server.migrations.runner import migrate
+    from sqlalchemy.exc import IntegrityError
 
     migrate(legacy_db)
     with legacy_db.begin() as db:
@@ -321,10 +324,14 @@ def test_old_writer_can_purge_and_recreate_tenant_after_migration(legacy_db):
         for table in ("team", "actor", "identity", "invite", "released_compaction"):
             db.exec_driver_sql(f"DELETE FROM {table} WHERE org_id='legacy-org'")
         db.exec_driver_sql("DELETE FROM org WHERE id='legacy-org'")
+    with pytest.raises(IntegrityError), legacy_db.begin() as db:
         db.exec_driver_sql("INSERT INTO org VALUES ('legacy-org', 'Recreated', 'now')")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("INSERT INTO org VALUES ('replacement', 'Recreated', 'now')")
     store = ServerStore(legacy_db)
     activate_foundation(store)
-    assert store.org_footprint("legacy-org") == {"org": 1}
+    assert store.org_footprint("legacy-org") == {}
+    assert store.org_footprint("replacement") == {"org": 1}
 
 
 def test_legacy_purge_sweeps_journal_without_reporting_it(legacy_db):
@@ -358,7 +365,7 @@ def test_directory_writes_reject_unknown_or_deleted_org(head_store):
         "/v1/compactions", headers={"Authorization": f"Bearer {token}"},
         json={"compactions": [_comp("late").model_dump(mode="json")]},
     )
-    assert response.status_code == 404
+    assert response.status_code == 401
     assert head_store.org_footprint("ghost") == {}
 
 

@@ -417,12 +417,12 @@ org 'trial-workspace' — 41 row(s) across 8 table(s):
 dry run — nothing deleted. Re-run with --confirm to delete it.
 ```
 
-Two things it does not do. Raw blobs are removed from the object store *before*
-any row, and if a blob deletion fails nothing is deleted at all — so a failure is
-safe to retry. And outstanding JWTs for the org still verify, because tokens are
-stateless: their holders see an empty console until the session expires, and a
-fresh sign-in creates a new org because their identity row is gone. To kill a
-live session immediately, `revoke-token` it.
+The server removes raw blobs before deleting database rows. If a blob deletion
+fails, the rows retain their pointers so the operation can be retried.
+
+Deletion permanently reserves the project ID and denies the project's legacy
+credentials. A new project can use the same display name. Self-serve signup
+assigns the next available ID, such as `trial-workspace-2`.
 
 ## Reading the org
 

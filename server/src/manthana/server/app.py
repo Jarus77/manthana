@@ -68,7 +68,7 @@ from .purge import delete_org as delete_org_tenant
 from .signup import mount_signup
 from .signup_api import mount_project_api, mount_signup_api
 from .storage import ObjectStore, make_object_store
-from .store import OrgNotFoundError, ServerStore
+from .store import OrgNotFoundError, RetiredProjectIdError, ServerStore
 from .ui import mount_ui
 from .wiki_api import mount_wiki_api
 from .wiki_ui import mount_retired_wiki, mount_wiki_ui
@@ -393,6 +393,10 @@ def _create_app(
         results). Per-org override wins over the server default."""
         return (store.get_org_privacy(org_id) or config.privacy_mode) == "open"
 
+    @app.exception_handler(RetiredProjectIdError)
+    def retired_project(_request: Request, exc: RetiredProjectIdError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     @app.exception_handler(OrgNotFoundError)
     def org_not_found(_request: Request, exc: OrgNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
@@ -427,7 +431,7 @@ def _create_app(
             if store.is_token_revoked(bearer):
                 raise HTTPException(status_code=401, detail="token revoked")
             try:
-                claims = verify_founder_token(config.jwt_secret, bearer)
+                claims = verify_founder_token(config.jwt_secret, bearer, store=store)
             except AuthError as exc:
                 raise HTTPException(status_code=401, detail=str(exc)) from exc
 
@@ -449,7 +453,7 @@ def _create_app(
         if store.is_token_revoked(bearer):
             raise HTTPException(status_code=401, detail="token revoked")
         try:
-            return verify_team_token(config.jwt_secret, bearer)
+            return verify_team_token(config.jwt_secret, bearer, store=store)
         except AuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 

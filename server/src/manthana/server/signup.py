@@ -18,6 +18,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy import update
@@ -155,7 +156,6 @@ def exchange_code_for_profile(
     fetching, caching, and rotating Google's JWKS. (This would NOT be safe for an
     id_token arriving from a browser — that one is attacker-supplied.)
     """
-    import httpx
     import jwt
 
     resp = httpx.post(
@@ -515,6 +515,9 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
         return link_screen("<p>Sign in with your current account or original founder token, "
                            "then choose the provider to link.</p>")
 
+    public = httpx.URL(config.public_url)
+    public_origin = f"{public.scheme}://{public.netloc.decode('ascii')}"
+
     def register(provider: str) -> None:
         path = f"/ui/auth/{provider}"
         client_id = config.google_client_id if provider == "google" else config.slack_client_id
@@ -548,8 +551,7 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
 
         @app.post(f"/ui/api/identities/{provider}/link", name=f"{provider}_link")
         def link(request: Request) -> Response:
-            public = urllib.parse.urlsplit(config.public_url)
-            if request.headers.get("origin") != f"{public.scheme}://{public.netloc}":
+            if request.headers.get("origin") != public_origin:
                 raise HTTPException(403, "Same-origin request required")
             with store.transaction() as db:
                 actor = current_actor(db, request)

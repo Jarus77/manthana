@@ -384,7 +384,7 @@ def test_legacy_claim_binds_project_subject_and_is_removed_on_delete(head_store,
             signin.consume_legacy_claim(db, config, claim, "alpha", PROFILE_KEY)
         outstanding = signin.issue_legacy_claim(db, config, "alpha", PROFILE_KEY, "engineer")
     head_store.delete_org("alpha")
-    head_store.create_org("alpha", "New Alpha")
+    assert not head_store.create_org_if_absent("alpha", "New Alpha")
     with head_store.transaction() as db, pytest.raises(AuthError):
         signin.consume_legacy_claim(db, config, outstanding, "alpha", PROFILE_KEY)
 

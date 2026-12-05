@@ -328,6 +328,14 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
                 expected_objects.update(
                     (kind, f"journal_{table}") for kind in ("trigger", "function")
                 )
+    has_project_ids = revisions[0] not in {
+        _BASE, "0002_directory", "0003_users", "0004_auth_state", "0004_domain_proof",
+        "0004_founder_receipts",
+    }
+    if has_project_ids:
+        expected_objects.add(("trigger", "register_project_id"))
+        if conn.dialect.name == "postgresql":
+            expected_objects.add(("function", "register_project_id"))
     if journal_objects != expected_objects:
         raise SchemaMismatch("Unexpected trigger or function inventory at current revision")
     if revisions[0] != _BASE:
@@ -336,6 +344,8 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
             additions.update({"users", "linked_identities", "project_memberships"})
         if revisions[0] not in {"0002_directory", "0003_users"}:
             additions.add("auth_state")
+        if has_project_ids:
+            additions.add("project_id_registry")
         if tables != expected.keys() | _METADATA | additions:
             raise SchemaMismatch(f"Unexpected table set at {revisions[0]}")
     if revisions[0] == _BASE:

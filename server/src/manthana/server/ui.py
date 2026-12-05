@@ -216,13 +216,13 @@ def session_for(
                     user_id=member.user_id, expires_at=claims.expires_at,
                 )
     try:
-        founder = verify_founder_token(config.jwt_secret, cookie)
+        founder = verify_founder_token(config.jwt_secret, cookie, store=store, db=db)
     except AuthError:
         pass
     else:
         return ConsoleSession(role="founder", org_id=founder.org_id)
     try:
-        engineer = verify_engineer_token(config.jwt_secret, cookie)
+        engineer = verify_engineer_token(config.jwt_secret, cookie, store=store, db=db)
     except AuthError:
         return None
     return ConsoleSession(

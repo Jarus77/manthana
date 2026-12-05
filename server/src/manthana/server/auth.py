@@ -24,8 +24,14 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import jwt
+
+if TYPE_CHECKING:
+    from sqlmodel import Session
+
+    from .store import ServerStore
 
 ALGORITHM = "HS256"
 
@@ -110,7 +116,15 @@ def issue_team_token(
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
-def verify_team_token(secret: str, token: str) -> TeamClaims:
+def _credential_org(org: str, store: ServerStore | None, db: Session | None) -> str:
+    if store is not None and store.is_project_retired(org, db=db):
+        raise AuthError("Project ID is retired")
+    return org
+
+
+def verify_team_token(
+    secret: str, token: str, *, store: ServerStore | None = None, db: Session | None = None,
+) -> TeamClaims:
     try:
         payload = jwt.decode(
             token,
@@ -123,7 +137,8 @@ def verify_team_token(secret: str, token: str) -> TeamClaims:
     if payload.get("scope") != "agent":
         raise AuthError("not an agent token")
     try:
-        return TeamClaims(actor=payload["sub"], org_id=payload["org"], team_id=payload["team"])
+        return TeamClaims(actor=payload["sub"], org_id=_credential_org(payload["org"], store, db),
+                          team_id=payload["team"])
     except KeyError as exc:
         raise AuthError(f"missing claim: {exc}") from exc
 
@@ -138,7 +153,9 @@ def issue_founder_token(secret: str, *, org_id: str, expires_days: int = 365) ->
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
-def verify_founder_token(secret: str, token: str) -> FounderClaims:
+def verify_founder_token(
+    secret: str, token: str, *, store: ServerStore | None = None, db: Session | None = None,
+) -> FounderClaims:
     try:
         payload = jwt.decode(
             token,
@@ -150,7 +167,7 @@ def verify_founder_token(secret: str, token: str) -> FounderClaims:
         raise AuthError(str(exc)) from exc
     if payload.get("scope") != "founder":
         raise AuthError("not a founder token")
-    return FounderClaims(org_id=payload["org"])
+    return FounderClaims(org_id=_credential_org(payload["org"], store, db))
 
 
 def issue_engineer_token(
@@ -169,7 +186,9 @@ def issue_engineer_token(
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
-def verify_engineer_token(secret: str, token: str) -> EngineerClaims:
+def verify_engineer_token(
+    secret: str, token: str, *, store: ServerStore | None = None, db: Session | None = None,
+) -> EngineerClaims:
     try:
         payload = jwt.decode(
             token,
@@ -181,7 +200,7 @@ def verify_engineer_token(secret: str, token: str) -> EngineerClaims:
         raise AuthError(str(exc)) from exc
     if payload.get("scope") != "engineer":
         raise AuthError("not an engineer token")
-    return EngineerClaims(org_id=payload["org"], actor=payload["sub"])
+    return EngineerClaims(org_id=_credential_org(payload["org"], store, db), actor=payload["sub"])
 
 
 @dataclass(frozen=True)

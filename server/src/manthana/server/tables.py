@@ -22,6 +22,15 @@ class OrgRow(SQLModel, table=True):
     created_at: str
 
 
+class ProjectIdRow(SQLModel, table=True):
+    """Permanent allocation. Deleting the org clears live_id and leaves the ID reserved."""
+
+    __tablename__ = "project_id_registry"  # type: ignore[assignment]
+    id: str = Field(primary_key=True)
+    live_id: str | None = Field(default=None, foreign_key="org.id", ondelete="SET NULL",
+                                unique=True)
+
+
 class TeamRow(SQLModel, table=True):
     __tablename__ = "team"  # type: ignore[assignment]
     id: str = Field(primary_key=True)
@@ -523,6 +532,7 @@ class OrgDomainRow(SQLModel, table=True):
 
 SERVER_TABLES = [
     OrgRow,
+    ProjectIdRow,
     TeamRow,
     ActorRow,
     ProjectTeamRow,
@@ -558,6 +568,7 @@ SERVER_TABLES = [
 
 __all__ = [
     "OrgRow",
+    "ProjectIdRow",
     "TeamRow",
     "ActorRow",
     "ProjectTeamRow",

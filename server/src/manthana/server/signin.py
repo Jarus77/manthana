@@ -577,7 +577,7 @@ def link_actor(
     except AuthError:
         session = None
     if session is None:
-        founder = verify_founder_token(config.jwt_secret, token)
+        founder = verify_founder_token(config.jwt_secret, token, store=store, db=db)
         # PyJWT has verified the signed bytes. Only accept the serialized signature
         # our issuer uses, so a credential always has a single blocklist/receipt hash.
         verified = jwt.decode_complete(token, options={"verify_signature": False})
@@ -677,7 +677,7 @@ def finish_link(
         uid = user.id
     if member is None or member.role != "founder":
         set_membership(db, actor.org_id, uid, "founder")
-    # A credential stays spent through expiry, even if its project ID is reused.
+    # Keep the spent fingerprint until expiry, including after project deletion.
     db.add(AuthStateRow(id="founder:" + actor.binding, binding=actor.binding, consumed=True,
                         expires_at=actor.credential_expiry, details={}))
     return ActiveSession(uid, actor.org_id, "founder")

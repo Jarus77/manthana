@@ -707,8 +707,7 @@ def delete_org(
         f"\n✓ deleted {report['total']} row(s), {report['blobs_deleted']} raw blob(s) "
         f"· audit {report['audit_id']}"
     )
-    typer.echo("  Outstanding JWTs for this org still verify (tokens are stateless) — their")
-    typer.echo("  holders see an empty console until expiry, and a fresh sign-in makes a new org.")
+    typer.echo("  The project ID is permanently reserved. Use a new ID for a replacement.")
 
 
 def _wrap(text: str, indent: str, width: int = 96) -> str:

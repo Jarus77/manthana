@@ -365,7 +365,7 @@ def founder_mcp_asgi(
             )
             return
         try:
-            claims = verify_founder_token(config.jwt_secret, token)
+            claims = verify_founder_token(config.jwt_secret, token, store=store)
         except AuthError:
             await JSONResponse(
                 {"detail": "a founder bearer token is required"}, status_code=401

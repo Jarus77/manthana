@@ -28,6 +28,7 @@ from manthana.schemas import BaseCompaction, CompactionAdapter, KnowledgeNote, N
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, col, select
 
@@ -56,6 +57,7 @@ from .tables import (
     OrgQuotaRow,
     OrgRow,
     ProjectActorRow,
+    ProjectIdRow,
     ProjectOverviewStateRow,
     ProjectTeamRow,
     PurgeAuditRow,
@@ -72,13 +74,11 @@ from .tables import (
 #: ever RE-ENABLE a credential, which is the wrong direction for a security
 #: control, and the rows hold sha256 hashes rather than anything belonging to the
 #: tenant. They cost nothing to keep and are dangerous to drop.
-#:
-#: Note what deleting an org does NOT do: tokens are stateless (signature + exp,
-#: no jti), so an outstanding JWT for a deleted org still verifies. Its holder
-#: sees an empty console until the session expires, and a fresh sign-in creates a
-#: new org because their identity row is gone. Killing a specific live session
-#: means revoking that token — see ``revoke_token``.
 _DELETE_ORG_KEEP = frozenset({"revoked_token"})
+
+
+class RetiredProjectIdError(ValueError):
+    """A deleted project's ID cannot identify a new tenant."""
 
 
 class OrgNotFoundError(ValueError):
@@ -226,7 +226,13 @@ class ServerStore:
     def create_org(self, org_id: str, name: str, *, db: DBSession | None = None) -> None:
         with self._write(db) as db:
             foundation_phase(db)
-            db.merge(OrgRow(id=org_id, name=name, created_at=_now_iso()))
+            try:
+                with db.begin_nested():
+                    db.merge(OrgRow(id=org_id, name=name, created_at=_now_iso()))
+            except IntegrityError:
+                if self.is_project_retired(org_id, db=db):
+                    raise RetiredProjectIdError(f"Project ID {org_id!r} is retired") from None
+                raise
 
     def create_org_if_absent(
         self, org_id: str, name: str, *, db: DBSession | None = None
@@ -241,11 +247,23 @@ class ServerStore:
         """
         with self._write(db) as session:
             foundation_phase(session)
-            result = session.connection().execute(text(
-                "INSERT INTO org (id,name,created_at) VALUES (:id,:name,:now) "
-                "ON CONFLICT (id) DO NOTHING"
-            ), {"id": org_id, "name": name, "now": _now_iso()})
+            try:
+                with session.begin_nested():
+                    result = session.connection().execute(text(
+                        "INSERT INTO org (id,name,created_at) VALUES (:id,:name,:now) "
+                        "ON CONFLICT (id) DO NOTHING"
+                    ), {"id": org_id, "name": name, "now": _now_iso()})
+            except IntegrityError:
+                if self.is_project_retired(org_id, db=session):
+                    return False
+                raise
             return result.rowcount == 1
+
+    def is_project_retired(self, org_id: str, *, db: DBSession | None = None) -> bool:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            return session.exec(select(ProjectIdRow.id).where(
+                ProjectIdRow.id == org_id, col(ProjectIdRow.live_id).is_(None)
+            )).first() is not None
 
     def create_team(
         self, team_id: str, org_id: str, name: str, *, db: DBSession | None = None
