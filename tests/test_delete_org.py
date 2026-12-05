@@ -430,3 +430,29 @@ def test_legacy_purge_of_returning_subject_removes_unscoped_personal_data(legacy
     with legacy_db.connect() as db:
         for table in ("users", "linked_identities"):
             assert db.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 0
+
+
+def test_legacy_purge_of_current_owner_counts_and_removes_stale_membership(legacy_db):
+    from manthana.server.migrations.runner import migrate
+
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("INSERT INTO org VALUES ('other','Other','now')")
+        db.exec_driver_sql(
+            "INSERT INTO identity VALUES ('google:local','local@example.org',"
+            "'other','engineer',NULL,'now')"
+        )
+    migrate(legacy_db)
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("UPDATE identity SET org_id='other' WHERE id='google:legacy-founder'")
+
+    store = ServerStore(legacy_db)
+    # One shadow membership is in the target org and one still points at the original org.
+    expected = {
+        "org": 1, "identity": 2, "project_memberships": 2, "users": 2, "linked_identities": 2
+    }
+    assert store.org_footprint("other") == expected
+    assert store.delete_org("other") == expected
+    assert store.get_org("legacy-org") is not None
+    with legacy_db.connect() as db:
+        for table in ("identity", "users", "linked_identities", "project_memberships"):
+            assert db.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 0

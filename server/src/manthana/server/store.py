@@ -357,17 +357,15 @@ class ServerStore:
     ) -> dict[str, int]:
         params = {"org": org_id}
         affected = "SELECT user_id FROM project_memberships WHERE org_id=:org"
-        shared = """EXISTS (SELECT 1 FROM project_memberships other
-                            WHERE other.user_id=a.user_id AND other.org_id<>:org)"""
+        owners = "SELECT user_id, org_id FROM project_memberships"
         if legacy:
-            # An old purge can remove the shadow membership before this subject signs up again.
-            legacy_owners = """SELECT link.user_id, i.org_id FROM linked_identities link
+            # An old writer can move or remove a subject without updating its shadow.
+            # Either representation can lead us to the UID, but only identity owns it.
+            owners = """SELECT link.user_id, i.org_id FROM linked_identities link
                 JOIN identity i ON i.id=('google:' || link.subject)
                 WHERE link.provider='google' AND link.issuer=:issuer"""
             params["issuer"] = GOOGLE_ISSUER
-            affected += f" UNION SELECT user_id FROM ({legacy_owners}) current_id WHERE org_id=:org"
-            shared += f""" OR EXISTS (SELECT 1 FROM ({legacy_owners}) other
-                                      WHERE other.user_id=a.user_id AND other.org_id<>:org)"""
+            affected += f" UNION SELECT user_id FROM ({owners}) current_id WHERE org_id=:org"
 
         # Lock *all* affected accounts in UID order before deciding which are shared.
         # Concurrent purges of the last two memberships must agree who removes the user.
@@ -375,17 +373,20 @@ class ServerStore:
             db.execute(text(
                 f"SELECT id FROM users WHERE id IN ({affected}) ORDER BY id FOR UPDATE"
             ), params).all()
-        final = f"SELECT a.user_id FROM ({affected}) a WHERE NOT ({shared})"
+        final = f"""SELECT a.user_id FROM ({affected}) a WHERE NOT EXISTS (
+            SELECT 1 FROM ({owners}) other WHERE other.user_id=a.user_id AND other.org_id<>:org)"""
 
         # Count children before deleting their parent. The FK cascades keep the ownership
         # evidence available until the single statement that removes all final users.
         counts = {}
-        children = ["linked_identities"]
-        if delete:
-            children.append("project_memberships")
-        for table in children:
+        # The footprint's org sweep already counts local memberships. On delete the
+        # cascade runs first, so the later sweep only sees rows belonging to shared users.
+        membership_filter = "" if delete else " AND org_id<>:org"
+        for table, extra_filter in (
+            ("linked_identities", ""), ("project_memberships", membership_filter)
+        ):
             count = db.execute(text(
-                f"SELECT count(*) FROM {table} WHERE user_id IN ({final})"
+                f"SELECT count(*) FROM {table} WHERE user_id IN ({final}){extra_filter}"
             ), params).scalar_one()
             if count:
                 counts[table] = count
@@ -420,7 +421,8 @@ class ServerStore:
                     .where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
                 ).scalar_one()
                 if n:
-                    counts[str(table.__tablename__)] = int(n)
+                    name = str(table.__tablename__)
+                    counts[name] = counts.get(name, 0) + int(n)
         return counts
 
     def raw_object_keys(self, org_id: str) -> list[str]:
@@ -592,11 +594,20 @@ class ServerStore:
         with self._write(db) as session:
             if foundation_phase(session) == "active":
                 self._require_directory_org(session, org_id)
-            session.execute(text(
+            insert = text(
                 "INSERT INTO org_domain (domain,org_id,created_at) VALUES (:key,:org,:now) "
                 "ON CONFLICT (domain) DO NOTHING"
-            ), {"key": key, "org": org_id, "now": _now_iso()})
-            return session.exec(select(OrgDomainRow.org_id).where(OrgDomainRow.domain == key)).one()
+            )
+            owner_query = select(OrgDomainRow.org_id).where(OrgDomainRow.domain == key)
+            params = {"key": key, "org": org_id, "now": _now_iso()}
+            # Retry if a purge releases the competing claim between the insert and the read.
+            while True:
+                result = session.connection().execute(insert, params)
+                if result.rowcount == 1:
+                    return org_id
+                owner = session.exec(owner_query).first()
+                if owner is not None:
+                    return owner
 
     # ── onboarding invites ───────────────────────────────────────────────
     def create_invite(

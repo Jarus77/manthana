@@ -252,6 +252,29 @@ def test_domain_proof_holds_tenant_through_join(legacy_db, phase):
                     purging.exec_driver_sql(query)
 
 
+def test_domain_claim_retries_when_purge_removes_the_winner(head_store):
+    from sqlalchemy import event
+
+    store = head_store
+    if store.engine.dialect.name != "postgresql":
+        pytest.skip("requires concurrent PostgreSQL writers")
+    for org in ("original", "new"):
+        store.create_org(org, org)
+    assert store.claim_domain("example.org", "original") == "original"
+    assert store.claim_domain("example.org", "new") == "original"
+
+    with store.transaction() as claiming:
+        @event.listens_for(claiming.connection(), "after_cursor_execute")
+        def purge_after_conflict(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("INSERT INTO org_domain") and cursor.rowcount == 0:
+                with store.engine.begin() as purging:
+                    purging.exec_driver_sql("SET LOCAL lock_timeout='2s'")
+                    purging.exec_driver_sql("DELETE FROM org_domain WHERE org_id='original'")
+
+        assert store.claim_domain("example.org", "new", db=claiming) == "new"
+    assert store.get_org_by_domain("example.org") == "new"
+
+
 def test_registration_during_final_account_purge(head_store):
     from concurrent.futures import ThreadPoolExecutor
 
