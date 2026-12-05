@@ -45,6 +45,10 @@ class JobLease:
     attempt: int
 
 
+class FoundationInactive(RuntimeError):
+    """Durable work is dormant until activation."""
+
+
 class LeaseLost(RuntimeError):
     """The claimant no longer owns this job."""
 
@@ -71,7 +75,7 @@ def _applied(db: Session, stmt: Insert) -> bool:
 
 def _require_active(db: Session) -> None:
     if foundation_phase(db) != "active":
-        raise RuntimeError("The durable job queue requires an active foundation")
+        raise FoundationInactive("The durable job queue requires an active foundation")
 
 
 def _lock_job_org(db: Session, org_id: str | None) -> None:
@@ -301,6 +305,8 @@ class JobQueue:
         interval_seconds: int,
         payload: dict[str, Any],
         *,
+        now: float | None = None,
+        coalesce_outstanding: bool = False,
         db: Session | None = None,
     ) -> str | None:
         """Coalesce missed ticks into one job and advance the cursor in the same transaction."""
@@ -308,7 +314,7 @@ class JobQueue:
             raise ValueError("Schedule interval must be positive")
         with nullcontext(db) if db is not None else self._store.transaction() as session:
             _require_active(session)
-            now = self._now(session)
+            now = self._now(session) if now is None else now
             due = now + interval_seconds
             stmt = (
                 _insert(session, ScheduleCursorRow)
@@ -328,6 +334,14 @@ class JobQueue:
                 _lock_job_org(session, org_id)
                 if not _applied(session, stmt):
                     return None
+                # The winning upsert holds the cursor lock through the pending check and enqueue.
+                if coalesce_outstanding:
+                    outstanding = session.exec(select(JobRow.id).where(
+                        JobRow.scope == _scope(org_id), JobRow.kind == kind,
+                        col(JobRow.key).startswith("schedule:"), col(JobRow.state).in_(_ACTIVE),
+                    ).limit(1)).first()
+                    if outstanding is not None:
+                        return None
                 return self.enqueue(org_id, kind, f"schedule:{now}", payload, db=session)
 
     @contextmanager

@@ -24,6 +24,7 @@ from .auth import AuthError, issue_team_token, issue_user_session
 from .config import (
     HOSTED_MONTHLY_CAP_USD,
     OPENAI_COMPATIBLE,
+    ProcessRoleError,
     ServerConfig,
     persisted_secrets,
 )
@@ -238,6 +239,10 @@ def _run_server(
         raise typer.Exit(code=1)
 
     config = _resolve_config(data)
+    try:
+        config.require_process_role("api")
+    except ProcessRoleError as exc:
+        raise typer.BadParameter(str(exc)) from None
     if k_anon is not None and k_anon >= 1:
         config = replace(config, k_anon_floor=k_anon)
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
@@ -301,6 +306,22 @@ def serve(
         host=host, port=port, public_url=public_url,
         k_anon=k_anon, data=data, tailscale=tailscale,
     )
+
+
+@app.command()
+def worker(data: str = "", once: bool = typer.Option(False, "--once")) -> None:
+    """Schedule and dispatch durable jobs. With --once, handle at most one job."""
+    from .worker import run_worker
+
+    config = _resolve_config(data, existing_secrets_only=True)
+    try:
+        status = run_worker(config, once=once)
+    except ProcessRoleError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    except Exception:
+        typer.echo("Worker failed. Check the database, storage and worker ownership.", err=True)
+        raise typer.Exit(code=1) from None
+    raise typer.Exit(code=status)
 
 
 @app.command()

@@ -1577,6 +1577,7 @@ def _create_app(
 def build_default_app() -> FastAPI:
     """App wired from environment config (uvicorn entry point)."""
     config = ServerConfig.from_env()
+    config.require_process_role("api")
     try:
         store = ServerStore.open(config.db_url)
     except SchemaMismatch:

@@ -15,6 +15,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .db import MEMORY_URLS
 
@@ -47,6 +48,10 @@ OPENAI_COMPATIBLE: dict[str, tuple[str, str]] = {
 # rejected at startup (see __post_init__) — a real deploy must override them.
 _DEV_JWT_SECRET = "dev-insecure-jwt-secret-change-me-in-production"  # noqa: S105 - placeholder
 _DEV_ADMIN_TOKEN = "dev-admin-token"  # noqa: S105 - placeholder
+
+
+class ProcessRoleError(ValueError):
+    """A long-running command conflicts with its deployment role."""
 
 
 @dataclass
@@ -229,6 +234,12 @@ class ServerConfig:
 
     raw_dir: str = ""  # shared filesystem directory for raw transcripts
 
+    process_role: str | None = None  # Unset selects the role of the startup command.
+
+    def require_process_role(self, expected: Literal["api", "worker"]) -> None:
+        if self.process_role is not None and self.process_role != expected:
+            raise ProcessRoleError(f"This command requires MANTHANA_SERVER_PROCESS_ROLE={expected}")
+
     def __post_init__(self) -> None:
         if self.object_store not in ("filesystem", "s3", "memory"):
             raise ValueError("MANTHANA_SERVER_OBJECT_STORE must be filesystem, s3, or memory")
@@ -376,6 +387,7 @@ class ServerConfig:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ServerConfig:
         env = (os.environ if environ is None else environ).get
         return cls(
+            process_role=env("MANTHANA_SERVER_PROCESS_ROLE"),
             db_url=env("MANTHANA_SERVER_DB_URL", cls.db_url),
             jwt_secret=env("MANTHANA_SERVER_JWT_SECRET", cls.jwt_secret),
             admin_token=env("MANTHANA_SERVER_ADMIN_TOKEN", cls.admin_token),
