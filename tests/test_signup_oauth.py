@@ -56,7 +56,7 @@ def _make(*, signup: bool = True, store: ServerStore | None = None):
     store = store or ServerStore.open("sqlite://")
     client = TestClient(
         create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])),
-        follow_redirects=False,
+        follow_redirects=False, headers={"Origin": config.public_url},
     )
     return client, config, store
 
@@ -128,7 +128,7 @@ def test_new_founder_creates_org_and_gets_engineer_install_line(monkeypatch) -> 
     assert store.get_org(org_id) is not None
     assert store.get_org_by_domain("acmeco.com") == org_id
 
-    welcome = client.get(f"{API}/welcome").json()
+    welcome = client.post(f"{API}/welcome", json={}).json()
     # The whole point: the two lines an engineer runs, without an operator.
     assert welcome["setup_line"].startswith("manthana setup mia_")
     assert "install.sh" in welcome["install_line"]
@@ -256,7 +256,7 @@ def test_invite_link_joins_any_address_as_engineer(monkeypatch) -> None:
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
     org_id = _named_founder_org(client.cookies[COOKIE])
-    client.get(f"{API}/welcome")  # mints the org's shared invite
+    client.post(f"{API}/welcome", json={})  # mints the org's shared invite
     code = next(i.code for i in store.list_invites(org_id) if i.actor is None)
     client.cookies.clear()
 
@@ -286,7 +286,7 @@ def test_existing_member_following_another_orgs_invite_joins_as_engineer(monkeyp
     _sign_in(client, monkeypatch, "sub-2", "boss@betaco.com")
     _create(client, "Beta Co")
     beta = _named_founder_org(client.cookies[COOKIE])
-    client.get(f"{API}/welcome")
+    client.post(f"{API}/welcome", json={})
     code = next(i.code for i in store.list_invites(beta) if i.actor is None)
     uses_before = next(i.uses_left for i in store.list_invites(beta) if i.code == code)
     client.cookies.clear()
@@ -341,7 +341,7 @@ def test_conflict_detail_needs_a_session(monkeypatch) -> None:
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
     org_id = _named_founder_org(client.cookies[COOKIE])
-    client.get(f"{API}/welcome")
+    client.post(f"{API}/welcome", json={})
     code = next(i.code for i in store.list_invites(org_id) if i.actor is None)
     client.cookies.clear()
 
@@ -595,7 +595,7 @@ def test_browser_session_is_short_and_api_token_is_long(monkeypatch) -> None:
     assert resp.status_code == 200
     token = resp.json()["token"]
     assert jwt.decode(token, _SECRET, algorithms=["HS256"])["exp"] > session_exp
-    assert verify_founder_token(_SECRET, token).org_id is not None
+    assert _named_founder_org(token) == _named_founder_org(client.cookies[COOKIE])
 
 
 def test_engineer_cannot_mint_an_api_token(monkeypatch) -> None:

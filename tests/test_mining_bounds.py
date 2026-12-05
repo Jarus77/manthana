@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -198,9 +199,10 @@ def test_console_mine_redirects_to_status_rather_than_blocking() -> None:
     store = _store(recent=4)
     client = TestClient(
         create_app(_config(mine_window_days=90), store, InMemoryObjectStore(), MockProvider("{}")),
-        follow_redirects=False,
+        follow_redirects=False, headers={"Origin": _config().public_url},
     )
-    client.post("/ui/api/wiki/login", json={"token": "adm"})
+    owner = named_founder_token(store, _config().jwt_secret, "o1")
+    client.post("/ui/api/wiki/login", json={"token": owner})
     resp = client.post("/ui/mine", data={"org_id": "o1"})
     assert resp.status_code == 303
     assert resp.headers["location"] == "/ui/mine-status?org_id=o1"
@@ -213,9 +215,10 @@ def test_status_page_states_what_the_run_covered() -> None:
             _config(mine_window_days=90, mine_max_items=3),
             store, InMemoryObjectStore(), MockProvider("{}"),
         ),
-        follow_redirects=False,
+        follow_redirects=False, headers={"Origin": _config().public_url},
     )
-    client.post("/ui/api/wiki/login", json={"token": "adm"})
+    owner = named_founder_token(store, _config().jwt_secret, "o1")
+    client.post("/ui/api/wiki/login", json={"token": owner})
     client.post("/ui/mine", data={"org_id": "o1"})
     page = client.get("/ui/mine-status?org_id=o1")
     assert page.status_code == 200

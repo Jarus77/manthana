@@ -44,9 +44,16 @@ from .founder import run_query, team_topics
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
 from .mining import MineRun, MineRunRegistry, check_quota, run_mining
+from .permissions import console_management
 from .signup import INVITE_DAYS, INVITE_USES, default_team_id
 from .store import ServerStore
-from .ui import ConsoleSession, promote_console_member, scope_org, session_for
+from .ui import (
+    ConsoleSession,
+    console_invites,
+    promote_console_member,
+    scope_org,
+    session_for,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -235,13 +242,14 @@ def mount_console_api(app: FastAPI, config: ServerConfig, store: ServerStore) ->
             "org_id": scoped,
             "invites": [
                 {
-                    **({} if sess.read_only else {"code": inv.code}),
+                    **({"code": inv.code} if sess.user_id else {}),
                     "team_id": inv.team_id,
                     "actor": inv.actor,
                     "uses_left": inv.uses_left,
                     "expires_at": inv.expires_at,
                 }
-                for inv in store.list_invites(scoped)
+                for inv in (console_invites(config, store, manthana_admin, sess, scoped)
+                            if sess.user_id else store.list_invites(scoped))
                 if inv.uses_left > 0
             ],
         }
@@ -562,9 +570,9 @@ def mount_console_write_api(
         """Start a skill-mining run. Returns immediately; the run reports itself on
         ``mine-status``. Mining a real corpus took long enough that the gateway
         returned 504 before the founder saw anything."""
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
+        with console_management(config, store, manthana_admin, body.org_id,
+                                action="mine.start", resource="mine") as (_, org_id, _):
+            pass  # Release the admission transaction before starting in-process work.
         # Pre-check the budget so an exhausted org gets its 429 on THIS click,
         # rather than a silent no-op in the background.
         try:
@@ -633,17 +641,14 @@ def mount_console_write_api(
         travels — only the invite. Bound to one email = single use; blank = an open
         team invite.
         """
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
         bound = body.actor.strip() or None
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(days=INVITE_DAYS)
-        store.create_invite(
-            code, org_id=org_id, team_id=store.onboarding_team(org_id) or default_team_id(org_id),
-            actor=bound,
-            uses=1 if bound else INVITE_USES, expires_at=expires,
-        )
+        with console_management(config, store, manthana_admin, body.org_id,
+                                resource=f"invite.create/{code}") as (db, org_id, _):
+            team_id = store.onboarding_team(org_id, db=db) or default_team_id(org_id)
+            store.create_invite(code, org_id=org_id, team_id=team_id, actor=bound,
+                                uses=1 if bound else INVITE_USES, expires_at=expires, db=db)
         return {
             "org_id": org_id,
             "code": code,
@@ -658,12 +663,9 @@ def mount_console_write_api(
     def revoke_invite(
         body: RevokeBody, manthana_admin: Annotated[str, Cookie()] = ""
     ) -> dict[str, Any]:
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
-        # Scoped twice on purpose: the claimed org is forced to the caller's, and
-        # revoke_invite re-checks the code belongs to it.
-        store.revoke_invite(body.code, org_id=org_id)
+        with console_management(config, store, manthana_admin, body.org_id,
+                                resource=f"invite.revoke/{body.code}") as (db, org_id, _):
+            store.revoke_invite(body.code, org_id=org_id, db=db)
         return {"org_id": org_id, "revoked": body.code}
 
     @app.post(f"{API}/engineer-token")
@@ -675,17 +677,17 @@ def mount_console_write_api(
         Shown once and never stored: it is a signed JWT, so there is nothing to
         store. A founder who assumes they can come back for it would be stuck.
         """
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
         actor = body.actor.strip()
-        if not actor:
-            raise HTTPException(status_code=422, detail="an engineer email is required")
+        with console_management(config, store, manthana_admin, body.org_id,
+                                resource=f"engineer-token/{actor}") as (db, org_id, _):
+            if not actor:
+                raise HTTPException(status_code=422, detail="an engineer email is required")
+            token = issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor,
+                                         generation=store.project_generation(org_id, db=db))
         return {
             "org_id": org_id,
             "actor": actor,
-            "token": issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor,
-                                     generation=store.project_generation(org_id)),
+            "token": token,
             "login_url": f"{config.public_url}/login",
         }
 

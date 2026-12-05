@@ -84,7 +84,7 @@ def _make(response: str = "{}") -> tuple[TestClient, ServerStore, ServerConfig]:
     store = ServerStore.open("sqlite://")
     client = TestClient(
         create_app(config, store, InMemoryObjectStore(), MockProvider(response)),
-        follow_redirects=False,
+        follow_redirects=False, headers={"Origin": config.public_url},
     )
     return client, store, config
 

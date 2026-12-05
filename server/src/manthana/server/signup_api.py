@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated, Any
 
-from fastapi import Cookie, FastAPI, HTTPException, Query, Request
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from manthana.schemas import encode_invite
 from pydantic import BaseModel
@@ -36,10 +36,13 @@ from .auth import (
     PendingSignup,
     UserSessionClaims,
     issue_founder_token,
+    issue_user_session,
     verify_user_session,
 )
 from .config import ServerConfig
 from .directory import foundation_phase
+from .hardening import same_origin
+from .permissions import console_management
 from .signup import (
     BROWSER_COOKIE,
     INVITE_DAYS,
@@ -60,7 +63,7 @@ from .signup import (
     suggested_org_name,
 )
 from .store import ServerStore
-from .tables import OrgRow, ProjectMembershipRow
+from .tables import OrgRow, ProjectMembershipRow, UserRow
 from .ui import COOKIE, session_for
 
 _log = logging.getLogger(__name__)
@@ -259,46 +262,61 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
         }
 
     # ── the page that replaced the hand-written welcome email ─────────────
-    @app.get(f"{API}/welcome")
-    def welcome(manthana_admin: Annotated[str, Cookie()] = "") -> dict[str, Any]:
-        sess = session_for(config, manthana_admin, store)
-        if sess is None:
-            raise HTTPException(status_code=401, detail="not signed in")
-        if sess.is_engineer:
-            # Engineers have no team to set up; this page is the founder's.
-            raise HTTPException(status_code=403, detail="founders only")
-        if sess.org_id is None:
-            raise HTTPException(status_code=400, detail="admin session has no single org")
-
-        sess.require_write()
-        code = live_invite(store, sess.org_id)
+    def welcome_metadata(org_id: str, db: Session) -> dict[str, Any]:
         return {
-            "org_id": sess.org_id,
-            "org_name": _org_name(sess.org_id),
+            "org_id": org_id,
+            "org_name": db.get_one(OrgRow, org_id).name,
             "install_line": INSTALL_LINE,
-            "setup_line": f"manthana setup {encode_invite(config.public_url, code)}",
-            "join_url": f"{config.public_url}/ui/join?code={code}",
             "invite_days": INVITE_DAYS,
             "session_days": config.session_days,
         }
 
+    @app.get(f"{API}/welcome")
+    def welcome(manthana_admin: Annotated[str, Cookie()] = "") -> dict[str, Any]:
+        with store.transaction() as db:
+            sess = session_for(config, manthana_admin, store, db=db, lock_membership=True)
+            if sess is None:
+                raise HTTPException(401, "not signed in")
+            if sess.is_engineer:
+                raise HTTPException(403, "founders only")
+            if sess.org_id is None:
+                raise HTTPException(400, "admin session has no single org")
+            if sess.read_only:
+                raise HTTPException(403, "Named founder sign-in required")
+            return welcome_metadata(sess.org_id, db)
+
+    @app.post(f"{API}/welcome", dependencies=[Depends(same_origin(config))])
+    def welcome_invite(manthana_admin: Annotated[str, Cookie()] = "") -> dict[str, Any]:
+        with console_management(config, store, manthana_admin, None,
+                                resource="welcome.invite") as (db, org_id, _):
+            code = live_invite(store, org_id, db=db)
+            return {
+                **welcome_metadata(org_id, db),
+                "setup_line": f"manthana setup {encode_invite(config.public_url, code)}",
+                "join_url": f"{config.public_url}/ui/join?code={code}",
+            }
+
     @app.post(f"{API}/api-token")
     def api_token(manthana_admin: Annotated[str, Cookie()] = "") -> dict[str, Any]:
-        """Mint the long-lived founder credential, deliberately and on request.
-
-        This is the credential that used to be emailed at onboarding. Separating it
-        from the browser session is the point: a stolen cookie dies in
-        ``session_days``, while this one is created knowingly and can be killed with
-        ``manthana-server revoke-token``.
-        """
-        with store.transaction() as db:
-            sess = session_for(config, manthana_admin, store, db=db)
-            if (sess is None or sess.is_engineer or sess.org_id is None
-                    or (foundation_phase(db) == "active" and sess.user_id is None)):
-                raise HTTPException(status_code=401, detail="founder sign-in required")
-            token = issue_founder_token(config.jwt_secret, org_id=sess.org_id, expires_days=365,
-                                       generation=store.project_generation(sess.org_id, db=db))
-        _log.info("api token minted for org=%s", sess.org_id)
+        """Issue a separately revocable, year-long grant to the current founder."""
+        try:
+            with console_management(config, store, manthana_admin, None,
+                                    resource="signup.api-token") as (db, org_id, principal):
+                generation = store.project_generation(org_id, db=db)
+                if principal.user_id is None:  # Pre-activation founder.
+                    token = issue_founder_token(config.jwt_secret, org_id=org_id,
+                                                expires_days=365, generation=generation)
+                else:
+                    token = issue_user_session(
+                        config.jwt_secret, user_id=principal.user_id, org_id=org_id,
+                        role="founder", expires_days=365, generation=generation,
+                        incarnation=db.get_one(UserRow, principal.user_id).incarnation,
+                    )
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                raise HTTPException(401, "founder sign-in required") from exc
+            raise
+        _log.info("api token minted for org=%s", org_id)
         return {"token": token}
 
 

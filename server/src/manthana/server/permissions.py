@@ -177,6 +177,39 @@ def record_audit(db: Session, p: Principal, *, org_id: str, action: str, resourc
     db.flush()
 
 
+@contextmanager
+def console_management(
+    config: ServerConfig, store: ServerStore, cookie: str, requested_org: str | None, *,
+    resource: str, action: str = "members.manage", audit: bool = True,
+) -> Iterator[tuple[Session, str, Principal]]:
+    """Hold the grant and project locks through the mutation and its audit."""
+    principal = None
+    org_id = ""
+    try:
+        with store.transaction() as db:
+            legacy = foundation_phase(db) == "legacy"
+            principal = resolve_principal(store, config, credential=cookie,
+                                          ingress="console", db=db)
+            org_id = principal.org_id or requested_org or ""
+            # Only the pre-activation console allows its operator to select a project.
+            if not (legacy and principal.kind == "operator" and org_id):
+                require_project(db, principal, org_id, action=action)
+            yield db, org_id, principal
+            if audit and not legacy:
+                record_audit(db, principal, org_id=org_id, action=action,
+                             resource=resource, outcome="allow")
+    except HTTPException as exc:
+        if isinstance(exc, DeniedCredential):
+            principal = exc.principal
+            org_id = principal.org_id or ""
+        if principal is not None and org_id:
+            with store.transaction() as db:
+                if foundation_phase(db) == "active" and can_attribute_denial(db, principal, org_id):
+                    record_audit(db, principal, org_id=org_id, action=action,
+                                 resource=resource, outcome="deny")
+        raise
+
+
 class FounderAccessError(HTTPException):
     """An authorized retrieval must stop if its access transaction fails."""
 

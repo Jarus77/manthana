@@ -241,18 +241,18 @@ def read_pending(config: ServerConfig, cookie: str) -> PendingSignup | None:
         return None
 
 
-def live_invite(store: ServerStore, org_id: str) -> str:
+def live_invite(store: ServerStore, org_id: str, *, db: Session | None = None) -> str:
     """The org's shared open invite, minted on demand. Reused while it is still
     valid so the founder can reload the welcome page and hand out the same line."""
     now = datetime.now(UTC)
-    for inv in store.list_invites(org_id):
+    for inv in store.list_invites(org_id, db=db):
         if inv.actor is None and inv.uses_left > 0 and expires_at(inv) > now:
             return inv.code
     code = secrets.token_urlsafe(8)
-    team_id = store.onboarding_team(org_id) or default_team_id(org_id)
+    team_id = store.onboarding_team(org_id, db=db) or default_team_id(org_id)
     store.create_invite(
         code, org_id=org_id, team_id=team_id, actor=None, uses=INVITE_USES,
-        expires_at=now + timedelta(days=INVITE_DAYS),
+        expires_at=now + timedelta(days=INVITE_DAYS), db=db,
     )
     return code
 

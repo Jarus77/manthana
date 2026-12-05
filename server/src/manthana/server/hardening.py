@@ -22,7 +22,8 @@ import time
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
-from fastapi import FastAPI, Request, Response
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 if TYPE_CHECKING:
@@ -108,6 +109,17 @@ def _redact_access_query(record: logging.LogRecord) -> bool:
     if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
         record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
     return True
+
+
+def same_origin(config: ServerConfig) -> Callable[[Request], None]:
+    public = httpx.URL(config.public_url)
+    origin = f"{public.scheme}://{public.netloc.decode('ascii')}"
+
+    def check(request: Request) -> None:
+        if request.headers.getlist("origin") != [origin]:
+            raise HTTPException(403, "Same-origin request required")
+
+    return check
 
 
 def install_hardening(app: FastAPI, config: ServerConfig) -> None:

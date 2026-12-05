@@ -63,7 +63,7 @@ def _make(**kw):
     store = ServerStore.open("sqlite://")
     client = TestClient(
         create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])),
-        follow_redirects=False,
+        follow_redirects=False, headers={"Origin": config.public_url},
     )
     return client, config, store
 
@@ -305,7 +305,7 @@ def test_both_consoles_share_one_mining_registry() -> None:
     """
     client, _, store = _make(retire_html_console=False)
     _seed(store)
-    client.cookies.set(COOKIE, "adm")
+    _as_founder(client, store, "org-a")
 
     client.post("/ui/mine", data={"org_id": "org-a"})  # the HTML console
 

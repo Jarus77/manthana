@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import BackgroundTasks, Cookie, FastAPI, Form, HTTPException
+from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from manthana.schemas import encode_invite
 from sqlmodel import Session
@@ -43,6 +43,7 @@ from .config import ServerConfig
 from .digest import build_weekly_digest
 from .directory import foundation_phase
 from .founder import run_query, team_topics
+from .hardening import same_origin
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
 from .mining import (
@@ -54,16 +55,10 @@ from .mining import (
     check_quota,
     run_mining,
 )
-from .permissions import (
-    DeniedCredential,
-    Principal,
-    can_attribute_denial,
-    record_audit,
-    require_project,
-    resolve_principal,
-)
+from .permissions import console_management
 from .storage import ObjectStore
 from .store import ServerStore
+from .tables import InviteRow
 
 _log = logging.getLogger(__name__)
 
@@ -230,47 +225,23 @@ def scope_org(sess: ConsoleSession, requested: str) -> str:
 
 def promote_console_member(config: ServerConfig, store: ServerStore, cookie: str,
                            identity_id: str, requested_org: str | None = None) -> str:
-    """Authorize and update the role in one transaction on either console."""
-    principal: Principal | None = None
-    org_id = ""
-    try:
-        with store.transaction() as db:
-            if foundation_phase(db) == "active":
-                principal = resolve_principal(store, config, credential=cookie, ingress="console",
-                                              db=db)
-                org_id = principal.org_id or requested_org or ""
-                require_project(db, principal, org_id, action="members.manage")
-                if requested_org and requested_org != org_id:
-                    raise HTTPException(404, "That member is not in your organization.")
-            else:
-                store.lock_credential(db, cookie)
-                sess = session_for(config, cookie, store, db=db)
-                if sess is None or (sess.is_engineer and requested_org is None):
-                    raise HTTPException(401, "Sign-in required")
-                if sess.is_engineer:
-                    raise HTTPException(403, "Founder sign-in required")
-                org_id = scope_org(sess, requested_org or "")
-                if not org_id:
-                    if requested_org is None:
-                        raise HTTPException(403, "Sign in as a founder to manage members.")
-                    raise HTTPException(400, "org_id is required")
-            if not store.set_identity_role(identity_id.strip(), org_id, "founder", db=db):
-                raise HTTPException(404, "That member is not in your organization.")
-            if principal is not None:
-                record_audit(db, principal, org_id=org_id, action="members.manage",
-                             resource=identity_id, outcome="allow")
-    except HTTPException as exc:
-        if isinstance(exc, DeniedCredential):
-            principal = exc.principal
-            org_id = principal.org_id or ""
-        if principal is not None and org_id:
-            # The domain transaction has rolled back. Don't recreate a purged org's trail.
-            with store.transaction() as audit_db:
-                if can_attribute_denial(audit_db, principal, org_id):
-                    record_audit(audit_db, principal, org_id=org_id, action="members.manage",
-                                 resource=identity_id, outcome="deny")
-        raise
+    with console_management(config, store, cookie, requested_org, resource=identity_id) as (
+        db, org_id, _,
+    ):
+        if ((requested_org and requested_org != org_id)
+                or not store.set_identity_role(identity_id.strip(), org_id, "founder", db=db)):
+            raise HTTPException(404, "That member is not in your organization.")
     return org_id
+
+
+def console_invites(config: ServerConfig, store: ServerStore, cookie: str,
+                    sess: ConsoleSession, org_id: str) -> list[InviteRow]:
+    """Release reusable codes only while the named founder's authority is current."""
+    if not sess.user_id:
+        return []
+    with console_management(config, store, cookie, org_id, resource="invites.list",
+                            audit=False) as (db, scoped, _):
+        return [row.model_copy() for row in store.list_invites(scoped, db=db) if row.uses_left > 0]
 
 
 def _quota_page(exc: QuotaExceededError, back: str = "/ui") -> str:
@@ -311,13 +282,14 @@ def mount_ui(
     def _session(cookie: str) -> ConsoleSession | None:
         return session_for(config, cookie, store)
 
+    browser_post = [Depends(same_origin(config))]
     _scope_org = scope_org
 
     def _founder_session(cookie: str) -> ConsoleSession | Response:
-        """Gate for the OVERSIGHT surfaces (orgs, cost, mining, audit, digests,
-        session browsing). Engineers hold a wiki login, not a management one, so
-        they are sent to the wiki rather than shown a permission error — from
-        their side these pages simply are not part of their product."""
+        """Redirect guests to login and engineers to their wiki.
+
+        Management handlers lock and recheck authority in console_management.
+        """
         sess = _session(cookie)
         if sess is None:
             return RedirectResponse(url="/ui/login", status_code=303)
@@ -336,7 +308,7 @@ def mount_ui(
         """
         return RedirectResponse(url="/login", status_code=303)
 
-    @app.post("/ui/members/promote", response_class=HTMLResponse)
+    @app.post("/ui/members/promote", dependencies=browser_post, response_class=HTMLResponse)
     def promote(
         identity_id: Annotated[str, Form()],
         manthana_admin: Annotated[str, Cookie()] = "",
@@ -371,7 +343,10 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
+        can_manage = not sess.read_only
         if sess.org_id is None:
+            with Session(store.engine) as db:
+                can_manage = foundation_phase(db, read_only=True) == "legacy"
             orgs = store.list_orgs()
         else:  # founder session: their org only — no cross-tenant listing
             org = store.get_org(sess.org_id)
@@ -406,7 +381,7 @@ def mount_ui(
                 f"<a href='/ui/digest?org_id={_e(o.id)}'>Digest</a> · "
                 f"<form method='post' action='/ui/mine'>"
                 f"<input type='hidden' name='org_id' value='{_e(o.id)}'>"
-                "<button>Mine org skills</button></form> · "
+                f"<button{'' if can_manage else ' disabled'}>Mine org skills</button></form> · "
                 f"<a href='/ui/mine-status?org_id={_e(o.id)}'>Mining status</a></td></tr>"
             )
         table = (
@@ -451,7 +426,7 @@ def mount_ui(
         # coding sessions start flowing INTO the wiki. Self-serve, scoped to this
         # founder's own org — the whole point is a startup grows its team without
         # asking the operator for anything.
-        pending = [] if sess.read_only else [inv for inv in _invites_for(orgs) if inv.uses_left > 0]
+        pending = console_invites(config, store, manthana_admin, sess, sess.org_id or "")
         pending_rows = "".join(
             f"<tr><td class='muted'>{_e(inv.org_id)}</td><td>{_e(inv.team_id)}</td>"
             f"<td>{_e(inv.actor or '(open)')}</td><td>{inv.uses_left}</td>"
@@ -490,7 +465,7 @@ def mount_ui(
         # ENGINEER — domain ownership is not authorisation to read the company's
         # costs and audit trail — so this is where a founder deliberately hands
         # someone the full console.
-        if sess.read_only:
+        if not can_manage:
             invites = team_access = ""
         members = ""
         if config.enable_self_serve_signup:
@@ -502,7 +477,7 @@ def mount_ui(
                     "<form method='post' action='/ui/members/promote'>"
                     f"<input type='hidden' name='identity_id' value='{_e(m.id)}'>"
                     "<button class='link'>make founder</button></form>"
-                    if m.role != "founder"
+                    if can_manage and m.role != "founder"
                     else "—"
                 )
                 + "</td></tr>"
@@ -521,13 +496,7 @@ def mount_ui(
             _page("Console", query_form + table + invites + team_access + members + audit)
         )
 
-    def _invites_for(orgs: list) -> list:  # noqa: ANN001 - list[OrgRow]
-        out = []
-        for o in orgs:
-            out.extend(store.list_invites(o.id))
-        return out
-
-    @app.post("/ui/invite", response_class=HTMLResponse)
+    @app.post("/ui/invite", dependencies=browser_post, response_class=HTMLResponse)
     def ui_invite(
         org_id: Annotated[str, Form()],
         actor: Annotated[str, Form()] = "",
@@ -542,15 +511,15 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
-        sess.require_write()
-        org_id = _scope_org(sess, org_id)  # a founder is forced to their own org
         bound_actor = actor.strip() or None
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(days=14)
-        store.create_invite(
-            code, org_id=org_id, team_id="core", actor=bound_actor,
-            uses=1 if bound_actor else 10_000, expires_at=expires,
-        )
+        with console_management(config, store, manthana_admin, org_id,
+                                resource=f"invite.create/{code}") as (db, org_id, _):
+            store.create_invite(
+                code, org_id=org_id, team_id="core", actor=bound_actor,
+                uses=1 if bound_actor else 10_000, expires_at=expires, db=db,
+            )
         line = f"manthana setup {encode_invite(config.public_url, code)}"
         bound = (
             f" for <b>{_e(bound_actor)}</b>" if bound_actor
@@ -569,7 +538,7 @@ def mount_ui(
         )
         return HTMLResponse(_page("Invite", body))
 
-    @app.post("/ui/invite/revoke", response_class=HTMLResponse)
+    @app.post("/ui/invite/revoke", dependencies=browser_post, response_class=HTMLResponse)
     def ui_invite_revoke(
         org_id: Annotated[str, Form()],
         code: Annotated[str, Form()],
@@ -580,12 +549,12 @@ def mount_ui(
             return sess
         # Scope BOTH the claimed org and the store call: a founder can only revoke
         # within their own org, and revoke_invite re-checks the code belongs to it.
-        sess.require_write()
-        org_id = _scope_org(sess, org_id)
-        store.revoke_invite(code, org_id=org_id)
+        with console_management(config, store, manthana_admin, org_id,
+                                resource=f"invite.revoke/{code}") as (db, org_id, _):
+            store.revoke_invite(code, org_id=org_id, db=db)
         return RedirectResponse(url="/ui", status_code=303)
 
-    @app.post("/ui/engineer-token", response_class=HTMLResponse)
+    @app.post("/ui/engineer-token", dependencies=browser_post, response_class=HTMLResponse)
     def ui_engineer_token(
         org_id: Annotated[str, Form()],
         actor: Annotated[str, Form()],
@@ -600,17 +569,22 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
-        sess.require_write()
-        org_id = _scope_org(sess, org_id)
         actor = actor.strip()
-        if not actor:
+        try:
+            with console_management(config, store, manthana_admin, org_id,
+                                    resource=f"engineer-token/{actor}") as (db, org_id, _):
+                if not actor:
+                    raise HTTPException(422, "An engineer email is required.")
+                token = issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor,
+                                             generation=store.project_generation(org_id, db=db))
+        except HTTPException as exc:
+            if exc.status_code != 422:
+                raise
             return HTMLResponse(
-                _page("Team access", "<p class='warn'>An engineer email is required.</p>"
+                _page("Team access", f"<p class='warn'>{_e(exc.detail)}</p>"
                       "<p><a href='/ui'>← console</a></p>"),
                 status_code=422,
             )
-        token = issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor,
-                                     generation=store.project_generation(org_id))
         body = (
             f"<h3>Wiki login for {_e(actor)}</h3>"
             "<p>Send them this token and the link. Sign-in is the token itself — "
@@ -867,7 +841,7 @@ def mount_ui(
         )
         return HTMLResponse(_page("Team topics", body))
 
-    @app.post("/ui/mine")
+    @app.post("/ui/mine", dependencies=browser_post)
     def ui_mine(
         org_id: Annotated[str, Form()],
         background: BackgroundTasks,
@@ -883,8 +857,9 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
-        sess.require_write()
-        org_id = _scope_org(sess, org_id)
+        with console_management(config, store, manthana_admin, org_id,
+                                action="mine.start", resource="mine") as (_, org_id, _):
+            pass  # Release the admission transaction before starting in-process work.
         # Pre-check the budget so an exhausted org still gets its 429 on THIS click
         # rather than a silent no-op in the background.
         try:
