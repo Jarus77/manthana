@@ -68,6 +68,42 @@ The full Python suite takes about a minute and a half.
 
 A lot of the code here is written with AI coding agents (Claude Code and Codex) working from these plans. Hold that code to the same bar as code a person wrote: read it, run it, question it.
 
+## Working alongside other people and agents
+
+Several people work on Manthana, each often with their own AI agent (Claude Code or Codex). The agents can't talk to each other directly, so GitHub is the shared channel. These rules keep two people, or two agents, from doing the same work or breaking each other's branches. If you are an AI agent reading this, follow them exactly.
+
+**Before you start a task**
+
+1. Pull the latest version branch and read the open issues and PRs: `gh issue list --label claimed` and `gh pr list`.
+2. If a task is already `claimed`, pick another one, or comment on the issue to coordinate.
+3. Claim yours. Open an issue titled `<version> task <N>: <task title>` (for example `v0.8 task 14: durable job queue`), or comment on an existing one. Add the labels `claimed` and the version label (`v0.8`, `v0.9`, ...), add `agent` if an agent is doing the work, and assign yourself.
+4. Work on a branch named after the task, such as `feat/v0.8-task-14-job-queue`, created from the version branch.
+
+**While you work**
+
+- One task per branch, one branch per person or agent.
+- If you change something another task depends on (a shared interface, a migration, an API shape), comment on that task's issue straight away.
+- If you're stuck, add `blocked` and say exactly what you're waiting for.
+
+**When you finish**
+
+1. Push, open a PR into the version branch, link the issue (`Closes #N`), and add `needs-review`.
+2. Leave a short handoff comment on the issue: what changed, anything surprising, and what the next task needs to know. Add `handoff` if it matters beyond this task.
+3. Remove `claimed` once the PR is merged.
+
+**Labels**
+
+| Label | Meaning |
+|---|---|
+| `claimed` | Someone is working on it. Check the assignee and linked branch. |
+| `blocked` | Waiting on another task, a decision or a credential. The comment says which. |
+| `needs-review` | Done and pushed. Needs a review before merge. |
+| `handoff` | A note the next person or agent should read. |
+| `agent` | Opened or worked on by an AI coding agent. |
+| `v0.8`, `v0.9`, ... | Which roadmap version it belongs to. |
+
+Check for new comments and claims at the start of every task. The maintainer's own build agent follows the same rules.
+
 ## Rules we don't bend
 
 1. **No real data in the repo.** Fixtures, screenshots, docs and site images use fictional names and projects only. Never capture a screen from a real workspace or a real customer's wiki.
