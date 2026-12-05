@@ -6,6 +6,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from time import monotonic, sleep
 
 import pytest
 from manthana.server import ServerConfig, ServerStore
@@ -48,7 +49,7 @@ def test_receipt_owner_upgrade_preserves_effects_and_fences_old_grants(db_engine
         assert store.delete_org("alpha", db=db)["job_receipts"] == 1
         db.rollback()
     for _ in range(2):
-        assert migrate(db_engine) == "0006_receipt_owners"
+        assert migrate(db_engine, "0006_receipt_owners") == "0006_receipt_owners"
     with store.transaction() as db:
         assert db.execute(text("SELECT job_id, org_id, item_key FROM job_receipts")).one() == (
             "mine", "alpha", "item"
@@ -278,6 +279,38 @@ def test_schedule_due_atomic_and_monotone(head_store):
     assert queue.schedule_due("org", "sweep", 30, {}) is None
     now[0] = 130
     assert queue.schedule_due("org", "sweep", 30, {}) not in [None, *ids]
+
+
+def test_due_tenant_schedule_waits_for_org_before_locking_cursor(head_store):
+    if head_store.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    now = [100]
+    queue = open_queue(head_store.engine, clock=lambda db: now[0])
+    head_store.create_org("org", "Org")
+    first = queue.schedule_due("org", "sweep", 30, {})
+    assert first
+    now[0] += 30
+
+    with ThreadPoolExecutor(1) as pool:
+        with head_store.transaction() as purge:
+            purge.execute(text("SET LOCAL lock_timeout = '2s'"))
+            purge.execute(text("SELECT id FROM org WHERE id='org' FOR UPDATE")).one()
+            scheduled = pool.submit(queue.schedule_due, "org", "sweep", 30, {})
+            waiting = text(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+            deadline = monotonic() + 5
+            while not purge.scalar(waiting):
+                assert not scheduled.done(), "scheduler finished while the org was locked"
+                assert monotonic() < deadline, "scheduler never waited for the org"
+                sleep(0.01)
+
+            # The blocked scheduler must leave the committed cursor free for the purge.
+            assert head_store.delete_org("org", db=purge)["schedule_cursors"] == 1
+            purge.rollback()
+        second = scheduled.result(timeout=5)
+    assert second and second != first
 
 
 def test_enqueue_flushes_parent_org_in_effect_transaction(head_store):

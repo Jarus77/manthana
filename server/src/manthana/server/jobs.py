@@ -74,6 +74,14 @@ def _require_active(db: Session) -> None:
         raise RuntimeError("The durable job queue requires an active foundation")
 
 
+def _lock_job_org(db: Session, org_id: str | None) -> None:
+    # Match delete_org's parent-first lock order before locking a tenant job or cursor.
+    if org_id is not None and db.get_bind().dialect.name == "postgresql":
+        db.exec(
+            select(OrgRow.id).where(OrgRow.id == org_id).with_for_update(read=True, key_share=True)
+        ).first()
+
+
 def _scope(org_id: str | None) -> str:
     return "system" if org_id is None else f"org:{org_id}"
 
@@ -208,12 +216,7 @@ class JobQueue:
 
     def _owned(self, db: Session, lease: JobLease) -> tuple[JobRow, float]:
         _require_active(db)
-        if lease.org_id is not None and db.get_bind().dialect.name == "postgresql":
-            # Match delete_org's parent-first lock order before an effect takes the receipt FK.
-            db.exec(
-                select(OrgRow.id).where(OrgRow.id == lease.org_id)
-                .with_for_update(read=True, key_share=True)
-            ).first()
+        _lock_job_org(db, lease.org_id)
         row = db.exec(
             select(JobRow)
             .where(JobRow.id == lease.id)
@@ -322,6 +325,7 @@ class JobQueue:
                 )
             )
             with session.begin_nested():
+                _lock_job_org(session, org_id)
                 if not _applied(session, stmt):
                     return None
                 return self.enqueue(org_id, kind, f"schedule:{now}", payload, db=session)
