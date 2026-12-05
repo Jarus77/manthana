@@ -22,6 +22,8 @@ Read this first after any context reset.
 
 - 2026-12-05 22:50: MAIN SITE LIVE — https://latentspaces.in (+www) serves 'The Churning' (site/, merged from site-v1). Company page moved unchanged to https://labs.latentspaces.in. Docs unchanged at docs.latentspaces.in. Infra: site-apex merged to infra main; full terraform plan = no changes. Publish site: cd site && npm run build && aws s3 sync dist/ s3://manthana-site-086561632645 --delete && aws cloudfront create-invalidation --distribution-id E1JQ5Z2S48LSLC --paths '/*'.
 
+- 2026-12-05 23:05: Google OAuth staging app published ("In production", External) with branding (home https://latentspaces.in, privacy https://docs.latentspaces.in/reference/privacy/, domain latentspaces.in); client redirect verified. Docs rebrand PUBLISHED to docs.latentspaces.in (backup site-backups/docs-20261205-2304); old marketing paths redirect to latentspaces.in. Lane C (v0.9 thread UI, mock mode) pushed on `v0.9-ui` (df7dabb). v0.10 plan drafted (646c724). TODO: docs-site npm audit (12 vulns in build deps).
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
