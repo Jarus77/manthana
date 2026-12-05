@@ -59,6 +59,7 @@ from .founder import run_query, team_topics, thread
 from .hardening import install_hardening
 from .llm import LLMProvider, make_consolidate_provider, make_enrich_provider, make_provider
 from .metering import MeteredProvider, QuotaExceededError, month_key
+from .migrations.runner import require_head
 from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
 from .overview import overview_provider_for, refresh_org_overviews, run_overview_pass
 from .purge import PurgeSelector, purge
@@ -243,6 +244,7 @@ def create_app(
     object_store: ObjectStore,
     provider: LLMProvider,
 ) -> FastAPI:
+    require_head(store.engine)
     # Founder MCP gateway (spec: manthana-founder-mcp) — OFF by default. When enabled,
     # its streamable-HTTP session manager needs its lifespan run by the parent app, and
     # the token-auth wrapper becomes the tenant boundary. Built before FastAPI() so the

@@ -28,7 +28,7 @@ export MANTHANA_SERVER_K_ANON=1
 
 cd "$ROOT"
 
-if [ ! -f "$DB" ]; then
+seed_preview() {
   echo "seeding $DB …"
   uv run --package manthana-server python - <<'PY'
 import os
@@ -90,7 +90,12 @@ store.upsert_note(KnowledgeNote(
 ))
 print("seeded")
 PY
-fi
+}
+
+fresh=false
+if [ ! -f "$DB" ]; then fresh=true; fi
+uv run --package manthana-server manthana-server migrate
+if "$fresh"; then seed_preview; fi
 
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM

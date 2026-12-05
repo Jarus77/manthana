@@ -32,6 +32,8 @@ from manthana.schemas import (
     Surface,
 )
 from manthana.server import ServerStore
+from manthana.server.db import create_db_engine
+from manthana.server.migrations.runner import migrate
 
 DB_PATH = Path("manthana-demo.db")
 DB_URL = f"sqlite:///./{DB_PATH.name}"
@@ -188,10 +190,16 @@ def _build() -> list[EngineeringCompaction]:
     return comps
 
 
+def open_demo_store() -> ServerStore:
+    engine = create_db_engine(DB_URL)
+    migrate(engine)
+    return ServerStore(engine)
+
+
 def main() -> None:
     if DB_PATH.exists():
         DB_PATH.unlink()  # clean, reproducible slate
-    store = ServerStore.open(DB_URL)
+    store = open_demo_store()
     store.create_org(ORG, "Acme (DEMO)")
     comps = _build()
     for c in comps:

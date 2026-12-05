@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -28,7 +30,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, col, select
 
-from .db import create_db_engine, init_db
+from .db import MEMORY_URLS, create_db_engine
+from .migrations.runner import migrate, require_head
 from .tables import (
     SERVER_TABLES,
     ActionQueueRow,
@@ -162,9 +165,36 @@ class ServerStore:
 
     @classmethod
     def open(cls, db_url: str) -> ServerStore:
-        engine = create_db_engine(db_url)
-        init_db(engine)
-        return cls(engine)
+        memory = db_url in MEMORY_URLS
+        engine = create_db_engine(db_url, existing_only=not memory)
+        try:
+            if memory:
+                migrate(engine)
+            else:
+                require_head(engine)
+            return cls(engine)
+        except Exception:
+            engine.dispose()
+            raise
+
+    @property
+    def engine(self) -> Engine:
+        return self._engine
+
+    @contextmanager
+    def transaction(self) -> Iterator[DBSession]:
+        """Commit the unit of work once, or roll it back on error."""
+        with DBSession(self.engine) as session, session.begin():
+            yield session
+
+    @contextmanager
+    def _write(self, db: DBSession | None) -> Iterator[DBSession]:
+        if db is None:
+            with self.transaction() as session:
+                yield session
+        else:
+            yield db
+            db.flush()
 
     def ping(self) -> bool:
         """Lightweight DB connectivity check for the /readyz probe."""
@@ -176,10 +206,9 @@ class ServerStore:
             return False
 
     # ── tenancy ──────────────────────────────────────────────────────────
-    def create_org(self, org_id: str, name: str) -> None:
-        with DBSession(self._engine) as db:
+    def create_org(self, org_id: str, name: str, *, db: DBSession | None = None) -> None:
+        with self._write(db) as db:
             db.merge(OrgRow(id=org_id, name=name, created_at=_now_iso()))
-            db.commit()
 
     def create_org_if_absent(self, org_id: str, name: str) -> bool:
         """Insert an org, or return False if that id is already taken.
@@ -199,19 +228,20 @@ class ServerStore:
                 return False
             return True
 
-    def create_team(self, team_id: str, org_id: str, name: str) -> None:
-        with DBSession(self._engine) as db:
+    def create_team(
+        self, team_id: str, org_id: str, name: str, *, db: DBSession | None = None
+    ) -> None:
+        with self._write(db) as db:
             db.merge(TeamRow(id=team_id, org_id=org_id, name=name))
-            db.commit()
 
     def upsert_actor(
-        self, actor_id: str, org_id: str, team_id: str, display_name: str | None = None
+        self, actor_id: str, org_id: str, team_id: str, display_name: str | None = None,
+        *, db: DBSession | None = None,
     ) -> None:
-        with DBSession(self._engine) as db:
+        with self._write(db) as db:
             db.merge(
                 ActorRow(id=actor_id, org_id=org_id, team_id=team_id, display_name=display_name)
             )
-            db.commit()
 
     def get_org(self, org_id: str) -> OrgRow | None:
         with DBSession(self._engine) as db:

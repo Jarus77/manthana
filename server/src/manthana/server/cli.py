@@ -22,6 +22,9 @@ from .config import (
     ServerConfig,
     persisted_secrets,
 )
+from .db import create_db_engine
+from .migrations.runner import SchemaMismatch
+from .migrations.runner import migrate as migrate_engine
 from .store import ServerStore
 
 app = typer.Typer(help="Manthana org server.", no_args_is_help=True, add_completion=False)
@@ -42,6 +45,41 @@ def _resolve_config(data: str = "") -> ServerConfig:
     return ServerConfig(jwt_secret=jwt, admin_token=admin, db_url=db_url, object_store="memory")
 
 
+def _migrate_database(config: ServerConfig) -> str:
+    engine = create_db_engine(config.db_url)
+    try:
+        return migrate_engine(engine)
+    finally:
+        engine.dispose()
+
+
+@app.command()
+def migrate(data: str = "") -> None:
+    """Upgrade the configured server database to the packaged revision."""
+    config = _resolve_config(data)
+    try:
+        revision = _migrate_database(config)
+    except SchemaMismatch as exc:
+        typer.echo(f"Migration refused: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    except Exception:
+        typer.echo("Migration failed. Check the database configuration and connectivity.", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"Database revision: {revision}")
+
+
+def _open_server_store(config: ServerConfig) -> ServerStore:
+    try:
+        return ServerStore.open(config.db_url)
+    except Exception:
+        # Driver errors and URLs can contain credentials, even in query parameters.
+        typer.echo(
+            "Cannot open database at the packaged revision. Check the database configuration "
+            "and run manthana-server migrate with the same settings.", err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+
 def _tailscale_public_url(port: int) -> str | None:
     """This machine's tailnet HTTPS URL (from `tailscale status --json`), or None."""
     import json
@@ -59,7 +97,8 @@ def _tailscale_public_url(port: int) -> str | None:
 
 
 def _run_server(
-    *, host: str, port: int, public_url: str, k_anon: int | None, data: str, tailscale: bool
+    *, host: str, port: int, public_url: str, k_anon: int | None, data: str, tailscale: bool,
+    initialize_pilot: bool = False,
 ) -> None:
     """Serve the org server. Secrets from MANTHANA_SERVER_* env if set, else auto-generated +
     persisted (zero-config pilot). ``--tailscale`` fronts loopback with tailnet HTTPS."""
@@ -72,21 +111,34 @@ def _run_server(
     from .llm import make_provider
     from .storage import make_object_store
 
-    if tailscale:
-        if not shutil.which("tailscale"):
-            typer.echo("✗ tailscale not found — install it from https://tailscale.com/download")
-            raise typer.Exit(code=1)
-        subprocess.run(["tailscale", "serve", "--bg", f"http://127.0.0.1:{port}"], check=False)
-        public_url = _tailscale_public_url(port) or public_url
-        host = "127.0.0.1"  # Tailscale fronts loopback with HTTPS
+    if tailscale and not shutil.which("tailscale"):
+        typer.echo("✗ tailscale not found — install it from https://tailscale.com/download")
+        raise typer.Exit(code=1)
 
     config = _resolve_config(data)
     if k_anon is not None:
         config = replace(config, k_anon_floor=k_anon)
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
-    application = create_app(
-        config, ServerStore.open(config.db_url), make_object_store(config), make_provider(config)
-    )
+    pilot_db = data_dir / "manthana-server.db"
+    if (
+        initialize_pilot
+        and not os.environ.get("MANTHANA_SERVER_DB_URL")
+        and config.db_url == f"sqlite:///{pilot_db}"
+    ):
+        # An exclusive create also protects empty, partial, or symlinked pilot files.
+        try:
+            pilot_db.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            _migrate_database(config)
+    store = _open_server_store(config)
+    application = create_app(config, store, make_object_store(config), make_provider(config))
+    if tailscale:
+        subprocess.run(["tailscale", "serve", "--bg", f"http://127.0.0.1:{port}"], check=False)
+        public_url = _tailscale_public_url(port) or public_url
+        host = "127.0.0.1"  # Tailscale fronts loopback with HTTPS
+
     url = public_url.rstrip("/") or f"http://127.0.0.1:{port}"
     loopback = host in {"127.0.0.1", "localhost", "::1"}
     typer.echo(f"Manthana server (SQLite + in-memory unless env-set) → binding {host}:{port}")
@@ -116,9 +168,8 @@ def serve(
         False, "--tailscale", help="expose over Tailscale (automatic HTTPS)"
     ),
 ) -> None:
-    """Run the org server (zero-config for a pilot: auto-generates + persists secrets when the
-    MANTHANA_SERVER_* env vars aren't set; honours them in production). --tailscale exposes it on
-    your tailnet with automatic HTTPS. SQLite + in-memory by default — no Docker/Postgres."""
+    """Serve a migrated database. Use quickstart to initialize a new local pilot.
+    --tailscale exposes the server on your tailnet with automatic HTTPS."""
     _run_server(
         host=host, port=port, public_url=public_url,
         k_anon=(k_anon if k_anon >= 1 else None), data=data, tailscale=tailscale,
@@ -216,9 +267,10 @@ def quickstart(
         False, "--tailscale", help="expose over Tailscale (automatic HTTPS)"
     ),
 ) -> None:
-    """Alias for `serve` (zero-infra pilot: auto-secrets, SQLite + in-memory)."""
+    """Run a local pilot, migrating its SQLite database on first creation."""
     _run_server(
-        host=host, port=port, public_url=public_url, k_anon=k_anon, data=data, tailscale=tailscale
+        host=host, port=port, public_url=public_url, k_anon=k_anon, data=data, tailscale=tailscale,
+        initialize_pilot=True,
     )
 
 
@@ -725,9 +777,9 @@ def doctor(data: str = "") -> None:
     except Exception as exc:  # noqa: BLE001 - surface a bad config as a failed check, not a crash
         typer.echo(f"  ✗ config invalid: {exc}")
         raise typer.Exit(code=1) from exc
-    check(True, "secrets configured", f"db={config.db_url}")
+    check(True, "secrets configured")
 
-    store = ServerStore.open(config.db_url)
+    store = _open_server_store(config)
     check(store.ping(), "database reachable")
     try:
         make_object_store(config)

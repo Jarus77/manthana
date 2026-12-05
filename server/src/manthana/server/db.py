@@ -9,16 +9,15 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel
+from sqlalchemy.util import asbool
 
-from .tables import SERVER_TABLES
-
-_MEMORY_URLS = {"sqlite://", "sqlite:///:memory:"}
+MEMORY_URLS = {"sqlite://", "sqlite:///:memory:"}
 
 
 def _sqlite_fk(dbapi_conn: Any, _record: Any) -> None:
@@ -27,13 +26,31 @@ def _sqlite_fk(dbapi_conn: Any, _record: Any) -> None:
     cur.close()
 
 
-def create_db_engine(db_url: str) -> Engine:
-    if db_url in _MEMORY_URLS:
+def _existing_sqlite_file(
+    _dialect: Any, _record: Any, args: list[Any], options: dict[str, Any]
+) -> None:
+    # The dialect has already separated driver options from the actual filename.
+    filename = args[0]
+    if filename and filename != ":memory:":
+        args[0] = Path(filename).absolute().as_uri() + "?mode=rw"
+        options["uri"] = True
+
+
+def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
+    if db_url in MEMORY_URLS:
         engine = create_engine(
             "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
         )
     elif db_url.startswith("sqlite"):
-        engine = create_engine(db_url, connect_args={"check_same_thread": False})
+        url = make_url(db_url)
+        native_uri = asbool(url.query.get("uri", "false")) and (
+            url.database or ""
+        ).startswith("file:")
+        if existing_only and native_uri and url.query.get("mode") in (None, "rwc"):
+            url = url.update_query_dict({"mode": "rw"})
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        if existing_only and not native_uri:
+            event.listen(engine, "do_connect", _existing_sqlite_file)
     else:
         engine = create_engine(db_url)
     if db_url.startswith("sqlite"):
@@ -41,12 +58,4 @@ def create_db_engine(db_url: str) -> Engine:
     return engine
 
 
-def init_db(engine: Engine) -> None:
-    """Create the server tables (idempotent)."""
-    SQLModel.metadata.create_all(
-        engine,
-        tables=[table.__table__ for table in SERVER_TABLES],  # type: ignore[attr-defined]
-    )
-
-
-__all__ = ["create_db_engine", "init_db"]
+__all__ = ["MEMORY_URLS", "create_db_engine"]

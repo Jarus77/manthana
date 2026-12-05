@@ -350,4 +350,5 @@ def test_server_doctor_healthy_on_pilot(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.delenv("MANTHANA_SERVER_JWT_SECRET", raising=False)
     monkeypatch.delenv("MANTHANA_SERVER_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("MANTHANA_SERVER_DB_URL", raising=False)
-    scli.doctor(str(tmp_path))  # zero-config pilot → all critical checks pass (does not raise)
+    scli.migrate(str(tmp_path))
+    scli.doctor(str(tmp_path))  # migrated pilot → all critical checks pass (does not raise)

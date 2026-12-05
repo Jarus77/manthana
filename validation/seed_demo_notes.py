@@ -32,7 +32,7 @@ from manthana.server import ServerConfig, ServerStore
 from manthana.server.consolidate import consolidate_org
 from manthana.server.llm import LLMProvider, MockProvider, make_consolidate_provider
 from manthana.server.metering import MeteredProvider
-from seed_demo_org import DB_URL, NOW, ORG  # type: ignore[import-not-found]
+from seed_demo_org import DB_URL, NOW, ORG, open_demo_store  # type: ignore[import-not-found]
 
 # One scripted adjudication per project: the durable knowledge a founder would
 # actually want on a project page — a decision with its rationale, a gotcha, and
@@ -211,7 +211,7 @@ def _provider(live: bool, config: ServerConfig, store: ServerStore) -> LLMProvid
 
 def main() -> None:
     live = "--live" in sys.argv
-    store = ServerStore.open(DB_URL)
+    store = open_demo_store()
     if store.get_org(ORG) is None:
         raise SystemExit(
             f"org {ORG!r} not found in {DB_URL} — run validation/seed_demo_org.py first"

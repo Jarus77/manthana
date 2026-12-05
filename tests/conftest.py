@@ -18,6 +18,8 @@ from uuid import uuid4
 
 import pytest
 from manthana.server.db import create_db_engine
+from manthana.server.migrations.runner import migrate
+from manthana.server.store import ServerStore
 from sqlalchemy import JSON, URL, Engine, bindparam, create_engine, make_url, text
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -60,6 +62,12 @@ def db_engine(
             yield engine
         finally:
             engine.dispose()
+
+
+@pytest.fixture
+def head_store(db_engine: Engine) -> ServerStore:
+    migrate(db_engine)
+    return ServerStore(db_engine)
 
 
 @pytest.fixture
