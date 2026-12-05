@@ -1,6 +1,25 @@
 # Manthana
 
-**Your team's AI coding sessions, turned into a wiki they'll actually read.**
+**Your team already solved it. Manthana knows where.**
+
+Website: **[latentspaces.in](https://latentspaces.in)** · Docs: **[docs.latentspaces.in](https://docs.latentspaces.in)** · Hosted pilot: **[api.latentspaces.in](https://api.latentspaces.in)** · Contributing: **[CONTRIBUTING.md](CONTRIBUTING.md)**
+
+## Where the project is
+
+**Live today (v0.7.9):** a team wiki written from your engineers' Claude Code and Codex sessions, with answers that cite the session behind them.
+
+**Being built:** an open-source AI coworker for teams. People work with it in shared Slack and web threads. It answers with sources, using only what the person asking is allowed to see, and when someone corrects it, the correction becomes a reviewed wiki edit the whole team benefits from.
+
+| Version | What it adds | Status |
+|---|---|---|
+| v0.8 | Accounts and sign-in, permissions and audit, background worker, rooms and threads, staging | In progress (`v0.8-foundation`) |
+| v0.9 | `@Manthana` in Slack, live threads on the web, daily digests | Planned; web UI started (`v0.9-ui`) |
+| v0.10 | Corrections become reviewed wiki edits; Talk and History tabs, follow, notifications | Planned |
+| v0.11–v1.0 | Agent that runs code, connectors, bots and rooms, schedules, Teams/desktop/mobile, SDKs, enterprise | Roadmap |
+
+Full roadmap: [`docs/superpowers/roadmap.md`](docs/superpowers/roadmap.md). Design: [`docs/superpowers/specs/`](docs/superpowers/specs/). Task plans: [`docs/superpowers/plans/`](docs/superpowers/plans/).
+
+## How it works today
 
 Manthana captures the sessions your engineers are already having with Claude Code
 and Codex, distills each finished one into a typed, cited digest, and grows a
@@ -111,9 +130,17 @@ skills/       manthana-skills      (Apache-2.0)  skill miner (shared by agent + 
 agent/        manthana             (Apache-2.0)  local agent + `manthana` CLI
 server/       manthana-server      (AGPL-3.0)    org server + founder console
 web/          Next.js wiki client  (Apache-2.0)  the browser UI engineers read
+site/         marketing site       (Apache-2.0)  latentspaces.in (static Astro)
+docs-site/    documentation site   (Apache-2.0)  docs.latentspaces.in (Astro Starlight, built from docs/)
 deploy/       Caddyfile + k8s manifests
-docs/         user documentation   ·  spec/  internal design log  ·  tests/  cross-package tests
+docs/         user documentation
+  superpowers/  roadmap, approved design, version plans, build progress
+  research/     reference product inventory, current architecture, OSS building blocks
+  brand/        brand book, bot character, design tokens
+spec/         internal design log   ·  tests/  cross-package tests
 ```
+
+AWS infrastructure (Terraform) lives in a separate private repository, `Jarus77/manthana-infra`.
 
 All Python packages share the PEP 420 namespace `manthana` but are separately
 distributable, so the AGPL (server) / Apache (everything the engineer runs) split
@@ -121,7 +148,7 @@ is real.
 
 ## Development
 
-Requires [`uv`](https://docs.astral.sh/uv/) (Python 3.11+) and Node 22 for `web/`.
+Requires [`uv`](https://docs.astral.sh/uv/) (Python 3.11+), Node 22 (22.23+ for `site/` and `docs-site/`), and optionally PostgreSQL for the database half of the tests (`MANTHANA_TEST_POSTGRES_URL`, see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ```bash
 uv sync --all-packages                                     # install all members editable
@@ -135,6 +162,10 @@ test suite unable to import them — the failure looks like broken code and is n
 
 To see a change in a browser, `./scripts/preview_wiki.sh` starts the server and
 the client against a seeded throwaway database and prints the URL.
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: pick a task from a version plan, branch from the version branch (currently `v0.8-foundation`), write the test first, keep the gate green, and never commit real data or secrets.
 
 ## Licensing
 
