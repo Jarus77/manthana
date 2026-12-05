@@ -487,6 +487,7 @@ def apply_verdicts(
             plan.upserts.append(note)
             plan.new_notes += 1
             titles[note.title.casefold()] = note
+            handled.add(note.id)  # This compaction already supplies the new note's evidence.
     return plan
 
 

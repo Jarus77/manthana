@@ -229,6 +229,23 @@ def test_consolidate_org_creates_notes_and_marks_done() -> None:
     assert store.list_unconsolidated("o1") == []  # done-row written
 
 
+def test_duplicate_new_titles_in_one_response_are_consolidated(head_store: ServerStore) -> None:
+    head_store.create_org("o1", "Org")
+    head_store.ingest_compaction(_comp("c1"), org_id="o1", team_id="t1")
+    response = json.dumps({"new_notes": [
+        {"kind": "decision", "title": "Pin torch", "body": "2.5 breaks the eval."},
+        {"kind": "decision", "title": "PIN TORCH", "body": "Repeated suggestion."},
+    ]})
+    stats = consolidate_org(
+        head_store, ScriptedProvider([response]), _config(),
+        org_id="o1", limit=1, embedder=HashingEmbedder(), now=_NOW,
+    )
+    note, = head_store.query_notes("o1")
+    assert (note.title, note.body, note.evidence) == ("Pin torch", "2.5 breaks the eval.", ["c1"])
+    assert (stats.consolidated, stats.new_notes, stats.supported) == (1, 1, 0)
+    assert head_store.consolidation_meta("o1")["c1"].state == "done"
+
+
 def test_malformed_json_records_failure_writes_nothing() -> None:
     store = _store(_comp("c1"))
     stats = consolidate_org(

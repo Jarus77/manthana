@@ -160,7 +160,12 @@ def test_overview_discards_obsolete_model_output(wiki, change):
                 store.delete_compactions("o1", ["source-1"])
             return super().complete(prompt)
 
-    assert _run(store, DelayedOverview(_GOOD)).written == 0
+    provider = DelayedOverview(_GOOD)
+    stats = _run(store, provider)
+    assert len(provider.calls) == 1
+    assert stats.failed == 0 and stats.written == 0
+    if change == "purge":
+        assert store.get_compaction("source-1", "o1") is None
     notes = store.query_notes("o1", kind="project_overview")
     assert [n.author for n in notes] == (["uid-123"] if change == "teach" else [])
 
