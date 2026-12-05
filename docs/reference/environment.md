@@ -110,7 +110,7 @@ See [Privacy & security model](privacy.md).
 | `MANTHANA_SERVER_ENABLE_FOUNDER_MCP` | `0` | Mounts the founder MCP gateway. Off by default until verified against a live MCP client. |
 | `MANTHANA_SERVER_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,testserver` | Comma-separated `Host` allowlist for the MCP endpoint's DNS-rebinding check. Must include your public domain. `*` disables the check. |
 
-### Self-serve signup (Google sign-in)
+### Self-serve signup
 
 Only meaningful on a hosted deployment. With `MANTHANA_SERVER_ENABLE_SIGNUP` off (the
 default) none of these routes are mounted at all, the login page shows no Google button,
@@ -118,12 +118,21 @@ and onboarding stays operator-driven via `onboard-org`.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MANTHANA_SERVER_ENABLE_SIGNUP` | `0` | Mounts `/ui/signup`, `/ui/join`, and the Google OAuth routes, so founders can create their own org without the operator. Requires the two below, or the server refuses to boot. |
+| `MANTHANA_SERVER_ENABLE_SIGNUP` | `0` | Mounts `/ui/signup`, `/ui/join`, and the configured provider routes. Supply the client ID and secret for at least one provider. |
 | `MANTHANA_SERVER_GOOGLE_CLIENT_ID` | — | OAuth client id from the Google Cloud console. |
 | `MANTHANA_SERVER_GOOGLE_CLIENT_SECRET` | — | OAuth client secret. Keep it in a secret store, not in `.env` on a shared host. |
-| `MANTHANA_SERVER_SESSION_DAYS` | `30` | Lifetime of a browser session minted by signing in with Google. Short on purpose — re-authenticating is one click, so a stolen cookie should not last a year. Long-lived API tokens are generated separately from the console. |
+| `MANTHANA_SERVER_SLACK_CLIENT_ID`, `MANTHANA_SERVER_SLACK_CLIENT_SECRET` | — | OpenID Connect credentials for Sign in with Slack after foundation activation. |
+| `MANTHANA_SERVER_SMTP_HOST`, `MANTHANA_SERVER_SMTP_PORT` | —, `465` | Implicit-TLS SMTP relay for mailbox verification codes. |
+| `MANTHANA_SERVER_SMTP_FROM` | — | Sender address authorized by the relay. |
+| `MANTHANA_SERVER_SMTP_USERNAME`, `MANTHANA_SERVER_SMTP_PASSWORD` | — | Relay credentials when authentication is required. |
+| `MANTHANA_SERVER_SESSION_DAYS` | `30` | Lifetime of a browser session minted by a sign-in provider. Short on purpose — re-authenticating is one click, so a stolen cookie should not last a year. Long-lived API tokens are generated separately from the console. |
 
-The OAuth client's **Authorized redirect URI** must be exactly
+Configure the relay to let users with older mailbox proofs redeem email-bound invites
+or join a verified work domain. The one-use code lasts ten minutes and works in the
+browser that started sign-in. A project founder can confirm an existing domain claim
+by signing in to that project with a matching Google Workspace hosted domain.
+
+The Google OAuth client's **Authorized redirect URI** must be exactly
 `<MANTHANA_SERVER_PUBLIC_URL>/ui/auth/google/callback`. This is the one place
 `PUBLIC_URL` stops being cosmetic: Google compares it character for character, so a
 trailing slash or an `http://` where you deploy `https://` makes every sign-in fail.

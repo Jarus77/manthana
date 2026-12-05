@@ -50,6 +50,8 @@ RATE_LIMITS: dict[tuple[str, str], int] = {
     # pointing at a dead route removes the protection in total silence.
     ("POST", "/ui/api/signup/create"): 5,
     ("POST", "/ui/api/signup/join"): 5,
+    ("POST", "/ui/api/signup/mailbox"): 5,
+    ("POST", "/ui/api/signup/verify"): 10,
     ("POST", "/ui/api/signup/api-token"): 10,
     ("POST", "/v1/founder/query"): 30,
     ("POST", "/v1/founder/thread"): 30,

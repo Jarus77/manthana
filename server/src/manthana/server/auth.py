@@ -64,11 +64,12 @@ class ActiveSession:
 @dataclass(frozen=True)
 class UserSessionClaims(ActiveSession):
     expires_at: int
+    session_id: str
 
 
 def issue_user_session(
     secret: str, *, user_id: str, org_id: str, role: str, expires_days: int,
-    expires_at: int | None = None,
+    expires_at: int | None = None, session_id: str | None = None,
 ) -> str:
     if not user_id or not org_id or role not in ("founder", "engineer"):
         raise ValueError("Invalid project membership")
@@ -76,21 +77,24 @@ def issue_user_session(
     return jwt.encode({
         "scope": "user", "sub": user_id, "uid": user_id, "org": org_id, "role": role,
         "exp": deadline if expires_at is None else min(deadline, expires_at),
-        "jti": secrets.token_urlsafe(24),
+        "jti": secrets.token_urlsafe(24), "sid": session_id or secrets.token_urlsafe(24),
     }, secret, algorithm=ALGORITHM)
 
 
 def verify_user_session(secret: str, token: str) -> UserSessionClaims:
     try:
         claims = jwt.decode(token, secret, algorithms=[ALGORITHM], options={
-            "require": ["exp", "uid", "org", "role", "jti", "scope", "sub"],
+            "require": ["exp", "uid", "org", "role", "jti", "sid", "scope", "sub"],
         })
     except jwt.PyJWTError:
         raise AuthError("Invalid user session") from None
+    sid = claims["sid"]
     if (claims["scope"] != "user" or claims["role"] not in ("founder", "engineer")
+            or not isinstance(sid, str) or not sid or not sid.isascii()
             or claims["uid"] != claims["sub"] or not isinstance(claims["org"], str)):
         raise AuthError("Invalid user session")
-    return UserSessionClaims(claims["uid"], claims["org"], claims["role"], claims["exp"])
+    return UserSessionClaims(claims["uid"], claims["org"], claims["role"],
+                             claims["exp"], sid)
 
 
 def issue_team_token(

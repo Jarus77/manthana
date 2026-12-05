@@ -21,6 +21,7 @@ import { ApiError, signupFetcher, signupPost } from '@/lib/api'
 
 type Pending = {
   email: string
+  can_verify_mailbox?: boolean
   display_name: string | null
   suggested_org_name: string
   join_org_id: string | null
@@ -28,12 +29,12 @@ type Pending = {
 }
 
 export default function ChoosePage() {
-  const { data, error, isLoading } = useSWR<Pending, ApiError>('/pending', signupFetcher, {
+  const { data, error, isLoading, mutate } = useSWR<Pending, ApiError>('/pending', signupFetcher, {
     revalidateOnFocus: false,
     shouldRetryOnError: false,
   })
   const [orgName, setOrgName] = useState<string | null>(null)
-  const [busy, setBusy] = useState<'create' | 'join' | null>(null)
+  const [busy, setBusy] = useState<'create' | 'join' | 'mailbox' | null>(null)
   const [failure, setFailure] = useState('')
 
   // The pending cookie is short-lived by design; expiring mid-decision is
@@ -48,19 +49,21 @@ export default function ChoosePage() {
     return null
   }
 
-  async function submit(kind: 'create' | 'join') {
+  async function submit(kind: 'create' | 'join' | 'mailbox') {
     setBusy(kind)
     setFailure('')
     try {
-      const body =
-        kind === 'create'
-          ? { org_name: orgName ?? data?.suggested_org_name ?? '' }
-          : { org_id: data?.join_org_id ?? '' }
+      const body = {
+        create: { org_name: orgName ?? data?.suggested_org_name ?? '' },
+        join: { org_id: data?.join_org_id ?? '' },
+        mailbox: {},
+      }[kind]
       const result = await signupPost<{ next: string }>(`/${kind}`, body)
       // A full navigation, not router.push: the session cookie was just set and
       // every cached SWR key was fetched as a signed-out user.
       window.location.href = result.next
     } catch (err) {
+      if (kind === 'join') void mutate()
       setFailure(err instanceof ApiError ? err.message : 'Something went wrong.')
       setBusy(null)
     }
@@ -81,6 +84,17 @@ export default function ChoosePage() {
       </p>
 
       {failure && <div className="error-box">{failure}</div>}
+
+      {data.can_verify_mailbox && (
+        <>
+          <h2 className="first">Join an existing organization</h2>
+          <p>Verify {data.email} to check for an organization using your work domain.</p>
+          <button type="button" className="button" disabled={busy !== null}
+            onClick={() => submit('mailbox')}>
+            {busy === 'mailbox' ? 'Sending…' : 'Email me a verification code'}
+          </button>
+        </>
+      )}
 
       {data.join_org_id && (
         <>

@@ -19,6 +19,7 @@ const ERRORS: Record<string, string> = {
   state: 'This sign-in could not be verified. Please try again.',
   expired: 'This sign-in expired. Please try again.',
   unverified: 'That Google account has no verified email address.',
+  mailbox: 'Email verification is unavailable. Please contact the server operator or try again later.',
   invite: 'That invitation has expired or been used up.',
 }
 

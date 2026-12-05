@@ -23,6 +23,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import jwt
 from manthana.schemas import BaseCompaction, CompactionAdapter, KnowledgeNote, NoteStatus
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, text
@@ -582,9 +583,13 @@ class ServerStore:
         if phase == "legacy" and db.connection().dialect.name == "postgresql":
             db.execute(text("LOCK TABLE identity IN ROW EXCLUSIVE MODE"))
 
-    def get_org_by_domain(self, domain: str, *, db: DBSession | None = None) -> str | None:
+    def get_org_by_domain(
+        self, domain: str, *, verified_only: bool = False, db: DBSession | None = None,
+    ) -> str | None:
         with nullcontext(db) if db is not None else DBSession(self.engine) as session:
             stmt = select(OrgDomainRow.org_id).where(OrgDomainRow.domain == domain.strip().lower())
+            if verified_only:
+                stmt = stmt.where(col(OrgDomainRow.verified).is_(True))
             if db is not None:
                 self._lock_legacy_identity_for_join(db, foundation_phase(db))
                 parent = stmt.join(OrgRow, col(OrgRow.id) == col(OrgDomainRow.org_id))
@@ -596,18 +601,21 @@ class ServerStore:
                 stmt = stmt.where(OrgDomainRow.org_id == owner).with_for_update(read=True)
             return session.exec(stmt).first()
 
-    def claim_domain(self, domain: str, org_id: str, *, db: DBSession | None = None) -> str:
+    def claim_domain(
+        self, domain: str, org_id: str, *, verified: bool = False, db: DBSession | None = None,
+    ) -> str:
         """The first org to claim a work domain keeps it."""
         key = domain.strip().lower()
         with self._write(db) as session:
             if foundation_phase(session) == "active":
                 self._require_directory_org(session, org_id)
             insert = text(
-                "INSERT INTO org_domain (domain,org_id,created_at) VALUES (:key,:org,:now) "
+                "INSERT INTO org_domain (domain,org_id,created_at,verified) "
+                "VALUES (:key,:org,:now,:verified) "
                 "ON CONFLICT (domain) DO NOTHING"
             )
             owner_query = select(OrgDomainRow.org_id).where(OrgDomainRow.domain == key)
-            params = {"key": key, "org": org_id, "now": _now_iso()}
+            params = {"key": key, "org": org_id, "now": _now_iso(), "verified": verified}
             # Retry if a purge releases the competing claim between the insert and the read.
             while True:
                 result = session.connection().execute(insert, params)
@@ -697,6 +705,20 @@ class ServerStore:
         a working credential."""
         return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
 
+    @classmethod
+    def _revocation_key(cls, token: str) -> str:
+        # This selects a blocklist key only. Authentication always verifies the JWT.
+        # Direct store callers hold the same authority as the revocation endpoint.
+        try:
+            payload = jwt.decode(token.strip(), options={"verify_signature": False})
+        except (jwt.PyJWTError, RecursionError):
+            payload = {}
+        sid = payload.get("sid")
+        if payload.get("scope") == "user" and isinstance(sid, str) and sid.isascii() and sid:
+            # Distinct from the digest of any UTF-8 credential.
+            return hashlib.sha256(b"\xffuser-session:" + sid.encode("ascii")).hexdigest()
+        return cls.token_fingerprint(token)
+
     def revoke_token(
         self,
         token: str,
@@ -707,11 +729,11 @@ class ServerStore:
         org_id: str | None = None,
         scope: str | None = None,
         expires_at: str | None = None,
+        exact_only: bool = False,
     ) -> str:
-        """Blocklist one token by its hash. Idempotent (merge on the hash). Returns
-        the fingerprint. Provenance fields are audit-only best-effort — the caller
-        decodes them when the token still parses, but revocation works regardless."""
-        fp = self.token_fingerprint(token)
+        """Blocklist a named session or an individual credential. For unverified
+        input from the admin API, revoke only the exact supplied bytes."""
+        fp = self.token_fingerprint(token) if exact_only else self._revocation_key(token)
         with DBSession(self._engine) as db:
             db.merge(
                 RevokedTokenRow(
@@ -729,10 +751,11 @@ class ServerStore:
         return fp
 
     def is_token_revoked(self, token: str, *, db: DBSession | None = None) -> bool:
-        """True if this exact token has been revoked. Checked on every auth path,
-        so it must stay a single indexed primary-key lookup."""
+        """Check the named session or the exact legacy credential."""
         with nullcontext(db) if db is not None else DBSession(self.engine) as db:
-            return db.get(RevokedTokenRow, self.token_fingerprint(token)) is not None
+            keys = {self._revocation_key(token), self.token_fingerprint(token)}
+            return db.exec(select(RevokedTokenRow.token_hash)
+                           .where(col(RevokedTokenRow.token_hash).in_(keys))).first() is not None
 
     def list_revoked_tokens(self, *, limit: int = 200) -> list[RevokedTokenRow]:
         with DBSession(self._engine) as db:

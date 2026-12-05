@@ -1394,7 +1394,7 @@ def _create_app(
             expires = None
         fp = store.revoke_token(
             token, reason=body.reason, revoked_by="admin",
-            actor=actor, org_id=org, scope=scope, expires_at=expires,
+            actor=actor, org_id=org, scope=scope, expires_at=expires, exact_only=scope is None,
         )
         return {"revoked": True, "fingerprint": fp, "scope": scope, "org_id": org}
 

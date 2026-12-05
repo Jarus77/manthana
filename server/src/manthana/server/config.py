@@ -124,6 +124,12 @@ class ServerConfig:
     google_client_secret: str = ""
     slack_client_id: str = ""
     slack_client_secret: str = ""
+    # Implicit TLS SMTP relay for one-use signup codes.
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_from: str = ""
+    smtp_username: str = ""
+    smtp_password: str = ""
     # Lifetime of a browser session minted by provider sign-in. Short on
     # purpose: re-authenticating is one click, so a stolen cookie should not be
     # usable for a year the way the long-lived founder token is. Founders who
@@ -392,6 +398,11 @@ class ServerConfig:
             ),
             slack_client_id=env("MANTHANA_SERVER_SLACK_CLIENT_ID", cls.slack_client_id),
             slack_client_secret=env("MANTHANA_SERVER_SLACK_CLIENT_SECRET", cls.slack_client_secret),
+            smtp_host=env("MANTHANA_SERVER_SMTP_HOST", ""),
+            smtp_port=int(env("MANTHANA_SERVER_SMTP_PORT", "465")),
+            smtp_from=env("MANTHANA_SERVER_SMTP_FROM", ""),
+            smtp_username=env("MANTHANA_SERVER_SMTP_USERNAME", ""),
+            smtp_password=env("MANTHANA_SERVER_SMTP_PASSWORD", ""),
             session_days=int(env("MANTHANA_SERVER_SESSION_DAYS", str(cls.session_days))),
             enable_enrichment=(
                 env("MANTHANA_SERVER_ENABLE_ENRICHMENT", "") in ("1", "true", "yes")

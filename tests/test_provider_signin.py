@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from time import time
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -156,14 +157,14 @@ def test_stale_or_unproven_mailbox_has_no_address_grants(
 ):
     client, _ = browser(head_store, monkeypatch, hosted_domain=hd, slack_verified_at=verified_at)
     head_store.create_org("one", "One")
-    head_store.claim_domain("example.org", "one")
+    head_store.claim_domain("example.org", "one", verified=True)
     invitation(head_store, "one", actor="u@example.org")
 
     assert login(client, "U", "u@example.org", provider=provider) == "/signup/choose"
     assert client.get(f"{API}/pending").json()["join_org_id"] is None
     assert client.post(f"{API}/join", json={"org_id": "one"}).status_code == 400
     assert login(client, "U", "u@example.org", provider=provider, invite="one") == (
-        "/signup?error=invite"
+        "/signup?error=mailbox"
     )
     assert head_store.get_invite("one").uses_left == 1
     assert not head_store.list_identities("one")
@@ -177,7 +178,7 @@ def test_slack_mailbox_proof_can_expire_in_the_chooser(head_store, monkeypatch):
     verified_at = int(time())
     client, _ = browser(head_store, monkeypatch, slack_verified_at=verified_at)
     head_store.create_org("one", "One")
-    head_store.claim_domain("example.org", "one")
+    head_store.claim_domain("example.org", "one", verified=True)
 
     assert login(client, "U", "u@example.org") == "/signup/choose"
     assert client.get(f"{API}/pending").json()["join_org_id"] == "one"
@@ -267,7 +268,7 @@ def test_failure_after_membership_write_is_atomic(head_store, monkeypatch, opera
     client, _ = browser(head_store, monkeypatch, slack_verified_at=int(time()))
     if operation != "create":
         head_store.create_org("one", "One")
-        head_store.claim_domain("example.org", "one")
+        head_store.claim_domain("example.org", "one", verified=True)
         invitation(head_store, "one")
     before = head_store.org_footprint("one")
     if operation != "invite":
@@ -310,6 +311,7 @@ def test_selection_rotates_without_extending_provider_session(head_store, monkey
     assert client.post(f"{PROJECTS}/one/select", json={}).status_code == 200
     rotated = claims(client)
     assert rotated["exp"] == original["exp"] and rotated["jti"] != original["jti"]
+    assert rotated["sid"] == original["sid"]
 
 
 @pytest.mark.parametrize("operation", ["create", "join"])
@@ -320,7 +322,7 @@ def test_v079_pending_work_address_refreshes_google_proof(legacy_db, monkeypatch
     store = ServerStore(legacy_db)
     client, _ = browser(store, monkeypatch)
     if operation == "join":
-        store.claim_domain("example.org", "legacy-org")
+        store.claim_domain("example.org", "legacy-org", verified=True)
     # Exact payload issued by v0.7.9, independent of the current issuer.
     old_cookie = jwt.encode({
         "sub": "google:new", "email": "new@example.org", "name": "New User",
@@ -354,3 +356,139 @@ def test_v079_pending_work_address_refreshes_google_proof(legacy_db, monkeypatch
     identity = store.get_identity("google:new")
     assert identity and identity.org_id == expected
     assert identity.role == ("founder" if operation == "create" else "engineer")
+
+
+def test_public_mailboxes_cannot_share_a_project(head_store, monkeypatch):
+    client, _ = browser(head_store, monkeypatch, slack_verified_at=int(time()))
+    assert login(client, "A", "alice@tuta.io") == "/signup/choose"
+    assert client.post(f"{API}/create", json={"org_name": "Private"}).status_code == 200
+    assert head_store.get_org_by_domain("tuta.io") is None
+    # A claim from an earlier replica carries no evidence of domain ownership.
+    with head_store.engine.begin() as db:
+        db.execute(text("INSERT INTO org_domain (domain, org_id, created_at) "
+                        "VALUES ('tuta.io', 'private', '2026-01-01')"))
+    client.cookies.clear()
+    assert login(client, "B", "bob@tuta.io") == "/signup/choose"
+    assert client.get(f"{API}/pending").json()["join_org_id"] is None
+    assert client.post(f"{API}/join", json={"org_id": "private"}).status_code == 400
+    assert client.get("/ui/api/wiki/home").status_code == 401
+    assert len(head_store.list_identities("private")) == 1
+
+
+def test_old_slack_mailbox_completes_bound_invite_once(head_store, monkeypatch):
+    client, config = browser(head_store, monkeypatch, slack_verified_at=int(time()) - 55 * 86400)
+    config.smtp_host, config.smtp_from = "mail.example.org", "signup@example.org"
+    smtp = MagicMock()
+    monkeypatch.setattr(signin.smtplib, "SMTP_SSL", smtp)
+    head_store.create_org("one", "One")
+    invitation(head_store, "one", actor="bob@example.org")
+    assert login(client, "B", "bob@example.org", invite="one") == "/signup/verify"
+    delivery = smtp.return_value.__enter__.return_value.send_message.call_args
+    assert delivery.kwargs["to_addrs"] == ["bob@example.org"]
+    message, = delivery.args
+    code = message.get_content().splitlines()[-1]
+    assert code and code not in str(client.cookies)
+    assert COOKIE not in client.cookies
+    assert head_store.get_invite("one").uses_left == 1
+    assert not head_store.list_identities("one")
+    proof = dict(client.cookies)
+    verify = f"{API}/verify"
+    fresh_browser = TestClient(client.app)
+    fresh_browser.cookies.update(proof)
+    fresh_browser.cookies.set("manthana_signup_browser", "different-browser")
+    assert fresh_browser.post(verify, json={"code": code}).status_code == 401
+    assert client.post(verify, json={"code": "wrong"}).status_code == 401
+    assert head_store.get_invite("one").uses_left == 1
+    expired_at = time() + 601
+    with monkeypatch.context() as patch:
+        patch.setattr(signin.time, "time", lambda: expired_at)
+        assert client.post(verify, json={"code": code}).status_code == 401
+    assert head_store.get_invite("one").uses_left == 1
+    assert client.post(verify, json={"code": code}).json() == {"next": "/ui/home"}
+    assert claims(client)["role"] == "engineer"
+    assert head_store.get_invite("one").uses_left == 0
+    client.cookies.clear()
+    client.cookies.update(proof)
+    assert client.post(verify, json={"code": code}).status_code == 401
+
+
+@pytest.mark.parametrize("revoked_index", [0, 1])
+def test_revoking_named_session_invalidates_all_selections(head_store, monkeypatch, revoked_index):
+    client, _ = browser(head_store, monkeypatch)
+    assert login(client, "U", "user@example.org") == "/signup/choose"
+    assert client.post(f"{API}/create", json={"org_name": "One"}).status_code == 200
+    head_store.create_org("two", "Two")
+    invitation(head_store, "two")
+    assert login(client, "U", "user@example.org", invite="two") == "/ui/home"
+    assert claims(client)["org"] == "two"
+    original = client.cookies[COOKIE]
+    assert client.post(f"{PROJECTS}/one/select", json={}).status_code == 200
+    assert claims(client)["org"] == "one"
+    tokens = [original, client.cookies[COOKIE]]
+    assert tokens[0] != tokens[1]
+    client.cookies.clear()
+    assert login(client, "U", "user@example.org") == "/ui"
+    independent_session = client.cookies[COOKIE]
+    assert client.post("/v1/admin/revoke-token", headers={"X-Admin-Token": "admin"},
+                       json={"token": tokens[revoked_index]}).status_code == 200
+    assert not head_store.is_token_revoked(independent_session)
+    assert client.get(PROJECTS).status_code == 200
+    for token in tokens:
+        assert head_store.is_token_revoked(token)
+        client.cookies.clear()
+        client.cookies.set(COOKIE, token)
+        assert client.get(PROJECTS).status_code == 401
+        assert client.get("/ui/api/wiki/home").status_code == 401
+        assert client.post(f"{PROJECTS}/one/select", json={}).status_code == 401
+
+
+def test_legacy_signup_log_omits_email(legacy_db, monkeypatch, caplog):
+    migrate(legacy_db)
+    client, _ = browser(ServerStore(legacy_db), monkeypatch)
+    email = "private-founder@gmail.com"
+    token = issue_pending_signup(SECRET, identity_id="google:new", email=email)
+    client.cookies.set(PENDING_COOKIE, token)
+    with caplog.at_level("INFO", logger="manthana.server.signup"):
+        assert client.post(f"{API}/create", json={"org_name": "Team"}).status_code == 200
+    assert "self-serve org created" in caplog.text
+    assert email not in caplog.text
+
+
+def test_domain_claim_upgrade_requires_founders_managed_domain(legacy_db, monkeypatch):
+    migrate(legacy_db, "0004_auth_state")
+    with legacy_db.begin() as db:
+        db.execute(text("INSERT INTO org_domain VALUES ('example.org','legacy-org','2026-01-01')"))
+    migrate(legacy_db)
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    activate_foundation(store)
+    # A different Workspace member cannot ratify a historical first-writer claim.
+    client, _ = browser(store, monkeypatch, hosted_domain="example.org")
+    assert login(client, "new", "new@example.org", provider="google") == "/signup/choose"
+    assert client.get(f"{API}/pending").json()["join_org_id"] is None
+    assert client.post(f"{API}/join", json={"org_id": "legacy-org"}).status_code == 400
+
+    assert login(client, "legacy-founder", "founder@example.org", provider="google") == "/ui"
+    client.cookies.clear()
+    assert login(client, "new", "new@example.org", provider="google") == "/signup/choose"
+    assert client.get(f"{API}/pending").json()["join_org_id"] == "legacy-org"
+    assert client.post(f"{API}/join", json={"org_id": "legacy-org"}).status_code == 200
+
+
+def test_mailbox_code_unlocks_verified_work_domain(head_store, monkeypatch):
+    client, config = browser(head_store, monkeypatch, slack_verified_at=1)
+    config.smtp_host, config.smtp_from = "mail.example.org", "signup@example.org"
+    codes = []
+    monkeypatch.setattr(signin, "send_mailbox_code", lambda _, email, code: codes.append(code))
+    head_store.create_org("one", "One")
+    head_store.claim_domain("example.org", "one", verified=True)
+    assert login(client, "B", "bob@example.org") == "/signup/choose"
+    pending = client.get(f"{API}/pending").json()
+    assert pending["can_verify_mailbox"] and pending["join_org_id"] is None
+    assert client.post(f"{API}/mailbox", json={}).json() == {"next": "/signup/verify"}
+    assert client.post(f"{API}/join", json={"org_id": "one"}).status_code == 400
+    assert client.post(f"{API}/verify", json={"code": codes[0]}).json() == {
+        "next": "/signup/choose"}
+    assert client.get(f"{API}/pending").json()["join_org_id"] == "one"
+    assert client.post(f"{API}/join", json={"org_id": "one"}).status_code == 200
+    assert claims(client)["role"] == "engineer"

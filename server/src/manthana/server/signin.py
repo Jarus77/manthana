@@ -8,9 +8,14 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import smtplib
+import ssl
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from email.errors import MessageError
+from email.headerregistry import Address
+from email.message import EmailMessage
 from typing import Any
 from uuid import uuid4
 
@@ -67,9 +72,13 @@ class VerifiedIdentity:
     name: str | None
     hosted_domain: str | None = None
     slack_email_verified_at: int | None = None
+    mailbox_checked_at: int | None = None
 
     @property
     def mailbox_verified(self) -> bool:
+        if (self.mailbox_checked_at is not None
+                and 0 <= time.time() - self.mailbox_checked_at <= _MAILBOX_PROOF_SECONDS):
+            return True
         if self.key.provider == "google":
             return google_controls_mailbox(self.email, self.hosted_domain)
         verified_at = self.slack_email_verified_at
@@ -340,10 +349,15 @@ def read_pending(
                 or record.binding != binding):
             raise AuthError("Invalid or spent sign-in proof")
         details = record.details
+    return _stored_profile(details)
+
+
+def _stored_profile(details: dict[str, Any]) -> VerifiedIdentity:
     return VerifiedIdentity(
         IdentityKey(**details["key"]), details["email"], details["name"],
         hosted_domain=details.get("hosted_domain"),
         slack_email_verified_at=details.get("slack_email_verified_at"),
+        mailbox_checked_at=details.get("mailbox_checked_at"),
     )
 
 
@@ -356,6 +370,65 @@ def consume_pending(
 @dataclass(frozen=True)
 class PendingSignup:
     profile: VerifiedIdentity
+
+
+@dataclass(frozen=True)
+class VerifyInviteMailbox:
+    org_id: str
+
+
+@dataclass(frozen=True)
+class MailboxChallenge:
+    token: str
+    code: str
+
+
+def issue_mailbox_challenge(
+    db: Session, config: ServerConfig, profile: VerifiedIdentity, browser: str, *,
+    invite: str | None = None, org_id: str | None = None, pending: str | None = None,
+) -> MailboxChallenge:
+    code = secrets.token_urlsafe(16)
+    token = _issue(db, config, "signup_mailbox", _MAILBOX_PROOF_SECONDS,
+                   _binding(_required_text(browser), code),
+                   {"profile": asdict(profile), "invite": invite, "pending": pending},
+                   org_id=org_id)
+    return MailboxChallenge(token, code)
+
+
+def consume_mailbox_challenge(
+    db: Session, config: ServerConfig, token: str, browser: str, code: str,
+) -> tuple[VerifiedIdentity, str | None]:
+    details = _consume(db, config, "signup_mailbox", token, _binding(browser, code))
+    if pending := details["pending"]:
+        consume_pending(db, config, pending, browser)
+    profile = replace(_stored_profile(details["profile"]), mailbox_checked_at=int(time.time()))
+    return profile, details["invite"]
+
+
+class MailDeliveryError(Exception):
+    pass
+
+
+def send_mailbox_code(config: ServerConfig, email: str, code: str) -> None:
+    if not config.smtp_host or not config.smtp_from:
+        raise MailDeliveryError("Mailbox delivery unavailable")
+    message = EmailMessage()
+    try:
+        recipient = Address(addr_spec=email)
+        if not recipient.username or not recipient.domain or recipient.addr_spec != email:
+            raise ValueError("Expected one mailbox address")
+        message["To"] = recipient
+        message["From"] = Address(addr_spec=config.smtp_from)
+        message["Subject"] = "Verify your email for Manthana"
+        message.set_content(f"Enter this code in your sign-in browser within 10 minutes:\n{code}")
+        with smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=10,
+                              context=ssl.create_default_context()) as relay:
+            if config.smtp_username:
+                relay.login(config.smtp_username, config.smtp_password)
+            relay.send_message(message, to_addrs=[recipient.addr_spec])
+    except (OSError, ValueError, MessageError):
+        # SMTP errors can contain the recipient address.
+        raise MailDeliveryError("Mailbox delivery unavailable") from None
 
 
 def project_choices(db: Session, user_id: str) -> list[dict[str, str]]:
@@ -403,18 +476,20 @@ def grant_pending(db: Session, profile: VerifiedIdentity, org_id: str, role: str
 def finish_signin(
     db: Session, profile: VerifiedIdentity, *, invite: str | None,
     selection: ActiveSession | None = None,
-) -> PendingSignup | ActiveSession:
+) -> PendingSignup | ActiveSession | VerifyInviteMailbox:
     _active(db)
     if invite:
         # Purge locks the parent org before its users. Hold the invite until commit.
         row = ServerStore.locked_invite(db, invite, for_join=True)
         if row is None:
             raise AuthError("Invalid invitation")
-        if row.actor is not None and (
-            not profile.mailbox_verified
-            or row.actor.strip().lower() != profile.email.strip().lower()
-        ):
-            raise AuthError("Invalid invitation")
+        if row.actor is not None:
+            if row.actor.strip().lower() != profile.email.strip().lower():
+                raise AuthError("Invalid invitation")
+            if not profile.mailbox_verified:
+                if not ServerStore.invite_available(row, datetime.now(UTC)):
+                    raise AuthError("Invalid invitation")
+                return VerifyInviteMailbox(row.org_id)
         user = _profile_user(db, profile, create=True)
         assert user is not None
         member = db.get(ProjectMembershipRow, (row.org_id, user.id), with_for_update=True)

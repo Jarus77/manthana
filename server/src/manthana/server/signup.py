@@ -19,7 +19,8 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
-from sqlmodel import Session
+from sqlalchemy import update
+from sqlmodel import Session, col
 
 from . import signin
 from .auth import (
@@ -39,6 +40,7 @@ from .auth import (
 from .config import ServerConfig
 from .directory import foundation_phase
 from .store import ServerStore
+from .tables import OrgDomainRow
 from .ui import COOKIE
 
 _log = logging.getLogger(__name__)
@@ -51,6 +53,7 @@ STATE_COOKIE = "manthana_oauth_state"
 #: token too, so nothing here is client-forgeable.
 BROWSER_COOKIE = "manthana_signup_browser"
 PENDING_COOKIE = "manthana_signup_pending"
+MAILBOX_COOKIE = "manthana_signup_mailbox"
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -204,6 +207,17 @@ def set_session_cookie(config: ServerConfig, resp: Response, token: str) -> Resp
     return resp
 
 
+def signup_proof_cookies(
+    config: ServerConfig, response: Response, browser: str, token: str, *, mailbox: bool = False,
+) -> Response:
+    response.delete_cookie(COOKIE, path="/ui")
+    key = MAILBOX_COOKIE if mailbox else PENDING_COOKIE
+    for name, value in ((key, token), (BROWSER_COOKIE, browser)):
+        response.set_cookie(name, value, httponly=True, samesite="lax", path="/ui",
+                            secure=config.cookie_secure, max_age=600 if mailbox else 1800)
+    return response
+
+
 def landing_path(role: str) -> str:
     """Where a RETURNING member goes. Founders get the console, not the welcome
     page: that page is onboarding, right exactly once. It stays reachable from the
@@ -247,17 +261,37 @@ def suggested_org_name(email: str) -> str:
     return email.partition("@")[0].replace(".", " ").title()
 
 
-def _work_domain(profile: PendingSignup | signin.VerifiedIdentity) -> str | None:
+def _managed_domain(profile: PendingSignup | signin.VerifiedIdentity) -> str | None:
     domain = profile.email.strip().lower().rpartition("@")[2]
-    return domain if profile.mailbox_verified and not is_public_domain(domain) else None
+    if isinstance(profile, signin.VerifiedIdentity) and profile.key.provider != "google":
+        return None
+    if (isinstance(profile.hosted_domain, str) and profile.hosted_domain.lower() == domain
+            and profile.mailbox_verified and not is_public_domain(domain)):
+        return domain
+    return None
+
+
+def confirm_founder_domain(
+    db: Session, profile: PendingSignup | signin.VerifiedIdentity, org_id: str,
+) -> None:
+    """Recheck an existing claim when its founder supplies Workspace domain evidence."""
+    if domain := _managed_domain(profile):
+        db.execute(update(OrgDomainRow).where(
+            col(OrgDomainRow.domain) == domain, col(OrgDomainRow.org_id) == org_id,
+            col(OrgDomainRow.verified).is_(False),
+        ).values(verified=True))
 
 
 def domain_org_for(
     store: ServerStore, profile: PendingSignup | signin.VerifiedIdentity, *,
     db: Session | None = None,
 ) -> str | None:
-    domain = _work_domain(profile)
-    return store.get_org_by_domain(domain, db=db) if domain else None
+    if not profile.mailbox_verified:
+        return None
+    domain = profile.email.strip().lower().rpartition("@")[2]
+    if not domain or is_public_domain(domain):
+        return None
+    return store.get_org_by_domain(domain, verified_only=True, db=db)
 
 
 def create_project(
@@ -267,8 +301,8 @@ def create_project(
     org_id = claim_org_id(store, slugify(name), name, db=db)
     if org_id is not None:
         store.create_team(default_team_id(org_id), org_id, "core", db=db)
-        if domain := _work_domain(profile):
-            store.claim_domain(domain, org_id, db=db)
+        if domain := _managed_domain(profile):
+            store.claim_domain(domain, org_id, verified=True, db=db)
     return org_id
 
 
@@ -286,7 +320,7 @@ def provision_org(
         store.upsert_identity(
             pending.identity_id, email=email, org_id=org_id, role="founder", display_name=who, db=db
         )
-    _log.info("self-serve org created: org=%s by=%s", org_id, email)
+    _log.info("self-serve org created: org=%s", org_id)
     return org_id
 
 
@@ -343,11 +377,12 @@ def redeem_invite_join(
 
 def named_cookie(
     config: ServerConfig, response: Response, session: ActiveSession, *,
-    expires_at: int | None = None,
+    expires_at: int | None = None, session_id: str | None = None,
 ) -> Response:
     return set_session_cookie(config, response, issue_user_session(
         config.jwt_secret, user_id=session.user_id, org_id=session.org_id,
         role=session.role, expires_days=config.session_days, expires_at=expires_at,
+        session_id=session_id,
     ))
 
 
@@ -389,6 +424,10 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
         store.lock_legacy_signup(db)
         known = store.refresh_identity(identity_id, email=email, display_name=display_name, db=db)
         if known is not None:
+            if known.role == "founder":
+                confirm_founder_domain(db, PendingSignup(identity_id, email,
+                                                         hosted_domain=profile.get("hd")),
+                                      known.org_id)
             token = session_token(
                 config, org_id=known.org_id, role=known.role, actor=email
             )
@@ -525,15 +564,24 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                         except AuthError:
                             pass
                     result = signin.finish_signin(db, profile, invite=invite, selection=selection)
-                    if isinstance(result, ActiveSession):
+                    challenge = None
+                    if isinstance(result, signin.VerifyInviteMailbox):
+                        challenge = signin.issue_mailbox_challenge(
+                            db, config, profile, browser, invite=invite, org_id=result.org_id,
+                        )
+                        resp = signup_proof_cookies(config, _to("/signup/verify"), browser,
+                                                   challenge.token, mailbox=True)
+                    elif isinstance(result, ActiveSession):
+                        if result.role == "founder":
+                            confirm_founder_domain(db, profile, result.org_id)
                         resp = named_cookie(config, _to(landing_path(result.role)), result)
                     else:
                         pending = signin.issue_pending(db, config, result.profile, browser)
-                        resp = _to(CLIENT_CHOOSE)
-                        resp.delete_cookie(COOKIE, path="/ui")
-                        for key, value in ((PENDING_COOKIE, pending), (BROWSER_COOKIE, browser)):
-                            resp.set_cookie(key, value, httponly=True, samesite="lax", path="/ui",
-                                            secure=config.cookie_secure, max_age=1800)
+                        resp = signup_proof_cookies(config, _to(CLIENT_CHOOSE), browser, pending)
+                if challenge is not None:
+                    signin.send_mailbox_code(config, profile.email, challenge.code)
+            except signin.MailDeliveryError:
+                return _fail("mailbox")
             except AuthError:
                 return _fail("invite" if invite else "expired")
             resp.delete_cookie(STATE_COOKIE, path="/ui")

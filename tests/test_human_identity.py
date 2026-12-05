@@ -136,7 +136,7 @@ def test_signup_rolls_back_on_identity_failure(head_store, operation, monkeypatc
     pending = PendingSignup("google:a", "a@example.org", hosted_domain="example.org")
     if operation != "create":
         store.create_org("one", "One")
-        store.claim_domain("example.org", "one")
+        store.claim_domain("example.org", "one", verified=True)
         store.create_invite(
             "single", org_id="one", team_id="team", expires_at=datetime(2099, 1, 1, tzinfo=UTC)
         )
@@ -240,7 +240,7 @@ def test_domain_proof_holds_tenant_through_join(legacy_db, phase):
     store = ServerStore(legacy_db)
     if phase == "active":
         activate_foundation(store)
-    store.claim_domain("example.org", "legacy-org")
+    store.claim_domain("example.org", "legacy-org", verified=True)
     profile = PendingSignup("google:a", "a@example.org", hosted_domain="example.org")
     with store.transaction() as joining:
         assert domain_org_for(store, profile, db=joining) == "legacy-org"

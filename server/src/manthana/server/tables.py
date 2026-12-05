@@ -506,18 +506,16 @@ class AuthStateRow(SQLModel, table=True):
 
 
 class OrgDomainRow(SQLModel, table=True):
-    """Maps a verified WORK email domain to the org that claimed it first, so the
+    """Maps a work email domain to the org that claimed it first, so the
     second person from ``@acme.com`` is offered "join Acme" instead of silently
     creating a second, parallel org for the same company.
 
-    Only non-public domains are ever written here — a row for ``gmail.com`` would
-    mean every personal signup joins one enormous shared org. Personal-email users
-    always create their own org and join others through an invite link instead.
-
-    New TABLE so ``create_all`` upgrades existing DBs without a migration.
+    Historical rows and claims written by old replicas default to unverified.
+    Domain joins also require current proof of the applicant's mailbox.
     """
 
     __tablename__ = "org_domain"  # type: ignore[assignment]
+    verified: bool = Field(default=False, sa_column_kwargs={"server_default": text("false")})
     domain: str = Field(primary_key=True)  # lowercased, no "@"
     org_id: str = Field(index=True)
     created_at: str

@@ -334,7 +334,7 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
         additions = {"foundation_state", "project_team", "project_actor", "directory_journal"}
         if revisions[0] != "0002_directory":
             additions.update({"users", "linked_identities", "project_memberships"})
-        if revisions[0] == "0004_auth_state":
+        if revisions[0] not in {"0002_directory", "0003_users"}:
             additions.add("auth_state")
         if tables != expected.keys() | _METADATA | additions:
             raise SchemaMismatch(f"Unexpected table set at {revisions[0]}")

@@ -43,6 +43,7 @@ from .directory import foundation_phase
 from .signup import (
     BROWSER_COOKIE,
     INVITE_DAYS,
+    MAILBOX_COOKIE,
     PENDING_COOKIE,
     create_project,
     domain_org_for,
@@ -55,6 +56,7 @@ from .signup import (
     read_pending,
     session_token,
     set_session_cookie,
+    signup_proof_cookies,
     suggested_org_name,
 )
 from .store import ServerStore
@@ -71,6 +73,10 @@ INSTALL_LINE = (
     "curl -LsSf https://github.com/Jarus77/manthana/releases/latest/download/"
     "install.sh | sh"
 )
+
+
+class VerifyMailboxBody(BaseModel):
+    code: str
 
 
 class CreateOrgBody(BaseModel):
@@ -126,10 +132,53 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
             name = p.display_name if isinstance(p, PendingSignup) else p.name
             return {
                 "email": p.email,
+                "can_verify_mailbox": bool(isinstance(p, signin.VerifiedIdentity)
+                                           and not p.mailbox_verified
+                                           and config.smtp_host and config.smtp_from),
                 "display_name": name or None,
                 "suggested_org_name": suggested_org_name(p.email),
                 "join_org_id": existing, "join_org_name": org.name if org else None,
             }
+
+    @app.post(f"{API}/mailbox")
+    def request_mailbox_code(request: Request) -> Response:
+        browser = request.cookies.get(BROWSER_COOKIE, "")
+        with store.transaction() as db:
+            profile = pending_profile(db, request, consume=False)
+            if not isinstance(profile, signin.VerifiedIdentity):
+                raise HTTPException(400, "Sign in again")
+            challenge = signin.issue_mailbox_challenge(
+                db, config, profile, browser, pending=request.cookies[PENDING_COOKIE],
+            )
+        try:
+            signin.send_mailbox_code(config, profile.email, challenge.code)
+        except signin.MailDeliveryError:
+            raise HTTPException(503, "Email delivery unavailable. Please try again.") from None
+        return signup_proof_cookies(config, JSONResponse({"next": "/signup/verify"}), browser,
+                                    challenge.token, mailbox=True)
+
+    @app.post(f"{API}/verify")
+    def verify_mailbox(request: Request, body: VerifyMailboxBody) -> Response:
+        browser = request.cookies.get(BROWSER_COOKIE, "")
+        try:
+            with store.transaction() as db:
+                profile, invite = signin.consume_mailbox_challenge(
+                    db, config, request.cookies.get(MAILBOX_COOKIE, ""), browser, body.code.strip(),
+                )
+                if invite:
+                    session = signin.finish_signin(db, profile, invite=invite)
+                    if not isinstance(session, ActiveSession):
+                        raise AuthError("Invalid invitation")
+                    resp = named_cookie(config, JSONResponse({"next": landing_path(session.role)}),
+                                        session)
+                else:
+                    token = signin.issue_pending(db, config, profile, browser)
+                    resp = signup_proof_cookies(config, JSONResponse({"next": "/signup/choose"}),
+                                                browser, token)
+                resp.delete_cookie(MAILBOX_COOKIE, path="/ui")
+                return resp
+        except AuthError:
+            raise HTTPException(401, "Check your code or sign in again for a new one.") from None
 
     def place(request: Request, body: CreateOrgBody | JoinOrgBody) -> Response:
         with store.transaction() as db:
@@ -274,7 +323,7 @@ def mount_project_api(app: FastAPI, config: ServerConfig, store: ServerStore) ->
                 raise HTTPException(403, "Project membership required")
             resp = JSONResponse({"org_id": org_id, "role": member.role})
             return named_cookie(config, resp, ActiveSession(claims.user_id, org_id, member.role),
-                                expires_at=claims.expires_at)
+                                expires_at=claims.expires_at, session_id=claims.session_id)
 
 
 __all__ = ["mount_signup_api", "mount_project_api", "API", "INSTALL_LINE"]
