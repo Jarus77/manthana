@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from auth_helpers import named_member_token
 from fastapi.testclient import TestClient
 from manthana.schemas import (
     EngineeringCompaction,
@@ -505,10 +506,20 @@ def test_note_detail_resolves_evidence_to_real_sessions() -> None:
 
 
 # ── teaching verbs ───────────────────────────────────────────────────────
-def test_engineer_edit_creates_a_human_version_attributed_to_them() -> None:
+def test_legacy_engineer_cannot_edit_after_activation() -> None:
     client, store, config = _make()
     _seed(store)
     _login(client, _engineer(config))
+    response = client.post(f"{API}/notes/kn-1/edit", json={"title": "Updated", "body": "Edited"})
+    assert response.status_code == 403
+    live = store.query_notes("o1")
+    assert [(note.id, note.version, note.source) for note in live] == [("kn-1", 1, NoteSource.ai)]
+
+
+def test_engineer_edit_creates_a_human_version_attributed_to_them() -> None:
+    client, store, config = _make()
+    _seed(store)
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     resp = client.post(
         f"{API}/notes/kn-1/edit", json={"title": "Pin torch 2.4.1", "body": "2.5 still breaks."}
     )
@@ -522,7 +533,7 @@ def test_engineer_edit_creates_a_human_version_attributed_to_them() -> None:
 def test_confirm_vouches_without_creating_a_version() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     note = client.post(f"{API}/notes/kn-1/confirm", json={}).json()["note"]
     assert note["confirmed_by"] == ENG
     assert note["id"] == "kn-1"  # same note, new standing
@@ -532,7 +543,7 @@ def test_confirm_vouches_without_creating_a_version() -> None:
 def test_create_adds_knowledge_that_never_came_from_a_session() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     resp = client.post(
         f"{API}/notes",
         json={"kind": "gotcha", "title": "Staging shares prod redis", "body": "Flush carefully.",
@@ -548,7 +559,7 @@ def test_create_adds_knowledge_that_never_came_from_a_session() -> None:
 def test_revert_restores_earlier_text_as_a_new_version() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     edited = client.post(
         f"{API}/notes/kn-1/edit", json={"title": "Wrong", "body": "Bad edit."}
     ).json()["note"]
@@ -563,7 +574,7 @@ def test_revert_restores_earlier_text_as_a_new_version() -> None:
 def test_writes_validate_their_input() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     assert client.post(
         f"{API}/notes", json={"kind": "nonsense", "title": "t", "body": "b"}
     ).status_code == 422
@@ -580,7 +591,7 @@ def test_form_encoded_writes_are_refused_as_csrf_shaped() -> None:
     # content type closes the remaining simple-request shape.
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     resp = client.post(f"{API}/notes/kn-1/confirm", data={"org_id": "o1"})
     assert resp.status_code == 415
     note = store.get_note("kn-1", "o1")

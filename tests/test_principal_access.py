@@ -126,6 +126,32 @@ def test_invalid_ambiguous_expired_and_revoked_credentials(head_store):
     assert session_for(replace(CONFIG, admin_token=shared), shared, store) is None
 
 
+@pytest.mark.parametrize("requested_org", ["one", "two"])
+def test_revoked_founder_promotion_audits_only_verified_project(head_store, requested_org):
+    store = head_store
+    store.create_org("one", "One")
+    store.create_org("two", "Two")
+    token = named(store, "founder")
+    store.revoke_token(token)
+    target = "google:target"
+    store.upsert_identity(target, org_id="one", role="engineer", email="target@one.test")
+
+    foreign_signature = issue_founder_token("another-secret" * 3, org_id="two")
+    for credential in (foreign_signature, token):
+        with pytest.raises(HTTPException) as denied:
+            promote_console_member(CONFIG, store, credential, target, requested_org=requested_org)
+        assert denied.value.status_code == 401
+
+    member = store.get_identity(target, org_id="one")
+    assert member and member.role == "engineer"
+    with store.transaction() as db:
+        row = db.execute(text(
+            "SELECT org_id, user_id, kind, ingress, action, outcome, grant_ref FROM project_audit"
+        )).one()
+    assert tuple(row) == ("one", "human", "named", "console", "members.manage", "deny",
+                          store.token_fingerprint(token))
+
+
 def test_member_write_authorization_holds_membership_through_commit(head_store):
     head_store.create_org("one", "One")
     p = resolve(head_store, named(head_store, "founder"))
@@ -195,8 +221,13 @@ def test_legacy_upgrade_defers_authority_until_activation(legacy_db):
         with pytest.raises(HTTPException) as hidden:
             require_project(db, p, "legacy-org", action="thread.write")
         assert hidden.value.status_code == 404
-    # Legacy promotion remains compatible, with no foundation-only writes.
-    promote_console_member(CONFIG, store, shared, "google:legacy-founder")
+    target = "google:legacy-engineer"
+    store.upsert_identity(target, org_id="legacy-org", role="engineer", email="eng@example.org")
+    before = store.get_identity(target, org_id="legacy-org")
+    assert before and before.role == "engineer"
+    promote_console_member(CONFIG, store, shared, target)
+    after = store.get_identity(target, org_id="legacy-org")
+    assert after and after.role == "founder"
     with store.transaction() as db:
         assert not db.execute(text("SELECT id FROM project_audit")).all()
     activate_foundation(store)

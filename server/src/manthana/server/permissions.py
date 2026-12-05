@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
@@ -41,6 +41,14 @@ class Principal:
     _incarnation: str | None = field(default=None, repr=False)
 
 
+class RevokedCredential(HTTPException):
+    """Carry the signed identity across rollback for the denial audit."""
+
+    def __init__(self, principal: Principal):
+        super().__init__(401, "Credential revoked")
+        self.principal = principal
+
+
 def resolve_principal(
     store: ServerStore, config: ServerConfig, *, credential: str, ingress: str,
     db: Session | None = None,
@@ -48,33 +56,35 @@ def resolve_principal(
     """Authenticate one raw credential and tag it with the ingress chosen by the handler."""
     try:
         claims = authenticate_credential(config.jwt_secret, config.admin_token, credential)
+        named = user_session_claims(claims) if claims and claims["scope"] == "user" else None
     except AuthError as exc:
         raise HTTPException(401, "Invalid or ambiguous credential") from exc
     fingerprint = store.token_fingerprint(credential)
     if claims is None:
         return Principal("operator", None, None, None, ingress, fingerprint)
+    org = claims["org"]
+    scope = claims["scope"]
+    key = store.revocation_key(credential)
+    if named is not None:
+        principal = Principal("named", org, named.user_id, None, ingress, fingerprint,
+                              named.expires_at, key, named.incarnation)
+    else:
+        principal = Principal("agent" if scope == "agent" else "legacy", org, None, scope,
+                              ingress, fingerprint, claims["exp"], key, claims.get("generation"))
     with nullcontext(db) if db is not None else store.transaction() as session:
         phase = foundation_phase(session)
-        if store.is_token_revoked(credential, db=session):
-            raise HTTPException(401, "Credential revoked")
-        scope = claims["scope"]
-        org = claims["org"]
-        key = store.revocation_key(credential)
+        if store.is_grant_revoked(session, key, fingerprint):
+            raise RevokedCredential(principal)
         try:
-            if scope == "user":
+            if named is not None:
                 if phase != "active":
                     raise HTTPException(401, "Named sign-in unavailable")
-                named = user_session_claims(claims)
                 member = named.current_membership(session, lock_account=False)
                 # The account is authenticated even after removal. Retain the UID for
                 # a denial audit, and let the locked membership decide each action.
-                role = member.role if member is not None else None
-                return Principal("named", org, named.user_id, role, ingress, fingerprint,
-                                 named.expires_at, key, named.incarnation)
-            generation = claims.get("generation")
-            credential_org(org, generation, store, session)
-            return Principal("agent" if scope == "agent" else "legacy", org, None, scope,
-                             ingress, fingerprint, claims["exp"], key, generation)
+                return replace(principal, role=member.role if member is not None else None)
+            credential_org(org, claims.get("generation"), store, session)
+            return principal
         except AuthError:
             raise HTTPException(401, "Credential is no longer valid") from None
 

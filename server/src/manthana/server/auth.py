@@ -111,8 +111,9 @@ def issue_user_session(
 def verify_project_token(secret: str, token: str) -> dict[str, Any]:
     """Verify a project credential before using its scope to select an authority."""
     try:
-        decoded = jwt.decode_complete(token, secret, algorithms=[ALGORITHM],
-                                      options={"require": ["exp", "org", "scope"]})
+        decoded = jwt.PyJWT().decode_complete(
+            token, secret, algorithms=[ALGORITHM], options={"require": ["exp", "org", "scope"]}
+        )
         claims = decoded["payload"]
         # A blocklist fingerprint identifies the exact serialization issued by this server.
         if base64url_encode(decoded["signature"]).decode("ascii") != token.rpartition(".")[2]:

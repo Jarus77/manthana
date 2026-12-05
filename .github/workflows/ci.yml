@@ -39,6 +39,11 @@ jobs:
       - name: Type-check (pyright)
         run: uv run pyright
 
+      - name: Verify project credentials with minimum supported PyJWT
+        run: >-
+          uv run --locked --with 'pyjwt==2.9.0' python -m pytest
+          tests/test_principal_access.py tests/test_account_linking.py
+
       # decisions doc: CI runs lint + type-check + the personal-mode invariant
       # on every PR; the schema-mirror guard rides along. Broader test gates
       # land in v1.1.

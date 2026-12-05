@@ -21,7 +21,6 @@ from uuid import uuid4
 
 import httpx
 import jwt
-from jwt.utils import base64url_encode
 from sqlalchemy import delete, select, update
 from sqlmodel import Session, col
 
@@ -29,11 +28,12 @@ from .auth import (
     ActiveSession,
     AuthError,
     UserSessionClaims,
+    credential_org,
     google_controls_mailbox,
     sign_auth_reference,
+    user_session_claims,
     verify_auth_reference,
-    verify_founder_token,
-    verify_user_session,
+    verify_project_token,
 )
 from .config import ServerConfig
 from .directory import foundation_phase
@@ -573,25 +573,19 @@ def link_actor(
     store.lock_credential(db, token)
     if not token or store.is_token_revoked(token, db=db):
         raise AuthError("Sign-in required")
-    try:
-        session = verify_user_session(config.jwt_secret, token)
-    except AuthError:
-        session = None
-    if session is None:
-        founder = verify_founder_token(config.jwt_secret, token, store=store, db=db)
-        # PyJWT has verified the signed bytes. Only accept the serialized signature
-        # our issuer uses, so a credential always has a single blocklist/receipt hash.
-        verified = jwt.decode_complete(token, options={"verify_signature": False})
-        signature = base64url_encode(verified["signature"]).decode("ascii")
-        if signature != token.rpartition(".")[2] or verified["payload"].get("sub") != "founder":
+    claims = verify_project_token(config.jwt_secret, token)
+    if claims["scope"] == "founder":
+        if claims.get("sub") != "founder":
             raise AuthError("Original founder credential required")
-        if db.get(OrgRow, founder.org_id, with_for_update=True) is None:
+        org = credential_org(claims["org"], claims.get("generation"), store, db)
+        if db.get(OrgRow, org, with_for_update=True) is None:
             raise AuthError("Unknown project")
         fingerprint = store.token_fingerprint(token)
         if db.get(AuthStateRow, "founder:" + fingerprint) is not None:
             raise LinkConflict("Founder credential already claimed")
-        return LinkActor(founder.org_id, fingerprint, credential_expiry=verified["payload"]["exp"])
+        return LinkActor(org, fingerprint, credential_expiry=claims["exp"])
 
+    session = user_session_claims(claims)
     sid = verify_auth_reference(config.jwt_secret, "recent_provider", recent_proof)
     if sid != session.session_id:
         raise AuthError("Recent provider sign-in required")

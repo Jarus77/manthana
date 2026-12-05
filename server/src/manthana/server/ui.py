@@ -54,7 +54,13 @@ from .mining import (
     check_quota,
     run_mining,
 )
-from .permissions import Principal, record_audit, require_project, resolve_principal
+from .permissions import (
+    Principal,
+    RevokedCredential,
+    record_audit,
+    require_project,
+    resolve_principal,
+)
 from .storage import ObjectStore
 from .store import ServerStore
 from .tables import OrgRow
@@ -163,7 +169,7 @@ class ConsoleSession:
 
     def require_write(self) -> None:
         if self.read_only:
-            raise HTTPException(403, "Named founder sign-in required")
+            raise HTTPException(403, "Named member sign-in required")
 
     @property
     def is_engineer(self) -> bool:
@@ -210,7 +216,7 @@ def session_for(
             org = credential_org(claims["org"], claims.get("generation"), store, session)
             return ConsoleSession(role=scope, org_id=org,
                                   actor=claims.get("sub") if scope == "engineer" else None,
-                                  read_only=active and scope == "founder")
+                                  read_only=active)
     except AuthError:
         return None
 
@@ -253,7 +259,10 @@ def promote_console_member(config: ServerConfig, store: ServerStore, cookie: str
             if principal is not None:
                 record_audit(db, principal, org_id=org_id, action="members.manage",
                              resource=identity_id, outcome="allow")
-    except HTTPException:
+    except HTTPException as exc:
+        if isinstance(exc, RevokedCredential):
+            principal = exc.principal
+            org_id = principal.org_id or ""
         if principal is not None and org_id:
             # The domain transaction has rolled back. Don't recreate a purged org's trail.
             with store.transaction() as audit_db:

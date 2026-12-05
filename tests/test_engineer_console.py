@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from auth_helpers import named_founder_token
+from auth_helpers import named_founder_token, named_member_token
 from fastapi.testclient import TestClient
 from manthana.schemas import (
     EngineeringCompaction,
@@ -163,7 +163,7 @@ def test_engineer_sees_who_they_are_signed_in_as() -> None:
 def test_engineer_edit_is_authoritative_and_attributed() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     resp = client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "Pin torch 2.6",
@@ -179,7 +179,7 @@ def test_engineer_edit_is_authoritative_and_attributed() -> None:
 def test_engineer_can_confirm_and_add_notes() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     client.post("/ui/note/confirm", data={"org_id": "o1", "note_id": "kn-1"})
     confirmed = store.get_note("kn-1", "o1")
     assert confirmed is not None and confirmed.confirmed_by == ENG
@@ -197,14 +197,14 @@ def test_two_engineers_teaching_is_attributable_per_person() -> None:
     # The point of team teaching: history shows WHO corrected what.
     client, store, config = _make()
     _seed(store)
-    _login(client, _engineer(config, ENG))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "v2", "body": "priya's fix"},
     )
     v2 = store.query_notes("o1")[0]
     client.post("/ui/logout")
-    _login(client, _engineer(config, "dev@acme.test"))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", "dev@acme.test", "engineer"))
     client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": v2.id, "title": "v3", "body": "dev's correction"},
@@ -257,7 +257,7 @@ def test_engineer_is_locked_to_their_own_org() -> None:
     _seed(store)
     store.create_org("o2", "Other")
     store.upsert_note(_note("kn-9", org_id="o2", title="Other org's secret"))
-    _login(client, _engineer(config, ENG, org="o1"))
+    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
     home = client.get("/ui/home?org_id=o2")
     assert home.status_code == 200 and "Other org's secret" not in home.text
     assert client.get("/ui/note/kn-9?org_id=o2").status_code == 404
