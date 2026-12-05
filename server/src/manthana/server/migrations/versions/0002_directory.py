@@ -76,7 +76,12 @@ def _install_triggers(conn: Connection, schema: str, table: str) -> None:
 def upgrade() -> None:
     conn = op.get_bind()
     schema = conn.dialect.identifier_preparer.quote_schema(target_schema(conn))
+    caller_timeouts = None
     if conn.dialect.name == "postgresql":
+        caller_timeouts = conn.exec_driver_sql(
+            "SELECT pg_catalog.current_setting('statement_timeout') AS statement_timeout, "
+            "pg_catalog.current_setting('lock_timeout') AS lock_timeout"
+        ).mappings().one()
         # lock_timeout covers waiting; statement_timeout also bounds each scan
         # while trigger installation holds writer-conflicting table locks.
         conn.exec_driver_sql("SET LOCAL statement_timeout = '5s'")
@@ -125,6 +130,11 @@ def upgrade() -> None:
     for table in ("team", "actor"):
         _install_triggers(conn, schema, table)
     backfill_directory(conn)
+    if caller_timeouts is not None:
+        conn.execute(text(
+            "SELECT pg_catalog.set_config('statement_timeout', :statement_timeout, true), "
+            "pg_catalog.set_config('lock_timeout', :lock_timeout, true)"
+        ), dict(caller_timeouts))
 
 
 def downgrade() -> None:

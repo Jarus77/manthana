@@ -128,6 +128,7 @@ def activate_foundation(store: ServerStore) -> None:
     with store.transaction() as db:
         require_head_connection(db.connection())
         if db.connection().dialect.name == "postgresql":
+            db.execute(text("SET LOCAL statement_timeout = '5s'"))
             db.execute(text("SET LOCAL lock_timeout = '5s'"))
             db.execute(text("SELECT pg_catalog.pg_advisory_xact_lock(:key)"), {"key": PHASE_LOCK})
         if _phase(db) == "active":

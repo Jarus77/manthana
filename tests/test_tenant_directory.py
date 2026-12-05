@@ -4,6 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 
@@ -14,7 +15,8 @@ from manthana.server.auth import issue_team_token, verify_team_token
 from manthana.server.cli import app
 from manthana.server.migrations.runner import migrate, require_head
 from manthana.server.store import ServerStore
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Engine, event, inspect, text
+from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
 
@@ -342,25 +344,30 @@ def test_activation_between_org_and_team_writes(legacy_db):
     assert teams(store, "concurrent") == {"late": "Late"}
 
 
-def test_slow_backfill_aborts_and_releases_legacy_writer_locks(legacy_db):
-    from sqlalchemy import event
-    from sqlalchemy.exc import OperationalError
-
-    if legacy_db.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL migration statement timeout")
-    migrate(legacy_db, "0001_v079")
+@contextmanager
+def slow_actor_backfill(engine):
+    started = Event()
 
     def slow_backfill(conn, cursor, statement, parameters, context, executemany):
         if statement.lstrip().startswith("INSERT INTO") and ".project_actor " in statement:
             statement += " AND (SELECT TRUE FROM pg_sleep(7))"
+            started.set()
         return statement, parameters
 
-    event.listen(legacy_db, "before_cursor_execute", slow_backfill, retval=True)
+    event.listen(engine, "before_cursor_execute", slow_backfill, retval=True)
     try:
+        yield started
+    finally:
+        event.remove(engine, "before_cursor_execute", slow_backfill)
+
+
+def test_slow_backfill_aborts_and_releases_legacy_writer_locks(legacy_db):
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL migration statement timeout")
+    migrate(legacy_db, "0001_v079")
+    with slow_actor_backfill(legacy_db):
         with pytest.raises(OperationalError, match="statement timeout"):
             migrate(legacy_db, "0002_directory")
-    finally:
-        event.remove(legacy_db, "before_cursor_execute", slow_backfill)
     with legacy_db.begin() as db:
         assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
             "0001_v079"
@@ -368,3 +375,45 @@ def test_slow_backfill_aborts_and_releases_legacy_writer_locks(legacy_db):
         assert "project_team" not in inspect(db).get_table_names()
         db.exec_driver_sql("LOCK TABLE team, actor IN ROW EXCLUSIVE MODE NOWAIT")
     migrate(legacy_db, "0002_directory")
+
+
+def test_slow_activation_releases_waiting_writer_and_can_retry(legacy_db):
+    from manthana.server.directory import PHASE_LOCK, activate_foundation, foundation_phase
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL activation statement timeout")
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    with slow_actor_backfill(legacy_db) as started, ThreadPoolExecutor(max_workers=1) as pool:
+        activation = pool.submit(activate_foundation, store)
+        assert started.wait(5)
+        with store.transaction() as writer:
+            writer.execute(text("SET LOCAL lock_timeout = '10s'"))
+            assert not writer.execute(
+                text("SELECT pg_try_advisory_xact_lock_shared(:key)"), {"key": PHASE_LOCK}
+            ).scalar_one()
+            store.create_team("legacy-team", "legacy-org", "After timeout", db=writer)
+        with pytest.raises(OperationalError, match="statement timeout"):
+            activation.result(timeout=10)
+    with store.transaction() as db:
+        assert foundation_phase(db) == "legacy"
+        assert db.execute(text("SELECT name FROM team")).scalar_one() == "After timeout"
+        assert db.execute(text("SELECT name FROM project_team")).scalar_one() == "Engineering"
+    activate_foundation(store)
+    with store.transaction() as db:
+        assert foundation_phase(db) == "active"
+    assert teams(store, "legacy-org") == {"legacy-team": "After timeout"}
+
+
+def test_upgrade_restores_caller_timeouts(legacy_db):
+    from manthana.server.migrations.runner import upgrade_connection
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL transaction-local timeouts")
+    migrate(legacy_db, "0001_v079")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("SET LOCAL lock_timeout = '17s'")
+        db.exec_driver_sql("SET LOCAL statement_timeout = '23s'")
+        upgrade_connection(db, "0002_directory")
+        assert db.exec_driver_sql("SHOW lock_timeout").scalar_one() == "17s"
+        assert db.exec_driver_sql("SHOW statement_timeout").scalar_one() == "23s"
