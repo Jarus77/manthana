@@ -10,10 +10,11 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from sqlalchemy import Connection, text
-from sqlmodel import Session
+from sqlmodel import Session, col, select
 
 from .directory import foundation_phase
 from .migrations.runner import SchemaMismatch, target_schema
+from .tables import LinkedIdentityRow, UserRow
 
 GOOGLE_ISSUER = "https://accounts.google.com"
 ROLES = ("engineer", "founder")
@@ -41,15 +42,19 @@ def google_key(legacy_id: str) -> IdentityKey:
     return IdentityKey("google", GOOGLE_ISSUER, subject)
 
 
-def find_user(db: Session, key: IdentityKey) -> str | None:
-    foundation_phase(db, read_only=True)
-    return db.execute(
-        text(
-            "SELECT user_id FROM linked_identities "
-            "WHERE provider=:provider AND issuer=:issuer AND subject=:subject"
-        ),
-        asdict(key),
-    ).scalar_one_or_none()
+def find_user(db: Session, key: IdentityKey, *, for_update: bool = False) -> str | None:
+    foundation_phase(db, read_only=not for_update)
+    stmt = select(LinkedIdentityRow.user_id).where(
+        LinkedIdentityRow.provider == key.provider,
+        LinkedIdentityRow.issuer == key.issuer,
+        LinkedIdentityRow.subject == key.subject,
+    )
+    if for_update:
+        # A final-project purge may already be deleting this user. Wait for its outcome
+        # before deciding whether registration reuses the UID or creates a new account.
+        stmt = stmt.join(UserRow, col(UserRow.id) == col(LinkedIdentityRow.user_id))
+        stmt = stmt.with_for_update(of=UserRow)
+    return db.exec(stmt).one_or_none()
 
 
 def _require_active(db: Session) -> None:
@@ -100,7 +105,7 @@ def register_google(
             text("SELECT pg_catalog.pg_advisory_xact_lock(5133, hashtext(:subject))"),
             {"subject": key.subject},
         )
-    uid = find_user(db, key)
+    uid = find_user(db, key, for_update=True)
     if uid is None:
         uid = str(uuid4())
         db.execute(

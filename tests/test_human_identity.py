@@ -178,11 +178,24 @@ def test_legacy_role_reads_after_demotion_in_same_transaction(legacy_db, reader)
         assert member is not None and member.role == "engineer"
 
 
+def wait_for_lock_waiter(blocker, operation):
+    from time import monotonic, sleep
+
+    waiting = text(
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+        "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+    )
+    deadline = monotonic() + 5
+    while not blocker.scalar(waiting):
+        assert not operation.done(), "operation finished while the row was locked"
+        assert monotonic() < deadline, "operation never waited for the lock"
+        sleep(0.01)
+
+
 @pytest.mark.parametrize("phase", ["legacy", "active"])
 @pytest.mark.parametrize("change", ["delete", "reassign"])
 def test_invite_join_waits_for_org_before_locking_invite(legacy_db, phase, change):
     from concurrent.futures import ThreadPoolExecutor
-    from time import monotonic, sleep
 
     if legacy_db.dialect.name != "postgresql":
         pytest.skip("PostgreSQL row locks")
@@ -198,15 +211,7 @@ def test_invite_join_waits_for_org_before_locking_invite(legacy_db, phase, chang
             join = pool.submit(
                 redeem_invite_join, store, "new@example.org", "google:new", "legacy-invite", None
             )
-            waiting = text(
-                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
-                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
-            )
-            deadline = monotonic() + 5
-            while not purging.scalar(waiting):
-                assert not join.done(), "join finished while the org was locked"
-                assert monotonic() < deadline, "join never waited for the org"
-                sleep(0.01)
+            wait_for_lock_waiter(purging, join)
             # A purge holding this org must still be able to delete its invite immediately.
             purging.exec_driver_sql(
                 "SELECT code FROM invite WHERE code='legacy-invite' FOR UPDATE NOWAIT"
@@ -224,19 +229,54 @@ def test_invite_join_waits_for_org_before_locking_invite(legacy_db, phase, chang
         assert invite is not None and invite.uses_left == 1
 
 
-def test_domain_proof_holds_tenant_through_join(head_store):
+@pytest.mark.parametrize("phase", ["legacy", "active"])
+def test_domain_proof_holds_tenant_through_join(legacy_db, phase):
     from manthana.server.signup import domain_org_for
     from sqlalchemy.exc import OperationalError
 
-    if head_store.engine.dialect.name != "postgresql":
+    if legacy_db.dialect.name != "postgresql":
         pytest.skip("PostgreSQL row locks")
-    head_store.create_org("one", "One")
-    head_store.claim_domain("example.org", "one")
-    with head_store.transaction() as joining:
-        assert domain_org_for(head_store, "a@example.org", db=joining) == "one"
-        with pytest.raises(OperationalError, match="could not obtain lock"):
-            with head_store.engine.begin() as purging:
-                purging.exec_driver_sql("SELECT id FROM org WHERE id='one' FOR UPDATE NOWAIT")
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    if phase == "active":
+        activate_foundation(store)
+    store.claim_domain("example.org", "legacy-org")
+    with store.transaction() as joining:
+        assert domain_org_for(store, "a@example.org", db=joining) == "legacy-org"
+        for query in (
+            "SELECT id FROM org WHERE id='legacy-org' FOR UPDATE NOWAIT",
+            "SELECT domain FROM org_domain WHERE domain='example.org' FOR NO KEY UPDATE NOWAIT",
+        ):
+            with pytest.raises(OperationalError, match="could not obtain lock"):
+                with legacy_db.begin() as purging:
+                    purging.exec_driver_sql(query)
+
+
+def test_registration_during_final_account_purge(head_store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = head_store
+    if store.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    for org in ("old", "surviving"):
+        store.create_org(org, org)
+    store.upsert_identity("google:a", email="old@example.org", org_id="old", role="founder")
+    old = store.get_identity("google:a", org_id="old")
+    assert old is not None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store.engine.begin() as purging:
+            # Hold the final account deletion uncommitted while the verified subject registers.
+            purging.execute(text("DELETE FROM users WHERE id=:uid"), {"uid": old.id})
+            purging.exec_driver_sql("DELETE FROM org WHERE id='old'")
+            registration = pool.submit(
+                store.upsert_identity, "google:a", email="new@example.org",
+                org_id="surviving", role="engineer",
+            )
+            wait_for_lock_waiter(purging, registration)
+        registration.result(timeout=5)
+    member = store.get_identity("google:a", org_id="surviving")
+    assert member and member.id != old.id
+    assert (member.email, member.role) == ("new@example.org", "engineer")
 
 
 def test_users_backfill_bounds_database_locks_and_restores_timeouts(legacy_db):

@@ -32,7 +32,7 @@ from sqlmodel import SQLModel, col, select
 
 from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
-from .identity import ROLES, find_user, google_key, register_google
+from .identity import GOOGLE_ISSUER, ROLES, find_user, google_key, register_google
 from .migrations.runner import migrate, require_head
 from .tables import (
     SERVER_TABLES,
@@ -355,34 +355,45 @@ class ServerStore:
     def _final_accounts(
         db: DBSession, org_id: str, *, legacy: bool, delete: bool = False
     ) -> dict[str, int]:
+        params = {"org": org_id}
+        affected = "SELECT user_id FROM project_memberships WHERE org_id=:org"
+        shared = """EXISTS (SELECT 1 FROM project_memberships other
+                            WHERE other.user_id=a.user_id AND other.org_id<>:org)"""
+        if legacy:
+            # An old purge can remove the shadow membership before this subject signs up again.
+            legacy_owners = """SELECT link.user_id, i.org_id FROM linked_identities link
+                JOIN identity i ON i.id=('google:' || link.subject)
+                WHERE link.provider='google' AND link.issuer=:issuer"""
+            params["issuer"] = GOOGLE_ISSUER
+            affected += f" UNION SELECT user_id FROM ({legacy_owners}) current_id WHERE org_id=:org"
+            shared += f""" OR EXISTS (SELECT 1 FROM ({legacy_owners}) other
+                                      WHERE other.user_id=a.user_id AND other.org_id<>:org)"""
+
         # Lock *all* affected accounts in UID order before deciding which are shared.
         # Concurrent purges of the last two memberships must agree who removes the user.
         if delete and db.connection().dialect.name == "postgresql":
             db.execute(text(
-                "SELECT u.id FROM users u JOIN project_memberships m ON m.user_id=u.id "
-                "WHERE m.org_id=:org ORDER BY u.id FOR UPDATE OF u"
-            ), {"org": org_id}).all()
-        final = """SELECT m.user_id FROM project_memberships m WHERE m.org_id=:org
-                   AND NOT EXISTS (SELECT 1 FROM project_memberships other
-                                   WHERE other.user_id=m.user_id AND other.org_id<>m.org_id)"""
-        if legacy:
-            # A legacy writer can move a Google subject while its initial shadow still
-            # belongs to this org. Activation will move the membership and retain the UID.
-            final += """ AND NOT EXISTS (
-                SELECT 1 FROM linked_identities link JOIN identity i
-                    ON i.id=('google:' || link.subject)
-                WHERE link.user_id=m.user_id AND link.provider='google'
-                    AND link.issuer='https://accounts.google.com' AND i.org_id<>m.org_id
-            )"""
+                f"SELECT id FROM users WHERE id IN ({affected}) ORDER BY id FOR UPDATE"
+            ), params).all()
+        final = f"SELECT a.user_id FROM ({affected}) a WHERE NOT ({shared})"
+
+        # Count children before deleting their parent. The FK cascades keep the ownership
+        # evidence available until the single statement that removes all final users.
         counts = {}
-        for table, key in (("linked_identities", "user_id"), ("users", "id")):
-            operation = f"DELETE FROM {table}" if delete else f"SELECT count(*) FROM {table}"
-            result = db.connection().execute(
-                text(f"{operation} WHERE {key} IN ({final})"), {"org": org_id}
-            )
-            count = result.rowcount if delete else result.scalar_one()
+        children = ["linked_identities"]
+        if delete:
+            children.append("project_memberships")
+        for table in children:
+            count = db.execute(text(
+                f"SELECT count(*) FROM {table} WHERE user_id IN ({final})"
+            ), params).scalar_one()
             if count:
                 counts[table] = count
+        operation = "DELETE FROM users" if delete else "SELECT count(*) FROM users"
+        result = db.connection().execute(text(f"{operation} WHERE id IN ({final})"), params)
+        users = result.rowcount if delete else result.scalar_one()
+        if users:
+            counts["users"] = users
         return counts
 
     def org_footprint(self, org_id: str) -> dict[str, int]:
@@ -452,10 +463,7 @@ class ServerStore:
                 db.execute(text("SET LOCAL lock_timeout = '5s'"))
                 db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
             db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
-            # Deleting a final account also cascades its membership.
             deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
-            if "users" in deleted:
-                deleted["project_memberships"] = deleted["users"]
             for table in self.org_scoped_tables():
                 n = rows_affected(
                     db.execute(
@@ -558,13 +566,24 @@ class ServerStore:
             return result.rowcount == 1
 
     # ── work-domain → org claims ─────────────────────────────────────────
+    @staticmethod
+    def _lock_legacy_identity_for_join(db: DBSession, phase: str) -> None:
+        # Purge locks the legacy identity table before the parent org and its join proof.
+        if phase == "legacy" and db.connection().dialect.name == "postgresql":
+            db.execute(text("LOCK TABLE identity IN ROW EXCLUSIVE MODE"))
+
     def get_org_by_domain(self, domain: str, *, db: DBSession | None = None) -> str | None:
         with nullcontext(db) if db is not None else DBSession(self.engine) as session:
             stmt = select(OrgDomainRow.org_id).where(OrgDomainRow.domain == domain.strip().lower())
-            if db is not None and foundation_phase(db) == "active":
-                # A join's proof must refer to this incarnation of the tenant through commit.
-                stmt = stmt.join(OrgRow, col(OrgRow.id) == col(OrgDomainRow.org_id))
-                stmt = stmt.with_for_update(of=OrgRow, read=True, key_share=True)
+            if db is not None:
+                self._lock_legacy_identity_for_join(db, foundation_phase(db))
+                parent = stmt.join(OrgRow, col(OrgRow.id) == col(OrgDomainRow.org_id))
+                parent = parent.with_for_update(of=OrgRow, read=True, key_share=True)
+                owner = db.exec(parent).first()
+                if owner is None:
+                    return None
+                # Recheck ownership after acquiring the parent lock, then hold the claim too.
+                stmt = stmt.where(OrgDomainRow.org_id == owner).with_for_update(read=True)
             return session.exec(stmt).first()
 
     def claim_domain(self, domain: str, org_id: str, *, db: DBSession | None = None) -> str:
@@ -615,8 +634,7 @@ class ServerStore:
             stmt = select(InviteRow).where(InviteRow.code == code).with_for_update()
             if for_join:
                 # Match delete_org's lock order through the membership write.
-                if phase == "legacy" and session.connection().dialect.name == "postgresql":
-                    session.execute(text("LOCK TABLE identity IN ROW EXCLUSIVE MODE"))
+                self._lock_legacy_identity_for_join(session, phase)
                 owner = session.exec(
                     select(OrgRow.id).join(InviteRow, col(InviteRow.org_id) == col(OrgRow.id))
                     .where(InviteRow.code == code)

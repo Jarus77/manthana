@@ -407,3 +407,26 @@ def test_purging_stale_shadow_keeps_moved_subject_uid(legacy_db):
         assert find_user(db, key) == uid
     member = store.get_identity("google:legacy-founder", org_id="other")
     assert member and member.role == "founder"
+
+
+def test_legacy_purge_of_returning_subject_removes_unscoped_personal_data(legacy_db):
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    with legacy_db.begin() as db:
+        # v0.7.9 sweeps its own tables. The org FK cascades only the shadow membership.
+        for table in ("team", "actor", "identity", "invite", "released_compaction"):
+            db.exec_driver_sql(f"DELETE FROM {table} WHERE org_id='legacy-org'")
+        db.exec_driver_sql("DELETE FROM org WHERE id='legacy-org'")
+        assert db.exec_driver_sql("SELECT count(*) FROM project_memberships").scalar_one() == 0
+    store = ServerStore(legacy_db)
+    store.create_org("second", "Second")
+    store.upsert_identity(
+        "google:legacy-founder", email="renamed@example.org", org_id="second", role="founder"
+    )
+    before = store.org_footprint("second")
+    assert before == {"org": 1, "identity": 1, "linked_identities": 1, "users": 1}
+    assert store.delete_org("second") == before
+    with legacy_db.connect() as db:
+        for table in ("users", "linked_identities"):
+            assert db.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 0
