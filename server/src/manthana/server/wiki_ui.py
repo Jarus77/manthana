@@ -18,20 +18,24 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import Cookie, FastAPI, Form
+from fastapi import Cookie, FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from manthana.schemas import KnowledgeNote, NoteKind, NoteSource, NoteStatus
+from sqlmodel import Session
 
 from .ask import ask
 from .config import ServerConfig
 from .llm import LLMProvider
 from .metering import QuotaExceededError
 from .pages import note_page, org_home, person_page, project_page
-from .store import ServerStore
+from .permissions import console_management
+from .store import ServerStore, StaleNoteError
 from .teach import NoteNotFoundError, confirm, create, edit, revert
 from .ui import ConsoleSession, _e, _page, _quota_page, scope_org, session_for
 
@@ -74,13 +78,6 @@ def _note_link(note: KnowledgeNote, org_id: str) -> str:
     return f"<a href='/ui/note/{_e(note.id)}?org_id={_e(org_id)}'>{_e(note.title)}</a>"
 
 
-def _author(sess: ConsoleSession) -> str:
-    """Who a human write is attributed to — an engineer's own actor id when they
-    have one, else the role. This is what makes team teaching auditable: the
-    history shows which colleague corrected a claim, not just "someone"."""
-    return sess.author
-
-
 def _confirm_button(note: KnowledgeNote, org_id: str, back: str) -> str:
     """Offered only while a claim is unvouched — once confirmed, the badge says so."""
     if note.confirmed_by or note.source == NoteSource.human:
@@ -89,6 +86,7 @@ def _confirm_button(note: KnowledgeNote, org_id: str, back: str) -> str:
         "<form method='post' action='/ui/note/confirm'>"
         f"<input type='hidden' name='org_id' value='{_e(org_id)}'>"
         f"<input type='hidden' name='note_id' value='{_e(note.id)}'>"
+        f"<input type='hidden' name='base_version' value='{note.version}'>"
         f"<input type='hidden' name='back' value='{_e(back)}'>"
         "<button title='Mark this as correct — it becomes authoritative for future "
         "answers'>Confirm</button></form> "
@@ -103,6 +101,7 @@ def _edit_form(note: KnowledgeNote, org_id: str, back: str) -> str:
         "<form method='post' action='/ui/note/edit'>"
         f"<input type='hidden' name='org_id' value='{_e(org_id)}'>"
         f"<input type='hidden' name='note_id' value='{_e(note.id)}'>"
+        f"<input type='hidden' name='base_version' value='{note.version}'>"
         f"<input type='hidden' name='back' value='{_e(back)}'>"
         f"<p><input name='title' size='60' value='{_e(note.title)}'></p>"
         f"<p><textarea name='body' rows='6' cols='80'>{_e(note.body)}</textarea></p>"
@@ -178,6 +177,33 @@ def _default_org(store: ServerStore, sess: ConsoleSession, requested: str) -> st
         return org_id
     orgs = store.list_orgs()
     return orgs[0].id if orgs else ""
+
+
+@contextmanager
+def wiki_teaching(
+    config: ServerConfig, store: ServerStore, cookie: str, requested: str, resource: str, *,
+    redirect_login: bool = False,
+) -> Iterator[tuple[Session, str, str]]:
+    """Authorize and audit either wiki mount in the note's transaction.
+
+    The old signed cookie supplies display attribution only before activation.
+    Project authority always comes from the locked grant and membership.
+    """
+    legacy = session_for(config, cookie)
+    if not requested and legacy is not None and legacy.role == "admin":
+        requested = _default_org(store, legacy, requested)
+    try:
+        with console_management(config, store, cookie, requested, resource=resource,
+                                action="wiki.teach") as (db, org_id, principal):
+            author = principal.user_id
+            if author is None:
+                assert legacy is not None  # Only pre-activation writers lack a UID.
+                author = legacy.author
+            yield db, org_id, author
+    except HTTPException as exc:
+        if redirect_login and exc.status_code == 401:
+            raise HTTPException(303, headers={"Location": "/ui/login"}) from exc
+        raise
 
 
 def mount_retired_wiki(app: FastAPI) -> None:
@@ -549,6 +575,7 @@ def mount_wiki_ui(
                 "<form method='post' action='/ui/note/revert'>"
                 f"<input type='hidden' name='org_id' value='{_e(org_id)}'>"
                 f"<input type='hidden' name='note_id' value='{_e(current.id)}'>"
+                f"<input type='hidden' name='base_version' value='{current.version}'>"
                 f"<input type='hidden' name='to_version_id' value='{_e(n.id)}'>"
                 "<button title='Restore this text as a new authoritative version'>"
                 "Revert to this</button></form>"
@@ -574,15 +601,11 @@ def mount_wiki_ui(
         return HTMLResponse(_page("History", body))
 
     # ── teaching: human writes that outrank the AI ───────────────────────
-    def _teach_guard(
-        cookie: str, org_id: str
-    ) -> tuple[ConsoleSession, str] | Response:
-        """Shared auth + tenant scoping for every write route."""
-        sess = _sess(cookie)
-        if sess is None:
-            return RedirectResponse(url="/ui/login", status_code=303)
-        sess.require_write()
-        return sess, _default_org(store, sess, org_id)
+    _teach = partial(wiki_teaching, config, store, redirect_login=True)
+
+    def _conflict(exc: StaleNoteError, org_id: str) -> HTMLResponse:
+        link = _note_link(exc.head, org_id) if exc.head is not None else ""
+        return HTMLResponse(_page("Note changed", f"<p>{_e(str(exc))} {link}</p>"), 409)
 
     def _after(back: str, org_id: str) -> Response:
         # Redirect back to wherever the founder was teaching from, but only to a
@@ -597,17 +620,18 @@ def mount_wiki_ui(
         title: Annotated[str, Form()],
         body: Annotated[str, Form()],
         back: Annotated[str, Form()] = "",
+        base_version: Annotated[int | None, Form()] = None,
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> Response:
         """Correct a claim. The saved version is human-authored and authoritative
         — the consolidator may later dispute it with evidence, but can never
         overwrite it."""
-        guard = _teach_guard(manthana_admin, org_id)
-        if isinstance(guard, Response):
-            return guard
-        sess, org_id = guard
         try:
-            edit(store, org_id, note_id, title=title, body=body, author=_author(sess))
+            with _teach(manthana_admin, org_id, note_id) as (db, org_id, author):
+                edit(store, org_id, note_id, title=title, body=body, author=author,
+                     base_version=base_version, db=db)
+        except StaleNoteError as exc:
+            return _conflict(exc, org_id)
         except NoteNotFoundError:
             return HTMLResponse(
                 _page("Edit", "<p class='warn'>not found in this org</p>"), status_code=404
@@ -625,25 +649,20 @@ def mount_wiki_ui(
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> Response:
         """Add knowledge the sessions never produced — what was only in a head."""
-        guard = _teach_guard(manthana_admin, org_id)
-        if isinstance(guard, Response):
-            return guard
-        sess, org_id = guard
         try:
-            note_kind = NoteKind(kind)
-        except ValueError:
-            return HTMLResponse(
-                _page("Add note", "<p class='warn'>unknown note kind</p>"), status_code=422
-            )
-        if not title.strip() or not body.strip():
-            return HTMLResponse(
-                _page("Add note", "<p class='warn'>title and body are required</p>"),
-                status_code=422,
-            )
-        create(
-            store, org_id, kind=note_kind, title=title, body=body,
-            author=_author(sess), project=project,
-        )
+            with _teach(manthana_admin, org_id, "new") as (db, org_id, author):
+                try:
+                    note_kind = NoteKind(kind)
+                except ValueError:
+                    raise HTTPException(422, "unknown note kind") from None
+                if not title.strip() or not body.strip():
+                    raise HTTPException(422, "title and body are required")
+                create(store, org_id, kind=note_kind, title=title, body=body, author=author,
+                       project=project, db=db)
+        except HTTPException as exc:
+            if exc.status_code != 422:
+                raise
+            return HTMLResponse(_page("Add note", f"<p class='warn'>{_e(exc.detail)}</p>"), 422)
         return _after(back, org_id)
 
     @app.post("/ui/note/confirm")
@@ -651,16 +670,16 @@ def mount_wiki_ui(
         org_id: Annotated[str, Form()],
         note_id: Annotated[str, Form()],
         back: Annotated[str, Form()] = "",
+        base_version: Annotated[int | None, Form()] = None,
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> Response:
         """Vouch for an AI note as-is. Not a new version — nothing changed but
         the trust, and that is what later answers read as authoritative."""
-        guard = _teach_guard(manthana_admin, org_id)
-        if isinstance(guard, Response):
-            return guard
-        sess, org_id = guard
         try:
-            confirm(store, org_id, note_id, author=_author(sess))
+            with _teach(manthana_admin, org_id, note_id) as (db, org_id, author):
+                confirm(store, org_id, note_id, author=author, base_version=base_version, db=db)
+        except StaleNoteError as exc:
+            return _conflict(exc, org_id)
         except NoteNotFoundError:
             return HTMLResponse(
                 _page("Confirm", "<p class='warn'>not found in this org</p>"), status_code=404
@@ -672,17 +691,16 @@ def mount_wiki_ui(
         org_id: Annotated[str, Form()],
         note_id: Annotated[str, Form()],
         to_version_id: Annotated[str, Form()],
+        base_version: Annotated[int | None, Form()] = None,
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> Response:
         """Undo a bad edit by restoring earlier text as a NEW human version."""
-        guard = _teach_guard(manthana_admin, org_id)
-        if isinstance(guard, Response):
-            return guard
-        sess, org_id = guard
         try:
-            new = revert(
-                store, org_id, note_id, to_version_id=to_version_id, author=_author(sess)
-            )
+            with _teach(manthana_admin, org_id, note_id) as (db, org_id, author):
+                new = revert(store, org_id, note_id, to_version_id=to_version_id, author=author,
+                             base_version=base_version, db=db)
+        except StaleNoteError as exc:
+            return _conflict(exc, org_id)
         except NoteNotFoundError:
             return HTMLResponse(
                 _page("Revert", "<p class='warn'>not found in this org</p>"), status_code=404

@@ -79,6 +79,18 @@ from .tables import (
 _DELETE_ORG_KEEP = frozenset({"revoked_token"})
 
 
+class NoteNotFoundError(ValueError):
+    """There is no such note in the requested project."""
+
+
+class StaleNoteError(ValueError):
+    """The requested revision changed before the write could be published."""
+
+    def __init__(self, head: KnowledgeNote | None) -> None:
+        super().__init__("This note changed. Reload the current version.")
+        self.head = head
+
+
 class RetiredProjectIdError(ValueError):
     """A deleted project's ID cannot identify a new tenant."""
 
@@ -1288,16 +1300,75 @@ class ServerStore:
             data=note.model_dump(mode="json"),
         )
 
-    def upsert_note(self, note: KnowledgeNote) -> None:
-        with self.transaction() as db:
+    def lock_wiki_project(self, org_id: str, *, db: DBSession, exclusive: bool = False) -> None:
+        """Take the parent lock before any notes, also serializing publication with purge.
+
+        A first overview has no predecessor to lock. Its publisher takes the
+        exclusive lock before checking for a concurrently created human article.
+        """
+        if db.get(OrgRow, org_id, with_for_update={"read": not exclusive,
+                                                   "key_share": exclusive}) is None:
+            raise OrgNotFoundError(f"Unknown project {org_id!r}")
+
+    def wiki_sources_present(self, org_id: str, ids: list[str], *, db: DBSession) -> bool:
+        """Under the project lock, verify the released model inputs survived purge."""
+        keys = {_pk(org_id, cid) for cid in ids}
+        found = db.exec(select(ReleasedCompactionRow.id).where(
+            ReleasedCompactionRow.org_id == org_id, col(ReleasedCompactionRow.id).in_(keys),
+            col(ReleasedCompactionRow.released).is_(True),
+        )).all()
+        return len(found) == len(keys)
+
+    def insert_note(self, note: KnowledgeNote, *, db: DBSession) -> None:
+        self.lock_wiki_project(note.org_id, db=db)
+        db.add(self._note_row(note))
+        db.flush()
+
+    def upsert_note(self, note: KnowledgeNote, *, db: DBSession | None = None) -> None:
+        with self._write(db) as db:
             db.merge(self._note_row(note))
 
-    def get_note(self, note_id: str, org_id: str) -> KnowledgeNote | None:
-        with DBSession(self._engine) as db:
-            row = db.get(KnowledgeNoteRow, _pk(org_id, note_id))
-            if row is None:
+    def get_note(
+        self, note_id: str, org_id: str, *, db: DBSession | None = None
+    ) -> KnowledgeNote | None:
+        with nullcontext(db) if db is not None else self._read_session() as session:
+            row = session.get(KnowledgeNoteRow, _pk(org_id, note_id))
+            if row is None or row.org_id != org_id or row.note_id != note_id:
                 return None
             return KnowledgeNote.model_validate(row.data)
+
+    def lock_live_note(
+        self, note_id: str, org_id: str, *, db: DBSession, base_version: int | None = None,
+        expected: KnowledgeNote | None = None,
+    ) -> KnowledgeNote:
+        """Check both the index and the document under the predecessor's write lock.
+
+        Model calls also supply the exact snapshot they adjudicated: a confirm
+        or a purge can change evidence or standing without incrementing version.
+        """
+        self.lock_wiki_project(org_id, db=db)
+        row = db.get(KnowledgeNoteRow, _pk(org_id, note_id),
+                     with_for_update=True, populate_existing=True)
+        if row is None or row.org_id != org_id or row.note_id != note_id:
+            raise NoteNotFoundError(f"note {note_id} not found in org {org_id}")
+        note = KnowledgeNote.model_validate(row.data)
+        if note.id != note_id or note.org_id != org_id:
+            raise NoteNotFoundError("Note identity does not match this project")
+        if (row.status == note.status and note.status != NoteStatus.superseded
+                and note.superseded_by is None
+                and (base_version is None or base_version == note.version)
+                and (expected is None or note == expected)):
+            return note
+        head = note
+        seen = {note.id}
+        while head.superseded_by:
+            successor = self.get_note(head.superseded_by, org_id, db=db)
+            if (successor is None or successor.id in seen or successor.org_id != org_id
+                    or successor.supersedes != head.id):
+                raise StaleNoteError(None)
+            seen.add(successor.id)
+            head = successor
+        raise StaleNoteError(head if head.status != NoteStatus.superseded else None)
 
     def query_notes(
         self,
@@ -1312,6 +1383,7 @@ class ServerStore:
         until: str | None = None,
         exclude_superseded: bool = True,
         limit: int | None = None,
+        db: DBSession | None = None,
     ) -> list[KnowledgeNote]:
         """Live notes for an org, newest-updated first. ``exclude_superseded``
         (the default) returns only current versions — history is fetched
@@ -1321,7 +1393,7 @@ class ServerStore:
         ``query_compactions``: it is what makes all-time cursor pagination work
         on the wiki's browse-by-kind pages, where ``since``-windowing would hide
         everything older than the feed window."""
-        with self._read_session() as db:
+        with nullcontext(db) if db is not None else self._read_session() as db:
             stmt = select(KnowledgeNoteRow).where(KnowledgeNoteRow.org_id == org_id)
             if kind is not None:
                 stmt = stmt.where(KnowledgeNoteRow.kind == kind)
@@ -1348,25 +1420,22 @@ class ServerStore:
                 stmt = stmt.limit(limit)
             return [KnowledgeNote.model_validate(row.data) for row in db.exec(stmt)]
 
-    def supersede_note(self, old_id: str, new_note: KnowledgeNote, org_id: str) -> None:
-        """Insert the new version and retire the old one in ONE transaction, so a
-        crash can never leave two live versions of the same claim. Append-only:
-        the old row survives with ``status="superseded"`` + a forward pointer."""
-        if new_note.supersedes != old_id:
+    def supersede_note(
+        self, old_id: str, new_note: KnowledgeNote, org_id: str, *,
+        base_version: int | None = None, db: DBSession | None = None,
+    ) -> None:
+        """Append a new row and retire the locked predecessor in the same transaction."""
+        with self._write(db) as db:
+            old = self.lock_live_note(old_id, org_id, base_version=base_version, db=db)
+            if (new_note.org_id != org_id or new_note.id == old_id
+                    or new_note.version != old.version + 1 or new_note.superseded_by is not None
+                    or new_note.status == NoteStatus.superseded):
+                raise ValueError("Invalid successor for this wiki revision")
             new_note = new_note.model_copy(update={"supersedes": old_id})
-        with self.transaction() as db:
-            old = db.get(KnowledgeNoteRow, _pk(org_id, old_id))
-            if old is None:
-                raise ValueError(f"note {old_id} not found in org {org_id}")
-            # The old version keeps its own updated_at — it wasn't edited, it was
-            # replaced; recency queries should surface the new version only.
-            old_note = KnowledgeNote.model_validate(old.data).model_copy(
-                update={"status": NoteStatus.superseded, "superseded_by": new_note.id}
-            )
-            old.status = str(NoteStatus.superseded)
-            old.data = old_note.model_dump(mode="json")
-            db.add(old)
-            db.merge(self._note_row(new_note))
+            self.insert_note(new_note, db=db)
+            retired = old.model_copy(update={"status": NoteStatus.superseded,
+                                             "superseded_by": new_note.id})
+            self.upsert_note(retired, db=db)
 
     # ── project-overview pass bookkeeping ────────────────────────────────
     def overview_state(self, org_id: str) -> dict[str, ProjectOverviewStateRow]:
@@ -1413,8 +1482,9 @@ class ServerStore:
         contributors_hash: str,
         note_id: str = "",
         state: str = "done",
+        db: DBSession | None = None,
     ) -> None:
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 ProjectOverviewStateRow(
                     id=_pk(org_id, project),
@@ -1479,13 +1549,15 @@ class ServerStore:
             return list(db.exec(stmt.limit(limit)))
 
     # ── knowledge graph edges ────────────────────────────────────────────
-    def add_edges(self, org_id: str, edges: list[dict[str, Any]]) -> int:
+    def add_edges(
+        self, org_id: str, edges: list[dict[str, Any]], *, db: DBSession | None = None
+    ) -> int:
         """Upsert typed edges. Idempotent on (org, src, relation, dst), so a
         re-consolidation of the same digest rewrites rather than duplicates."""
         if not edges:
             return 0
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             for e in edges:
                 key = f"{org_id}::{e['src_id']}::{e['relation']}::{e['dst_id']}"
                 db.merge(
@@ -1526,12 +1598,14 @@ class ServerStore:
 
     _HISTORY_CAP = 50
 
-    def note_history(self, note_id: str, org_id: str) -> list[KnowledgeNote]:
+    def note_history(
+        self, note_id: str, org_id: str, *, db: DBSession | None = None
+    ) -> list[KnowledgeNote]:
         """The version chain ending at ``note_id``, newest first (bounded walk)."""
         out: list[KnowledgeNote] = []
         current: str | None = note_id
         while current is not None and len(out) < self._HISTORY_CAP:
-            note = self.get_note(current, org_id)
+            note = self.get_note(current, org_id, db=db)
             if note is None:
                 break
             out.append(note)
@@ -1627,9 +1701,11 @@ class ServerStore:
             if self.list_unconsolidated(org.id, limit=1)
         )
 
-    def mark_consolidated(self, org_id: str, compaction_id: str) -> None:
+    def mark_consolidated(
+        self, org_id: str, compaction_id: str, *, db: DBSession | None = None
+    ) -> None:
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 ConsolidationStateRow(
                     id=_pk(org_id, compaction_id),
@@ -1713,6 +1789,8 @@ class ServerStore:
         removed = 0
         vectors = 0
         with self._write(db) as db:
+            # Exclude wiki publishers until all successor evidence has been stripped.
+            db.get(OrgRow, org_id, with_for_update={"key_share": True})
             for compaction_id in ids:
                 pk = _pk(org_id, compaction_id)
                 row = db.get(ReleasedCompactionRow, pk)

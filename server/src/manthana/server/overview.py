@@ -55,10 +55,13 @@ from .enrich.coerce import extract_json, str_list
 from .graph import entity_edges
 from .metering import MeteredProvider, QuotaExceededError
 from .pages import _readable
+from .store import NoteNotFoundError, OrgNotFoundError, StaleNoteError
 from .teach import _note_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from sqlmodel import Session
 
     from .config import ServerConfig
     from .llm import LLMProvider
@@ -331,13 +334,13 @@ def build_overview_note(
 
 
 def _current_overview(
-    store: ServerStore, org_id: str, project: str
+    store: ServerStore, org_id: str, project: str, *, db: Session | None = None
 ) -> KnowledgeNote | None:
     notes = store.query_notes(
         org_id,
         kind=str(NoteKind.project_overview),
         scope=f"project:{project}",
-        exclude_superseded=True,
+        exclude_superseded=True, db=db,
     )
     return notes[0] if notes else None
 
@@ -433,14 +436,24 @@ def refresh_org_overviews(
             stats.failed += 1
             continue
 
-        if prior is None:
-            store.upsert_note(note)
-        else:
-            store.supersede_note(prior.id, note, org_id)  # append-only chain
-        store.add_edges(org_id, entity_edges(note))
-        store.mark_overview_done(
-            org_id, project, contributors_hash=digest, note_id=note.id
-        )
+        try:
+            with store.transaction() as db:
+                store.lock_wiki_project(org_id, db=db, exclusive=prior is None)
+                if not store.wiki_sources_present(org_id, note.evidence, db=db):
+                    continue
+                if prior is None:
+                    if _current_overview(store, org_id, project, db=db) is not None:
+                        continue
+                    store.insert_note(note, db=db)
+                else:
+                    store.lock_live_note(prior.id, org_id, expected=prior, db=db)
+                    store.supersede_note(prior.id, note, org_id, db=db)
+                store.add_edges(org_id, entity_edges(note), db=db)
+                store.mark_overview_done(
+                    org_id, project, contributors_hash=digest, note_id=note.id, db=db
+                )
+        except (StaleNoteError, NoteNotFoundError, OrgNotFoundError):
+            continue  # A later pass can reconsider the current article.
         stats.written += 1
         written += 1
 

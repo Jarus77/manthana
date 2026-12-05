@@ -40,6 +40,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import Cookie, FastAPI, Request
@@ -72,9 +73,10 @@ from .pages import (
     project_page,
 )
 from .signup import set_session_cookie
-from .store import ServerStore
+from .store import ServerStore, StaleNoteError
 from .teach import NoteNotFoundError, confirm, create, edit, revert
 from .ui import COOKIE, ConsoleSession, scope_org, session_for
+from .wiki_ui import wiki_teaching
 
 _log = logging.getLogger(__name__)
 
@@ -526,7 +528,14 @@ def mount_wiki_api(
         return {"versions": _jsonable(versions), "org_id": org_id}
 
     # ── teaching: human writes that outrank the AI ───────────────────────
+    _teach = partial(wiki_teaching, config, store)
+
+    @app.exception_handler(StaleNoteError)
+    async def _conflict(_request: Request, exc: StaleNoteError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc), "head": _jsonable(exc.head)}, status_code=409)
+
     class EditBody(BaseModel):
+        base_version: int | None = None
         org_id: str = ""
         title: str
         body: str
@@ -539,9 +548,11 @@ def mount_wiki_api(
         project: str = ""
 
     class OrgBody(BaseModel):
+        base_version: int | None = None
         org_id: str = ""
 
     class RevertBody(BaseModel):
+        base_version: int | None = None
         org_id: str = ""
         to_version_id: str
 
@@ -550,19 +561,17 @@ def mount_wiki_api(
         body: CreateBody, manthana_admin: Annotated[str, Cookie()] = ""
     ) -> dict[str, Any]:
         """Add knowledge the sessions never produced — what was only in a head."""
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
-        try:
-            kind = NoteKind(body.kind)
-        except ValueError:
-            raise ApiError(422, f"unknown note kind: {body.kind}") from None
-        if not body.title.strip() or not body.body.strip():
-            raise ApiError(422, "title and body are required")
-        note = create(
-            store, org_id, kind=kind, title=body.title, body=body.body,
-            author=sess.author, project=body.project,
-        )
+        with _teach(manthana_admin, body.org_id, "new") as (db, org_id, author):
+            try:
+                kind = NoteKind(body.kind)
+            except ValueError:
+                raise ApiError(422, f"unknown note kind: {body.kind}") from None
+            if not body.title.strip() or not body.body.strip():
+                raise ApiError(422, "title and body are required")
+            note = create(
+                store, org_id, kind=kind, title=body.title, body=body.body,
+                author=author, project=body.project, db=db,
+            )
         return {"note": _jsonable(note), "org_id": org_id}
 
     @app.post(f"{API}/notes/{{note_id}}/edit")
@@ -571,13 +580,12 @@ def mount_wiki_api(
     ) -> dict[str, Any]:
         """Correct a claim. The saved version is human-authored and
         authoritative — the consolidator may dispute it, never overwrite it."""
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
         try:
-            note = edit(
-                store, org_id, note_id, title=body.title, body=body.body, author=sess.author
-            )
+            with _teach(manthana_admin, body.org_id, note_id) as (db, org_id, author):
+                note = edit(
+                    store, org_id, note_id, title=body.title, body=body.body, author=author,
+                    base_version=body.base_version, db=db,
+                )
         except NoteNotFoundError:
             raise ApiError(404, "note not found in this org") from None
         return {"note": _jsonable(note), "org_id": org_id}
@@ -587,11 +595,10 @@ def mount_wiki_api(
         note_id: str, body: OrgBody, manthana_admin: Annotated[str, Cookie()] = "",
     ) -> dict[str, Any]:
         """Vouch for an AI note as-is — trust changes, the text does not."""
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
         try:
-            note = confirm(store, org_id, note_id, author=sess.author)
+            with _teach(manthana_admin, body.org_id, note_id) as (db, org_id, author):
+                note = confirm(store, org_id, note_id, author=author,
+                               base_version=body.base_version, db=db)
         except NoteNotFoundError:
             raise ApiError(404, "note not found in this org") from None
         return {"note": _jsonable(note), "org_id": org_id}
@@ -601,13 +608,12 @@ def mount_wiki_api(
         note_id: str, body: RevertBody, manthana_admin: Annotated[str, Cookie()] = "",
     ) -> dict[str, Any]:
         """Undo a bad edit by restoring earlier text as a NEW human version."""
-        sess = _session(manthana_admin)
-        sess.require_write()
-        org_id = _org(sess, body.org_id)
         try:
-            note = revert(
-                store, org_id, note_id, to_version_id=body.to_version_id, author=sess.author
-            )
+            with _teach(manthana_admin, body.org_id, note_id) as (db, org_id, author):
+                note = revert(
+                    store, org_id, note_id, to_version_id=body.to_version_id, author=author,
+                    base_version=body.base_version, db=db,
+                )
         except NoteNotFoundError:
             raise ApiError(404, "note not found in this org") from None
         return {"note": _jsonable(note), "org_id": org_id}

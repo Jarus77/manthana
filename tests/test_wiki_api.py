@@ -519,14 +519,16 @@ def test_legacy_engineer_cannot_edit_after_activation() -> None:
 def test_engineer_edit_creates_a_human_version_attributed_to_them() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
+    uid = "member-priya"
+    _login(client, named_member_token(store, config.jwt_secret, "o1", uid, "engineer"))
     resp = client.post(
         f"{API}/notes/kn-1/edit", json={"title": "Pin torch 2.4.1", "body": "2.5 still breaks."}
     )
     assert resp.status_code == 200
     note = resp.json()["note"]
     assert note["source"] == "human"
-    assert note["author"] == ENG  # the colleague who corrected it, not "engineer"
+    assert note["author"] == uid
+    assert note["evidence"] == ["c1"]
     assert note["supersedes"] == "kn-1"
 
 

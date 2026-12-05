@@ -163,7 +163,8 @@ def test_engineer_sees_who_they_are_signed_in_as() -> None:
 def test_engineer_edit_is_authoritative_and_attributed() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
+    uid = "member-priya"
+    _login(client, named_member_token(store, config.jwt_secret, "o1", uid, "engineer"))
     resp = client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "Pin torch 2.6",
@@ -172,7 +173,8 @@ def test_engineer_edit_is_authoritative_and_attributed() -> None:
     assert resp.status_code == 303
     live = store.query_notes("o1")[0]
     assert live.source == NoteSource.human
-    assert live.author == ENG  # the colleague's own name, not "founder"/"admin"
+    assert live.author == uid
+    assert live.actors == [ENG]  # provenance still names the capture actor
     assert live.title == "Pin torch 2.6" and live.version == 2
 
 

@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
+from manthana.server.auth import issue_founder_token
 from manthana.server.founder import run_query
 from manthana.server.llm import ScriptedProvider
 from manthana.server.storage import InMemoryObjectStore
@@ -120,6 +121,17 @@ def test_session_detail_shows_digest_not_raw() -> None:
     assert "/app/webhook.py" in page  # files touched
     missing = client.get("/ui/session", params={"org_id": "acme", "compaction_id": "nope"})
     assert missing.status_code == 404
+
+
+def test_read_only_founder_cookie_can_still_follow_a_session_link() -> None:
+    client, _, config = _make(privacy="open")
+    token = issue_founder_token(config.jwt_secret, org_id="acme")
+    assert client.post("/ui/api/wiki/login", json={"token": token}).is_success
+    assert client.post("/ui/api/wiki/notes", json={
+        "kind": "decision", "title": "Change", "body": "Proposal",
+    }).status_code == 403
+    response = client.get("/ui/session", params={"org_id": "acme", "compaction_id": "c1"})
+    assert response.status_code == 200 and "task number 1" in response.text
 
 
 def test_sessions_filter_by_project_and_requires_login() -> None:

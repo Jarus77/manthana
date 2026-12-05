@@ -325,9 +325,9 @@ def test_teaching_routes_require_auth_and_write_nothing() -> None:
 
 
 def test_edit_creates_human_version_and_supersedes() -> None:
-    client, store, _ = _make()
+    client, store, config = _make()
     _seed(store)
-    _login(client)
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     resp = client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "Pin torch 2.6",
@@ -338,7 +338,7 @@ def test_edit_creates_human_version_and_supersedes() -> None:
     assert resp.headers["location"] == "/ui/page/project/bench?org_id=o1"  # back where we were
     live = store.query_notes("o1")
     assert len(live) == 1
-    assert live[0].source == NoteSource.human and live[0].author == "admin"
+    assert live[0].source == NoteSource.human and live[0].author == "owner-o1"
     assert live[0].title == "Pin torch 2.6" and live[0].version == 2
     old = store.get_note("kn-1", "o1")
     assert old is not None and old.status == NoteStatus.superseded
@@ -346,9 +346,9 @@ def test_edit_creates_human_version_and_supersedes() -> None:
 
 def test_edit_redirect_refuses_offsite_back_url() -> None:
     # `back` is caller-supplied; it must never become an open redirect.
-    client, store, _ = _make()
+    client, store, config = _make()
     _seed(store)
-    _login(client)
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     resp = client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "t", "body": "b",
@@ -359,14 +359,14 @@ def test_edit_redirect_refuses_offsite_back_url() -> None:
 
 
 def test_confirm_marks_established_without_new_version() -> None:
-    client, store, _ = _make()
+    client, store, config = _make()
     _seed(store)
-    _login(client)
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     resp = client.post("/ui/note/confirm", data={"org_id": "o1", "note_id": "kn-1"})
     assert resp.status_code == 303
     note = store.get_note("kn-1", "o1")
     assert note is not None
-    assert note.status == NoteStatus.established and note.confirmed_by == "admin"
+    assert note.status == NoteStatus.established and note.confirmed_by == "owner-o1"
     assert note.version == 1  # endorsement, not an edit
     # And the page now shows the confirmed badge instead of a Confirm button.
     page = client.get("/ui/note/kn-1?org_id=o1")
@@ -374,9 +374,9 @@ def test_confirm_marks_established_without_new_version() -> None:
 
 
 def test_new_note_is_created_and_validated() -> None:
-    client, store, _ = _make()
+    client, store, config = _make()
     _seed(store)
-    _login(client)
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     bad = client.post(
         "/ui/note/new",
         data={"org_id": "o1", "kind": "not-a-kind", "title": "t", "body": "b"},
@@ -399,9 +399,9 @@ def test_new_note_is_created_and_validated() -> None:
 
 
 def test_revert_restores_text_as_new_version() -> None:
-    client, store, _ = _make()
+    client, store, config = _make()
     _seed(store)
-    _login(client)
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "Bad edit", "body": "wrong"},
@@ -419,9 +419,9 @@ def test_revert_restores_text_as_new_version() -> None:
 
 
 def test_history_page_offers_revert_for_old_versions_only() -> None:
-    client, store, _ = _make()
+    client, store, config = _make()
     _seed(store)
-    _login(client)
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     client.post(
         "/ui/note/edit",
         data={"org_id": "o1", "note_id": "kn-1", "title": "v2", "body": "second"},

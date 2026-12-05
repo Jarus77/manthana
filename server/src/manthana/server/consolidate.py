@@ -49,6 +49,7 @@ from manthana.skills.retrieval import rank_scored
 from .enrich.coerce import extract_json, str_list
 from .graph import cooccurrence_edges, entity_edges
 from .metering import MeteredProvider, QuotaExceededError
+from .store import NoteNotFoundError, OrgNotFoundError, StaleNoteError
 from .vectors import ensure_note_vectors
 
 if TYPE_CHECKING:
@@ -543,17 +544,29 @@ def consolidate_org(
             continue
 
         plan = apply_verdicts(compaction, candidates, data, org_id=org_id, now=now)
-        for note in plan.upserts:
-            store.upsert_note(note)
-        for old_id, new_version in plan.supersedes:
-            store.supersede_note(old_id, new_version, org_id)
-        # Phase 2: every note this pass touched gets `mentions` edges to the
-        # files/libraries/concepts it names — the first reader those entity
-        # lists have ever had.
-        for note in [*plan.upserts, *(nv for _old, nv in plan.supersedes)]:
-            plan.edges.extend(entity_edges(note))
-        store.add_edges(org_id, plan.edges)
-        store.mark_consolidated(org_id, compaction.id)
+        try:
+            with store.transaction() as db:
+                store.lock_wiki_project(org_id, db=db)
+                if not store.wiki_sources_present(org_id, [compaction.id], db=db):
+                    continue
+                # Every edge and verdict came from these exact snapshots. Acquire
+                # multiple predecessor locks in ID order before applying any writes.
+                for candidate in sorted(candidates, key=lambda n: n.id):
+                    store.lock_live_note(candidate.id, org_id, expected=candidate, db=db)
+                existing = {n.id for n in candidates}
+                for note in plan.upserts:
+                    if note.id in existing:
+                        store.upsert_note(note, db=db)
+                    else:
+                        store.insert_note(note, db=db)
+                    plan.edges.extend(entity_edges(note))
+                for old_id, successor in plan.supersedes:
+                    store.supersede_note(old_id, successor, org_id, db=db)
+                    plan.edges.extend(entity_edges(successor))
+                store.add_edges(org_id, plan.edges, db=db)
+                store.mark_consolidated(org_id, compaction.id, db=db)
+        except (StaleNoteError, NoteNotFoundError, OrgNotFoundError):
+            continue  # Retry a fresh adjudication on the next pass.
         stats.consolidated += 1
         stats.new_notes += plan.new_notes
         stats.supported += plan.supported
