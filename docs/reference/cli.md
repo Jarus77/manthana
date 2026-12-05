@@ -267,6 +267,20 @@ For an existing database, or whenever you set `MANTHANA_SERVER_DB_URL`, run
 environment and `--data` directory for both commands. `migrate` upgrades the
 schema to the packaged revision. `serve` checks that revision before starting.
 
+When upgrading an existing database to the project ID registry, pause project
+deletions on every replica and wait for in-flight deletions to write their final
+purge audits. Run `MANTHANA_PROJECT_ID_MIGRATION=deletes-drained manthana-server migrate`
+while deletions are paused. Other traffic can continue. If a deletion was
+interrupted, reconcile its final audit from the deletion record before proceeding.
+If the original project history cannot be established, drain the old servers
+and rotate the JWT signing secret before reissuing credentials.
+
+If the migration reports that a live project reused a deleted ID, drain all
+older server replicas and rerun with `MANTHANA_PROJECT_ID_MIGRATION=offline`.
+Bring up upgraded replicas and mint fresh credentials for the replacement project.
+Unrelated projects retain their credentials. Use the setting for this migration
+invocation only. Fresh installations skip this step.
+
 `quickstart` and `serve` accept the following flags.
 
 | Flag | Default | Meaning |
@@ -344,7 +358,9 @@ The `google:` prefix is reserved for Google subjects.
 The command creates or updates that person's project seat and prints a secret login
 token. Roles are `engineer` and `founder`. Reuse the same UID when issuing another
 token for the same person. Deliver the token privately for use at `/login`. Its
-lifetime follows the server session setting. This flow works offline.
+lifetime follows the server session setting. This flow works offline. After the
+project ID registry upgrade, reissue existing offline-seat credentials with this
+command. Recreating a purged UID starts a new account session history.
 
 ### `manthana-server invites <ORG_ID> [--data <dir>]`
 

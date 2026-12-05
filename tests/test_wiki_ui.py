@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import (
     EngineeringCompaction,
@@ -295,6 +296,7 @@ def test_api_ask_is_org_scoped_and_audited() -> None:
     assert store.list_founder_audit("o1")  # the ask is on the record
 
     # A founder token for another org is refused.
+    store.create_org("o2", "Other")
     other = issue_founder_token(config.jwt_secret, org_id="o2")
     denied = client2.post(
         "/v1/founder/ask",
@@ -436,7 +438,7 @@ def test_founder_cannot_teach_another_org() -> None:
     _seed(store)
     store.create_org("o2", "Other")
     store.upsert_note(_note("kn-9", org_id="o2", title="Other org's note"))
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     resp = client.post(
         "/ui/note/edit",
         data={"org_id": "o2", "note_id": "kn-9", "title": "hijacked", "body": "x"},

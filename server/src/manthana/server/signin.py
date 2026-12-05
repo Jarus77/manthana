@@ -28,6 +28,7 @@ from sqlmodel import Session, col
 from .auth import (
     ActiveSession,
     AuthError,
+    UserSessionClaims,
     google_controls_mailbox,
     sign_auth_reference,
     verify_auth_reference,
@@ -483,7 +484,7 @@ def grant_pending(db: Session, profile: VerifiedIdentity, org_id: str, role: str
 
 def finish_signin(
     db: Session, profile: VerifiedIdentity, *, invite: str | None,
-    selection: ActiveSession | None = None,
+    selection: UserSessionClaims | None = None,
 ) -> PendingSignup | ActiveSession | VerifyInviteMailbox:
     _active(db)
     if invite:
@@ -514,7 +515,7 @@ def finish_signin(
     if user is None or not (choices := project_choices(db, user.id)):
         return PendingSignup(profile)
     choice = choices[0]
-    if selection and selection.user_id == user.id:
+    if selection and selection.user_id == user.id and selection.incarnation == user.incarnation:
         choice = next((p for p in choices if p["org_id"] == selection.org_id), choice)
     return ActiveSession(user.id, choice["org_id"], choice["role"])
 
@@ -596,6 +597,9 @@ def link_actor(
         raise AuthError("Recent provider sign-in required")
     if db.get(OrgRow, session.org_id, with_for_update=True) is None:
         raise AuthError("Unknown project")
+    # The project lock fences removal of its member. Taking a user lock here
+    # would invert the provider-key/user lock order when attaching the identity.
+    session.require_current_account(db, lock=False)
     if db.get(ProjectMembershipRow, (session.org_id, session.user_id),
               with_for_update=True) is None:
         raise AuthError("Current membership required")

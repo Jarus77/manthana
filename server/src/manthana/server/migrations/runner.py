@@ -367,6 +367,7 @@ def prepare_upgrade(
         list(scripts.iterate_revisions(destination.revision, current or _BASE))
     except CommandError as exc:
         raise SchemaMismatch("Unknown target or attempted downgrade") from exc
+    ctx.opts["fresh_install"] = current is None and not adopted
     if adopted:
         record_origin(conn, "adopted")
         ctx.stamp(scripts, _BASE)

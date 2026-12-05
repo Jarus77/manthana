@@ -265,6 +265,15 @@ class ServerStore:
                 ProjectIdRow.id == org_id, col(ProjectIdRow.live_id).is_(None)
             )).first() is not None
 
+    def project_generation(self, org_id: str, *, db: DBSession | None = None) -> str | None:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            allocation = session.get(ProjectIdRow, org_id)
+            if allocation is None:
+                raise OrgNotFoundError(f"Unknown project {org_id!r}")
+            if allocation.live_id is None:
+                raise RetiredProjectIdError(f"Project ID {org_id!r} is retired")
+            return allocation.generation
+
     def create_team(
         self, team_id: str, org_id: str, name: str, *, db: DBSession | None = None
     ) -> None:
@@ -453,7 +462,7 @@ class ServerStore:
             )
             return [r.object_key for r in rows if r.object_key]
 
-    def delete_org(self, org_id: str) -> dict[str, int]:
+    def delete_org(self, org_id: str, *, db: DBSession | None = None) -> dict[str, int]:
         """Delete every row belonging to an org, in ONE transaction.
 
         Unlike ``delete_compactions`` — which removes SOME compactions and so has to
@@ -477,7 +486,7 @@ class ServerStore:
             return int(getattr(result, "rowcount", 0) or 0)
 
         deleted: dict[str, int] = {}
-        with self.transaction() as db:
+        with self._write(db) as db:
             legacy = foundation_phase(db) == "legacy"
             if legacy and db.connection().dialect.name == "postgresql":
                 # Stabilize v0.7.9 login moves while testing final ownership and deleting.
@@ -1759,12 +1768,13 @@ class ServerStore:
         sample_ids: list[str],
         actor: str = "admin",
         error: str | None = None,
+        db: DBSession | None = None,
     ) -> str:
         """Append an audit row for a purge. Dry runs are audited too — knowing
         someone probed for deletable rows is itself of governance interest, and it
         ties a later confirmed delete back to the preview it was based on."""
         audit_id = f"pg-{uuid.uuid4().hex[:12]}"
-        with DBSession(self._engine) as db:
+        with self._write(db) as db:
             db.merge(
                 PurgeAuditRow(
                     id=audit_id,
@@ -1781,7 +1791,6 @@ class ServerStore:
                     },
                 )
             )
-            db.commit()
         return audit_id
 
     def list_purge_audit(self, org_id: str, *, limit: int = 100) -> list[PurgeAuditRow]:

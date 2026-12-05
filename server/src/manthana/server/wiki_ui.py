@@ -581,6 +581,7 @@ def mount_wiki_ui(
         sess = _sess(cookie)
         if sess is None:
             return RedirectResponse(url="/ui/login", status_code=303)
+        sess.require_write()
         return sess, _default_org(store, sess, org_id)
 
     def _after(back: str, org_id: str) -> Response:

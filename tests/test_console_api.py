@@ -20,6 +20,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -109,7 +110,7 @@ def test_a_founder_asking_for_another_org_gets_their_own(path: str) -> None:
     """
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    client.cookies.set(COOKIE, named_founder_token(store, _SECRET, "org-a"))
 
     resp = client.get(f"{API}{path}", params={"org_id": "org-b"})
 
@@ -338,7 +339,7 @@ def test_exhausted_invites_are_not_listed() -> None:
         "spent", org_id="org-a", team_id="org-a-core", uses=0,
         expires_at=datetime.now(UTC) + timedelta(days=7),
     )
-    _as_founder(client, "org-a")
+    client.cookies.set(COOKIE, named_founder_token(store, _SECRET, "org-a"))
 
     body = client.get(f"{API}/invites", params={"org_id": "org-a"}).json()
     codes = {i["code"] for i in body["invites"]}

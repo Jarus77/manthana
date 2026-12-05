@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -65,6 +66,10 @@ def _seed_two_orgs(store: ServerStore) -> None:
         store.ingest_compaction(_comp(f"b{i}", f"b{i}@b.com"), org_id="org-b", team_id="t1")
 
 
+def _named_auth(store: ServerStore, org: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {named_founder_token(store, _SECRET, org)}"}
+
+
 def _founder_auth(org: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {issue_founder_token(_SECRET, org_id=org)}"}
 
@@ -83,7 +88,8 @@ def test_founder_token_roundtrip_and_scope_exclusivity() -> None:
 
 
 def test_mint_founder_token_requires_admin() -> None:
-    client, *_ = _make()
+    client, _, store, _ = _make()
+    store.create_org("org-a", "Org A")
     assert client.post("/v1/admin/founder-tokens", json={"org_id": "o"}).status_code == 401
     resp = client.post("/v1/admin/founder-tokens", json={"org_id": "org-a"}, headers=ADMIN)
     assert resp.is_success
@@ -240,9 +246,9 @@ def _two_orgs_with_teams() -> tuple[TestClient, ServerStore]:
 
 
 def test_founder_mints_an_invite_for_their_own_org() -> None:
-    client, _ = _two_orgs_with_teams()
+    client, store = _two_orgs_with_teams()
     resp = client.post(
-        "/v1/founder/invites", json={"org_id": "org-a"}, headers=_founder_auth("org-a")
+        "/v1/founder/invites", json={"org_id": "org-a"}, headers=_named_auth(store, "org-a")
     )
     assert resp.status_code == 200
     code = resp.json()["code"]
@@ -255,16 +261,16 @@ def test_founder_mints_an_invite_for_their_own_org() -> None:
 
 
 def test_founder_cannot_mint_into_another_org() -> None:
-    client, _ = _two_orgs_with_teams()
+    client, store = _two_orgs_with_teams()
     # org-a's founder naming org-b in the body is refused by check_org.
     resp = client.post(
-        "/v1/founder/invites", json={"org_id": "org-b"}, headers=_founder_auth("org-a")
+        "/v1/founder/invites", json={"org_id": "org-b"}, headers=_named_auth(store, "org-a")
     )
     assert resp.status_code == 403
 
 
 def test_founder_invite_needs_a_founder_or_admin_token() -> None:
-    client, _ = _two_orgs_with_teams()
+    client, store = _two_orgs_with_teams()
     assert client.post("/v1/founder/invites", json={"org_id": "org-a"}).status_code == 401
     # An engineer/team token is scope 'agent', not 'founder' → rejected.
     team = issue_team_token(_SECRET, org_id="org-a", team_id="core", actor="e@a.com")
@@ -276,37 +282,39 @@ def test_founder_invite_needs_a_founder_or_admin_token() -> None:
 
 
 def test_founder_lists_only_their_own_orgs_invites() -> None:
-    client, _ = _two_orgs_with_teams()
-    client.post("/v1/founder/invites", json={"org_id": "org-a"}, headers=_founder_auth("org-a"))
-    client.post("/v1/founder/invites", json={"org_id": "org-b"}, headers=_founder_auth("org-b"))
+    client, store = _two_orgs_with_teams()
+    client.post("/v1/founder/invites", json={"org_id": "org-a"},
+                headers=_named_auth(store, "org-a"))
+    client.post("/v1/founder/invites", json={"org_id": "org-b"},
+                headers=_named_auth(store, "org-b"))
 
     a_list = client.get(
-        "/v1/founder/invites", params={"org_id": "org-a"}, headers=_founder_auth("org-a")
+        "/v1/founder/invites", params={"org_id": "org-a"}, headers=_named_auth(store, "org-a")
     ).json()["invites"]
     assert len(a_list) == 1
 
     # org-a's founder cannot list org-b's invites.
     assert client.get(
-        "/v1/founder/invites", params={"org_id": "org-b"}, headers=_founder_auth("org-a")
+        "/v1/founder/invites", params={"org_id": "org-b"}, headers=_named_auth(store, "org-a")
     ).status_code == 403
 
 
 def test_founder_revokes_own_invite_but_not_another_orgs() -> None:
-    client, _ = _two_orgs_with_teams()
+    client, store = _two_orgs_with_teams()
     b_code = client.post(
-        "/v1/founder/invites", json={"org_id": "org-b"}, headers=_founder_auth("org-b")
+        "/v1/founder/invites", json={"org_id": "org-b"}, headers=_named_auth(store, "org-b")
     ).json()["code"]
 
     # org-a's founder cannot revoke org-b's invite — and the 404 doesn't confirm
     # the code exists elsewhere. (check_org fires first: naming org-b is a 403.)
     assert client.post(
         "/v1/founder/invites/revoke", json={"org_id": "org-b", "code": b_code},
-        headers=_founder_auth("org-a"),
+        headers=_named_auth(store, "org-a"),
     ).status_code == 403
     # Even claiming it's their own org, a foreign code is a 404, not a revoke.
     assert client.post(
         "/v1/founder/invites/revoke", json={"org_id": "org-a", "code": b_code},
-        headers=_founder_auth("org-a"),
+        headers=_named_auth(store, "org-a"),
     ).status_code == 404
     # org-b's own code is still live.
     assert client.post("/v1/enroll", json={"code": b_code, "actor": "e@b.com"}).status_code == 200
@@ -314,7 +322,7 @@ def test_founder_revokes_own_invite_but_not_another_orgs() -> None:
     # org-b's founder revokes their own → the code stops working.
     assert client.post(
         "/v1/founder/invites/revoke", json={"org_id": "org-b", "code": b_code},
-        headers=_founder_auth("org-b"),
+        headers=_named_auth(store, "org-b"),
     ).status_code == 200
 
 
@@ -344,7 +352,7 @@ def test_founder_invite_team_defaults_to_core_and_accepts_an_explicit_one() -> N
     store.create_team("registered", "org-a", "Registered team")
 
     default = client.post(
-        "/v1/founder/invites", json={"org_id": "org-a"}, headers=_founder_auth("org-a")
+        "/v1/founder/invites", json={"org_id": "org-a"}, headers=_named_auth(store, "org-a")
     )
     assert default.status_code == 200 and default.json()["team_id"] == "core"
 
@@ -352,13 +360,13 @@ def test_founder_invite_team_defaults_to_core_and_accepts_an_explicit_one() -> N
     # the org boundary (not the team) is what check_org enforces.
     chosen = client.post(
         "/v1/founder/invites", json={"org_id": "org-a", "team_id": "platform"},
-        headers=_founder_auth("org-a"),
+        headers=_named_auth(store, "org-a"),
     )
     assert chosen.status_code == 200 and chosen.json()["team_id"] == "platform"
 
 
 def test_admin_token_can_still_drive_the_founder_invite_endpoints() -> None:
     # The operator (admin token) retains full access — check_org allows any org.
-    client, _ = _two_orgs_with_teams()
+    client, store = _two_orgs_with_teams()
     resp = client.post("/v1/founder/invites", json={"org_id": "org-a"}, headers=ADMIN)
     assert resp.status_code == 200

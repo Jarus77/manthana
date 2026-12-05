@@ -235,7 +235,7 @@ def mount_console_api(app: FastAPI, config: ServerConfig, store: ServerStore) ->
             "org_id": scoped,
             "invites": [
                 {
-                    "code": inv.code,
+                    **({} if sess.read_only else {"code": inv.code}),
                     "team_id": inv.team_id,
                     "actor": inv.actor,
                     "uses_left": inv.uses_left,
@@ -563,6 +563,7 @@ def mount_console_write_api(
         ``mine-status``. Mining a real corpus took long enough that the gateway
         returned 504 before the founder saw anything."""
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         # Pre-check the budget so an exhausted org gets its 429 on THIS click,
         # rather than a silent no-op in the background.
@@ -633,6 +634,7 @@ def mount_console_write_api(
         team invite.
         """
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         bound = body.actor.strip() or None
         code = secrets.token_urlsafe(8)
@@ -657,6 +659,7 @@ def mount_console_write_api(
         body: RevokeBody, manthana_admin: Annotated[str, Cookie()] = ""
     ) -> dict[str, Any]:
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         # Scoped twice on purpose: the claimed org is forced to the caller's, and
         # revoke_invite re-checks the code belongs to it.
@@ -673,6 +676,7 @@ def mount_console_write_api(
         store. A founder who assumes they can come back for it would be stuck.
         """
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         actor = body.actor.strip()
         if not actor:
@@ -680,7 +684,8 @@ def mount_console_write_api(
         return {
             "org_id": org_id,
             "actor": actor,
-            "token": issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor),
+            "token": issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor,
+                                     generation=store.project_generation(org_id)),
             "login_url": f"{config.public_url}/login",
         }
 

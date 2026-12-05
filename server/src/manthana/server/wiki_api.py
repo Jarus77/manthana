@@ -551,6 +551,7 @@ def mount_wiki_api(
     ) -> dict[str, Any]:
         """Add knowledge the sessions never produced — what was only in a head."""
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         try:
             kind = NoteKind(body.kind)
@@ -571,6 +572,7 @@ def mount_wiki_api(
         """Correct a claim. The saved version is human-authored and
         authoritative — the consolidator may dispute it, never overwrite it."""
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         try:
             note = edit(
@@ -586,6 +588,7 @@ def mount_wiki_api(
     ) -> dict[str, Any]:
         """Vouch for an AI note as-is — trust changes, the text does not."""
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         try:
             note = confirm(store, org_id, note_id, author=sess.author)
@@ -599,6 +602,7 @@ def mount_wiki_api(
     ) -> dict[str, Any]:
         """Undo a bad edit by restoring earlier text as a NEW human version."""
         sess = _session(manthana_admin)
+        sess.require_write()
         org_id = _org(sess, body.org_id)
         try:
             note = revert(

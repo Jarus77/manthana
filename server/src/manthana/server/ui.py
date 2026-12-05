@@ -161,6 +161,16 @@ class ConsoleSession:
     user_id: str | None = None
     expires_at: int | None = None
 
+    read_only: bool = False
+
+    def check_org(self, org_id: str) -> None:
+        if self.org_id is not None and self.org_id != org_id:
+            raise HTTPException(403, "Credential is not valid for this org")
+
+    def require_write(self) -> None:
+        if self.read_only:
+            raise HTTPException(403, "Named founder sign-in required")
+
     @property
     def is_engineer(self) -> bool:
         return self.role == "engineer"
@@ -207,6 +217,10 @@ def session_for(
                 if lock_membership:
                     # Serialize promotions within the project and lock in purge order.
                     session.get(OrgRow, claims.org_id, with_for_update=True)
+                try:
+                    claims.require_current_account(session)
+                except AuthError:
+                    return None
                 member = session.get(ProjectMembershipRow, (claims.org_id, claims.user_id),
                                      with_for_update=lock_membership)
                 if member is None:
@@ -220,7 +234,11 @@ def session_for(
     except AuthError:
         pass
     else:
-        return ConsoleSession(role="founder", org_id=founder.org_id)
+        read_only = False
+        if store is not None:
+            with nullcontext(db) if db is not None else Session(store.engine) as session:
+                read_only = foundation_phase(session, read_only=True) == "active"
+        return ConsoleSession(role="founder", org_id=founder.org_id, read_only=read_only)
     try:
         engineer = verify_engineer_token(config.jwt_secret, cookie, store=store, db=db)
     except AuthError:
@@ -439,7 +457,7 @@ def mount_ui(
         # coding sessions start flowing INTO the wiki. Self-serve, scoped to this
         # founder's own org — the whole point is a startup grows its team without
         # asking the operator for anything.
-        pending = [inv for inv in _invites_for(orgs) if inv.uses_left > 0]
+        pending = [] if sess.read_only else [inv for inv in _invites_for(orgs) if inv.uses_left > 0]
         pending_rows = "".join(
             f"<tr><td class='muted'>{_e(inv.org_id)}</td><td>{_e(inv.team_id)}</td>"
             f"<td>{_e(inv.actor or '(open)')}</td><td>{inv.uses_left}</td>"
@@ -478,6 +496,8 @@ def mount_ui(
         # ENGINEER — domain ownership is not authorisation to read the company's
         # costs and audit trail — so this is where a founder deliberately hands
         # someone the full console.
+        if sess.read_only:
+            invites = team_access = ""
         members = ""
         if config.enable_self_serve_signup:
             member_rows = "".join(
@@ -528,6 +548,7 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
+        sess.require_write()
         org_id = _scope_org(sess, org_id)  # a founder is forced to their own org
         bound_actor = actor.strip() or None
         code = secrets.token_urlsafe(8)
@@ -565,6 +586,7 @@ def mount_ui(
             return sess
         # Scope BOTH the claimed org and the store call: a founder can only revoke
         # within their own org, and revoke_invite re-checks the code belongs to it.
+        sess.require_write()
         org_id = _scope_org(sess, org_id)
         store.revoke_invite(code, org_id=org_id)
         return RedirectResponse(url="/ui", status_code=303)
@@ -584,6 +606,7 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
+        sess.require_write()
         org_id = _scope_org(sess, org_id)
         actor = actor.strip()
         if not actor:
@@ -592,7 +615,8 @@ def mount_ui(
                       "<p><a href='/ui'>← console</a></p>"),
                 status_code=422,
             )
-        token = issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor)
+        token = issue_engineer_token(config.jwt_secret, org_id=org_id, actor=actor,
+                                     generation=store.project_generation(org_id))
         body = (
             f"<h3>Wiki login for {_e(actor)}</h3>"
             "<p>Send them this token and the link. Sign-in is the token itself — "
@@ -865,6 +889,7 @@ def mount_ui(
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
+        sess.require_write()
         org_id = _scope_org(sess, org_id)
         # Pre-check the budget so an exhausted org still gets its 429 on THIS click
         # rather than a silent no-op in the background.

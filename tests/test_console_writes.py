@@ -20,12 +20,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
 from manthana.server.auth import (
     issue_engineer_token,
-    issue_founder_token,
     issue_user_session,
     verify_engineer_token,
 )
@@ -78,9 +78,9 @@ def _seed(store: ServerStore) -> None:
             store.ingest_compaction(_comp(f"{org}-c{i}", actor), org_id=org, team_id=f"{org}-core")
 
 
-def _as_founder(client, org_id: str) -> None:
+def _as_founder(client, store, org_id: str) -> None:
     client.cookies.clear()
-    client.cookies.set(COOKIE, issue_founder_token(_SECRET, org_id=org_id))
+    client.cookies.set(COOKIE, named_founder_token(store, _SECRET, org_id))
 
 
 def _as_engineer(client, org_id: str) -> None:
@@ -104,7 +104,7 @@ def test_exhausted_budget_returns_numbers_not_prose() -> None:
     from manthana.server.metering import month_key
 
     store.add_llm_usage("org-a", month_key(), input_tokens=1, output_tokens=1, est_cost_usd=5.0)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     resp = client.post(f"{API}/query", json={"org_id": "org-a", "query": "what happened?"})
 
@@ -126,7 +126,7 @@ def test_mining_refuses_up_front_when_the_budget_is_gone() -> None:
     from manthana.server.metering import month_key
 
     store.add_llm_usage("org-a", month_key(), input_tokens=1, output_tokens=1, est_cost_usd=9.0)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     resp = client.post(f"{API}/mine", json={"org_id": "org-a"})
 
@@ -156,7 +156,7 @@ def test_writes_are_forced_to_the_callers_own_org(method: str, path: str, body: 
     org-b — whether it succeeds or fails, it must have been about org-a."""
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     resp = _call(client, method, path, body)
 
@@ -174,7 +174,7 @@ def test_invite_points_at_the_orgs_real_team_not_the_literal_core() -> None:
     org happened to own that row."""
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     code = client.post(f"{API}/invites", json={"org_id": "org-a"}).json()["code"]
 
@@ -187,7 +187,7 @@ def test_invite_points_at_the_orgs_real_team_not_the_literal_core() -> None:
 def test_open_and_bound_invites_differ_in_the_way_that_matters() -> None:
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     shared = client.post(f"{API}/invites", json={"org_id": "org-a"}).json()
     bound = client.post(f"{API}/invites", json={"org_id": "org-a", "actor": "new@a.com"}).json()
@@ -202,9 +202,9 @@ def test_open_and_bound_invites_differ_in_the_way_that_matters() -> None:
 def test_revoking_is_scoped_to_the_callers_org() -> None:
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-b")
+    _as_founder(client, store, "org-b")
     victim = client.post(f"{API}/invites", json={"org_id": "org-b"}).json()["code"]
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     client.post(f"{API}/invites/revoke", json={"org_id": "org-b", "code": victim})
 
@@ -216,7 +216,7 @@ def test_revoking_is_scoped_to_the_callers_org() -> None:
 def test_engineer_token_is_scoped_and_names_its_holder() -> None:
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     body = client.post(
         f"{API}/engineer-token", json={"org_id": "org-b", "actor": "new@a.com"}
@@ -232,7 +232,7 @@ def test_engineer_token_requires_an_actor() -> None:
     one would defeat the point."""
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
     assert client.post(
         f"{API}/engineer-token", json={"org_id": "org-a", "actor": "  "}
     ).status_code == 422
@@ -269,7 +269,7 @@ def test_promotion_works_and_stays_inside_the_org() -> None:
 def test_mining_starts_a_run() -> None:
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     body = client.post(f"{API}/mine", json={"org_id": "org-a"}).json()
 
@@ -318,7 +318,7 @@ def test_no_run_yet_is_a_state_not_an_error() -> None:
     'no run yet' — which the client must be able to render calmly."""
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    _as_founder(client, store, "org-a")
 
     body = client.get(f"{API}/mine-status", params={"org_id": "org-a"}).json()
 

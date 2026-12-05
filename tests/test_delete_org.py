@@ -254,6 +254,19 @@ def test_the_delete_audit_survives_the_delete_that_wrote_it() -> None:
     assert audit[0].dry_run is False and audit[0].deleted > 0
 
 
+def test_delete_rolls_back_when_final_audit_fails(head_store, monkeypatch):
+    head_store.create_org("one", "One")
+
+    def fail_after_sweep(**kwargs):
+        raise RuntimeError("audit unavailable")
+
+    monkeypatch.setattr(head_store, "record_purge_audit", fail_after_sweep)
+    with pytest.raises(RuntimeError, match="audit unavailable"):
+        delete_org(head_store, InMemoryObjectStore(), org_id="one", confirm=True)
+    assert head_store.get_org("one") is not None
+    assert not head_store.is_project_retired("one")
+
+
 def test_unknown_org_is_a_404_not_a_silent_success() -> None:
     client, store, _ = _make()
     resp = client.post(

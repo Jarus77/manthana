@@ -43,7 +43,7 @@ from .auth import (
 from .config import ServerConfig
 from .directory import foundation_phase
 from .store import ServerStore
-from .tables import OrgDomainRow
+from .tables import OrgDomainRow, UserRow
 from .ui import COOKIE
 
 _log = logging.getLogger(__name__)
@@ -186,16 +186,19 @@ def exchange_code_for_profile(
 # create path and the join path drift apart on who becomes a founder.
 
 
-def session_token(config: ServerConfig, *, org_id: str, role: str, actor: str) -> str:
+def session_token(config: ServerConfig, *, org_id: str, role: str, actor: str,
+                  generation: str | None = None) -> str:
     """A browser session for one member. Founders get the org-scoped console token;
     engineers get the wiki token that names them, so their edits stay attributable.
     Both expire in ``session_days``, not a year."""
     if role == "founder":
         return issue_founder_token(
-            config.jwt_secret, org_id=org_id, expires_days=config.session_days
+            config.jwt_secret, org_id=org_id, expires_days=config.session_days,
+            generation=generation,
         )
     return issue_engineer_token(
-        config.jwt_secret, org_id=org_id, actor=actor, expires_days=config.session_days
+        config.jwt_secret, org_id=org_id, actor=actor, expires_days=config.session_days,
+        generation=generation,
     )
 
 
@@ -379,7 +382,7 @@ def redeem_invite_join(
 
 
 def named_cookie(
-    config: ServerConfig, response: Response, session: ActiveSession, *,
+    db: Session, config: ServerConfig, response: Response, session: ActiveSession, *,
     expires_at: int | None = None, session_id: str | None = None, verified_at: int | None = None,
 ) -> Response:
     session_id = session_id or secrets.token_urlsafe(24)
@@ -391,7 +394,7 @@ def named_cookie(
     return set_session_cookie(config, response, issue_user_session(
         config.jwt_secret, user_id=session.user_id, org_id=session.org_id,
         role=session.role, expires_days=config.session_days, expires_at=expires_at,
-        session_id=session_id,
+        session_id=session_id, incarnation=db.get_one(UserRow, session.user_id).incarnation,
     ))
 
 
@@ -438,7 +441,8 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                                                          hosted_domain=profile.get("hd")),
                                       known.org_id)
             token = session_token(
-                config, org_id=known.org_id, role=known.role, actor=email
+                config, org_id=known.org_id, role=known.role, actor=email,
+                generation=store.project_generation(known.org_id, db=db),
             )
             # They followed an invite into a DIFFERENT org. One account belongs to
             # one org, so we cannot honour it — but silently landing them back in
@@ -466,7 +470,8 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
             resp = _to("/ui/home")
             resp.delete_cookie(STATE_COOKIE, path="/ui")
             return set_session_cookie(
-                config, resp, session_token(config, org_id=org_id, role="engineer", actor=email)
+                config, resp, session_token(config, org_id=org_id, role="engineer", actor=email,
+                                            generation=store.project_generation(org_id, db=db))
             )
 
         # 3. New person. Hold the verified profile in a signed cookie while they
@@ -649,7 +654,7 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                     else:
                         resp = _to(landing_path(outcome.role))
                         if actor.uid is None:
-                            named_cookie(config, resp, outcome, verified_at=profile.verified_at)
+                            named_cookie(db, config, resp, outcome, verified_at=profile.verified_at)
                     resp.delete_cookie(STATE_COOKIE, path="/ui")
                     return resp
             try:
@@ -672,7 +677,7 @@ def mount_signup(app: FastAPI, config: ServerConfig, store: ServerStore) -> None
                     elif isinstance(result, ActiveSession):
                         if result.role == "founder":
                             confirm_founder_domain(db, profile, result.org_id)
-                        resp = named_cookie(config, _to(landing_path(result.role)), result,
+                        resp = named_cookie(db, config, _to(landing_path(result.role)), result,
                                             verified_at=profile.verified_at)
                     else:
                         pending = signin.issue_pending(db, config, result.profile, browser)

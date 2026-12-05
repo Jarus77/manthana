@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from auth_helpers import named_founder_token
 from fastapi.testclient import TestClient
 from manthana.schemas import (
     EngineeringCompaction,
@@ -274,7 +275,7 @@ def test_engineer_is_locked_to_their_own_org() -> None:
 def test_founder_can_mint_an_engineer_login_from_the_console() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     page = client.get("/ui")
     assert "Team access to the wiki" in page.text
 
@@ -297,7 +298,7 @@ def test_founder_minting_is_scoped_to_their_org() -> None:
     client, store, config = _make()
     _seed(store)
     store.create_org("o2", "Other")
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     resp = client.post("/ui/engineer-token", data={"org_id": "o2", "actor": "spy@acme.test"})
     assert resp.status_code == 200
     token = resp.text.split("<pre>")[1].split("</pre>")[0].strip()
@@ -308,7 +309,7 @@ def test_founder_minting_is_scoped_to_their_org() -> None:
 def test_api_engineer_token_endpoint_rejects_other_orgs() -> None:
     client, store, config = _make()
     _seed(store)
-    founder = issue_founder_token(config.jwt_secret, org_id="o1")
+    founder = named_founder_token(store, config.jwt_secret, "o1")
     ok = client.post(
         "/v1/engineer-tokens",
         json={"org_id": "o1", "actor": ENG},
@@ -335,7 +336,7 @@ def test_api_engineer_token_endpoint_rejects_other_orgs() -> None:
 def test_founder_creates_an_invite_from_the_console() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
 
     page = client.get("/ui")
     assert "Invite engineers" in page.text  # the section is on the console
@@ -358,7 +359,7 @@ def test_founder_creates_an_invite_from_the_console() -> None:
 def test_console_open_invite_is_multi_use() -> None:
     client, store, config = _make()
     _seed(store)
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
     resp = client.post("/ui/invite", data={"org_id": "o1", "actor": ""})  # blank = open
     assert resp.status_code == 200
     assert "Reusable by the whole team." in resp.text
@@ -368,7 +369,7 @@ def test_console_invite_is_scoped_to_the_founders_org() -> None:
     client, store, config = _make()
     _seed(store)
     store.create_org("o2", "Other")
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
 
     # Ask for o2; the invite must land on o1 regardless of the forged org_id.
     client.post("/ui/invite", data={"org_id": "o2", "actor": "spy@acme.test"})
@@ -387,7 +388,7 @@ def test_console_founder_sees_and_revokes_only_their_own_invites() -> None:
         "foreign", org_id="o2", team_id="core", actor=None, uses=5,
         expires_at=datetime.now(UTC) + timedelta(days=1),
     )
-    _login(client, issue_founder_token(config.jwt_secret, org_id="o1"))
+    _login(client, named_founder_token(store, config.jwt_secret, "o1"))
 
     # The console home lists o1's invites, never o2's foreign code.
     client.post("/ui/invite", data={"org_id": "o1", "actor": ""})

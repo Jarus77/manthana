@@ -405,19 +405,18 @@ def delete_org(
         )
         return report
 
-    deleted = store.delete_org(org_id)
+    # Write the final audit after sweeping the old audits, in the same commit
+    # as the deletion so a migration can never observe just half the operation.
+    with store.transaction() as db:
+        deleted = store.delete_org(org_id, db=db)
+        total = sum(deleted.values())
+        report.audit_id = store.record_purge_audit(
+            org_id=org_id, dry_run=False, matched=total, deleted=total,
+            selector={"delete_org": True}, sample_ids=[], actor=actor, db=db,
+        )
     report.counts = deleted
     report.blobs_deleted = len(keys)
     report.dry_run = False
-    # Audited AFTER the delete, deliberately: delete_org sweeps purge_audit too
-    # (it carries org_id), so a row written before would be erased by the very
-    # operation it records. Written after, it survives as the trail of a tenant
-    # that no longer exists.
-    report.audit_id = store.record_purge_audit(
-        org_id=org_id, dry_run=False, matched=sum(deleted.values()),
-        deleted=sum(deleted.values()), selector={"delete_org": True},
-        sample_ids=[], actor=actor,
-    )
     return report
 
 

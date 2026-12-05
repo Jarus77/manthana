@@ -439,7 +439,8 @@ def test_postgres_refuses_schema_containing_only_collation(db_engine: Engine):
         assert db.exec_driver_sql("SELECT 'unrelated'::regcollation::oid").scalar_one() == oid
 
 
-def test_sqlite_temp_identity_cannot_capture_baseline_indexes(tmp_path: Path):
+def test_sqlite_temp_identity_cannot_capture_baseline_indexes(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MANTHANA_PROJECT_ID_MIGRATION", "deletes-drained")
     engine = create_engine(f"sqlite:///{tmp_path / 'shadow.sqlite'}")
     try:
         with engine.connect() as db:

@@ -27,6 +27,7 @@ class ProjectIdRow(SQLModel, table=True):
 
     __tablename__ = "project_id_registry"  # type: ignore[assignment]
     id: str = Field(primary_key=True)
+    generation: str | None = None
     live_id: str | None = Field(default=None, foreign_key="org.id", ondelete="SET NULL",
                                 unique=True)
 
@@ -472,6 +473,7 @@ class IdentityRow(SQLModel, table=True):
 
 class UserRow(SQLModel, table=True):
     __tablename__ = "users"  # type: ignore[assignment]
+    incarnation: str | None = None
     id: str = Field(primary_key=True)
     email: str
     display_name: str | None = None

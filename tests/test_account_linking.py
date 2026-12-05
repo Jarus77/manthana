@@ -8,15 +8,22 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from fastapi.testclient import TestClient
 from manthana.server import ServerConfig, ServerStore, cli, create_app, signin
-from manthana.server.auth import issue_founder_token, issue_user_session, verify_user_session
+from manthana.server.auth import (
+    issue_founder_token,
+    issue_team_token,
+    issue_user_session,
+    verify_user_session,
+)
 from manthana.server.identity import GOOGLE_ISSUER, IdentityKey, find_user
 from manthana.server.llm import ScriptedProvider
-from manthana.server.migrations.runner import migrate
+from manthana.server.migrations.runner import SchemaMismatch, migrate
 from manthana.server.purge import delete_org
 from manthana.server.storage import InMemoryObjectStore
+from manthana.server.store import RetiredProjectIdError
 from manthana.server.tables import AuthStateRow, UserRow
 from manthana.server.ui import COOKIE, session_for
 from sqlmodel import Session
+from test_delete_org import _comp
 from test_provider_signin import API, PROJECTS, SECRET, browser, claims, invitation, login
 from typer.testing import CliRunner
 
@@ -127,23 +134,39 @@ def test_legacy_pending_approval_and_single_credential_binding(head_store, monke
     client, config = browser(head_store, monkeypatch)
     head_store.create_org("one", "One")
     token = founder(client)
-    pending = finish(client, begin(client))
+    head_store.create_team("core", "one", "Core")
+    copied = TestClient(client.app, follow_redirects=False)
+    token_login(copied, token)
+    subject = "claimant-0357"
+    pending = finish(client, begin(client), subject)
     assert pending.status_code == 200
-    assert GOOGLE_ISSUER in pending.text and "G" in pending.text and "google" in pending.text
+    for label, value in (("Issuer", GOOGLE_ISSUER), ("Provider", "google"), ("Subject", subject)):
+        assert f"<dt>{label}</dt><dd>{value}</dd>" in pending.text
     assert token not in pending.text and client.cookies[COOKIE] == token
     assert approve(monkeypatch, "other").exit_code != 0
-    result = approve(monkeypatch)
+    result = approve(monkeypatch, subject)
     assert result.exit_code == 0, result.output
-    assert result.stdout.strip() in pending.text  # nonsecret claim ID
+    claim_id = result.stdout.strip()
+    assert claim_id and f"<dt>Claim ID</dt><dd>{claim_id}</dd>" in pending.text
     assert client.cookies[COOKIE] == token
-    assert finish(client, begin(client)).headers["location"] == "/ui"
+    assert finish(client, begin(client), subject).headers["location"] == "/ui"
     member = verify_user_session(SECRET, client.cookies[COOKIE])
     assert (member.org_id, member.role) == ("one", "founder")
     old = session_for(config, token, head_store)
     assert old and old.user_id is None
-    token_login(client, token)
-    assert link(client, "google").status_code == 409
-    assert approve(monkeypatch).exit_code != 0
+    assert copied.get("/ui/api/console/members").status_code == 200
+    assert copied.post("/ui/api/console/invites", json={}).status_code == 403
+    assert copied.post("/ui/invite", data={"org_id": "one"}).status_code == 403
+    assert copied.post("/v1/founder/invites", headers={"Authorization": f"Bearer {token}"},
+                       json={"org_id": "one", "team_id": "core"}).status_code == 403
+    assert copied.get(API + "/welcome").status_code == 403
+    assert head_store.list_invites("one") == []
+    new_invite = client.post("/ui/api/console/invites", json={})
+    assert new_invite.status_code == 200
+    assert new_invite.json()["code"] not in copied.get("/ui").text
+    assert new_invite.json()["code"] not in copied.get("/ui/api/console/invites").text
+    assert link(copied, "google").status_code == 409
+    assert approve(monkeypatch, subject).exit_code != 0
 
 
 def test_old_founder_cannot_read_same_name_replacement(head_store, monkeypatch):
@@ -183,10 +206,15 @@ def test_upgrade_denies_old_founder_after_audited_id_reuse(db_engine, monkeypatc
     store.create_org("one", "Original")
     store.create_org("two", "Survivor")
     token = issue_founder_token(SECRET, org_id="one")
+    old_agent = issue_team_token(SECRET, org_id="one", team_id="core", actor="agent")
     survivor_token = issue_founder_token(SECRET, org_id="two")
     delete_org(store, InMemoryObjectStore(), org_id="one", confirm=True)
     delete_org(store, InMemoryObjectStore(), org_id="two", confirm=False)
     store.create_org("one", "Replacement")
+    monkeypatch.setenv("MANTHANA_PROJECT_ID_MIGRATION", "deletes-drained")
+    with pytest.raises(SchemaMismatch, match="Drain all older server replicas"):
+        migrate(db_engine)
+    monkeypatch.setenv("MANTHANA_PROJECT_ID_MIGRATION", "offline")
     migrate(db_engine)
 
     client, _ = browser(store, monkeypatch)
@@ -194,9 +222,52 @@ def test_upgrade_denies_old_founder_after_audited_id_reuse(db_engine, monkeypatc
     assert client.get("/ui/api/console/members").status_code == 401
     assert client.get("/v1/founder/topics", params={"org_id": "one"},
                       headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    assert client.post("/v1/compactions", headers={"Authorization": f"Bearer {old_agent}"},
+                       json={"compactions": []}).status_code == 401
+    assert_replacement_sync(client, "one")
     client.cookies.clear()
     token_login(client, survivor_token)
     assert client.get("/ui/api/console/members").status_code == 200
+
+
+def assert_replacement_sync(client, org):
+    fresh = client.post("/v1/admin/tokens", headers={"X-Admin-Token": "admin"},
+                        json={"org_id": org, "team_id": "core", "actor": "agent"})
+    assert fresh.status_code == 200
+    token = fresh.json()["token"]
+    capture = _comp("replacement-capture", actor="agent").model_dump(mode="json")
+    result = client.post("/v1/compactions", headers={"Authorization": f"Bearer {token}"},
+                         json={"compactions": [capture]})
+    assert result.status_code == 200 and result.json() == {"ingested": 1}
+
+
+@pytest.mark.parametrize("reuse_before_audit", [False, True])
+def test_upgrade_between_delete_and_final_audit(db_engine, monkeypatch, reuse_before_audit):
+    migrate(db_engine, "0004_founder_receipts")
+    store = ServerStore(db_engine)
+    store.create_org("one", "Original")
+    original = issue_founder_token(SECRET, org_id="one")
+    # The released writer committed these two store operations separately.
+    deleted = sum(store.delete_org("one").values())
+    if reuse_before_audit:
+        store.create_org("one", "Replacement")
+    # A database already at the previous head may have taken its snapshot
+    # while the delete was in flight.
+    migrate(db_engine, "0004_project_ids")
+    monkeypatch.delenv("MANTHANA_PROJECT_ID_MIGRATION")
+    with pytest.raises(SchemaMismatch, match="drain pending deletes"):
+        migrate(db_engine)
+    store.record_purge_audit(org_id="one", dry_run=False, matched=deleted, deleted=deleted,
+                             selector={"delete_org": True}, sample_ids=[])
+    monkeypatch.setenv("MANTHANA_PROJECT_ID_MIGRATION", "offline")
+    migrate(db_engine)
+    client, _ = browser(store, monkeypatch)
+    assert client.post("/ui/api/wiki/login", json={"token": original}).status_code == 401
+    if reuse_before_audit:
+        assert_replacement_sync(client, "one")
+    else:
+        with pytest.raises(RetiredProjectIdError):
+            store.create_org("one", "Replacement")
 
 
 def test_upgrade_detaches_existing_spent_receipts(db_engine):
@@ -293,6 +364,16 @@ def test_offline_named_seat(head_store, tmp_path, monkeypatch):
         assert client.get("/ui/api/wiki/me").json()["author"] == "person-17"
         assert claims(client)["role"] == "engineer"
     assert link(client, "slack").status_code == 401
+
+    # The operator may issue the same human-readable UID to a new account.
+    assert head_store.delete_org("one")["users"] == 1
+    head_store.create_org("two", "Two")
+    replacement = issue("two", "founder")
+    assert replacement.exit_code == 0, replacement.output
+    token_login(offline, replacement.stdout.strip())
+    assert [p["org_id"] for p in offline.get(PROJECTS).json()["items"]] == ["two"]
+    assert client.get(PROJECTS).status_code == 401
+    assert client.post(PROJECTS + "/two/select", json={}).status_code == 401
 
 
 def test_shared_token_cannot_issue_new_founder_credentials(head_store, monkeypatch):

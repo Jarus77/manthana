@@ -169,8 +169,8 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                     session = signin.finish_signin(db, profile, invite=invite)
                     if not isinstance(session, ActiveSession):
                         raise AuthError("Invalid invitation")
-                    resp = named_cookie(config, JSONResponse({"next": landing_path(session.role)}),
-                                        session, verified_at=profile.verified_at)
+                    resp = JSONResponse({"next": landing_path(session.role)})
+                    named_cookie(db, config, resp, session, verified_at=profile.verified_at)
                 else:
                     token = signin.issue_pending(db, config, profile, browser)
                     resp = signup_proof_cookies(config, JSONResponse({"next": "/signup/choose"}),
@@ -203,13 +203,14 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                     raise HTTPException(400, "That organization is not open to your email domain.")
             resp = JSONResponse({"org_id": org_id, "next": target})
             if isinstance(p, PendingSignup):
-                token = session_token(config, org_id=org_id, role=role, actor=p.email)
+                token = session_token(config, org_id=org_id, role=role, actor=p.email,
+                                      generation=store.project_generation(org_id, db=db))
                 return set_session_cookie(config, resp, token)
             try:
                 session = signin.grant_pending(db, p, org_id, role)
             except AuthError as exc:
                 raise HTTPException(409, "Sign in again") from exc
-            return named_cookie(config, resp, session, verified_at=p.verified_at)
+            return named_cookie(db, config, resp, session, verified_at=p.verified_at)
 
     @app.post(f"{API}/create")
     def create(body: CreateOrgBody, request: Request) -> Response:
@@ -269,6 +270,7 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
         if sess.org_id is None:
             raise HTTPException(status_code=400, detail="admin session has no single org")
 
+        sess.require_write()
         code = live_invite(store, sess.org_id)
         return {
             "org_id": sess.org_id,
@@ -294,7 +296,8 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
             if (sess is None or sess.is_engineer or sess.org_id is None
                     or (foundation_phase(db) == "active" and sess.user_id is None)):
                 raise HTTPException(status_code=401, detail="founder sign-in required")
-            token = issue_founder_token(config.jwt_secret, org_id=sess.org_id, expires_days=365)
+            token = issue_founder_token(config.jwt_secret, org_id=sess.org_id, expires_days=365,
+                                       generation=store.project_generation(sess.org_id, db=db))
         _log.info("api token minted for org=%s", sess.org_id)
         return {"token": token}
 
@@ -302,12 +305,13 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
 def mount_project_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> None:
     def named_credentials(request: Request, db: Session) -> UserSessionClaims:
         token = request.cookies.get(COOKIE, "")
-        try:
-            claims = verify_user_session(config.jwt_secret, token)
-        except AuthError as exc:
-            raise HTTPException(401, "Named sign-in required") from exc
         if foundation_phase(db) != "active" or store.is_token_revoked(token, db=db):
             raise HTTPException(401, "Named sign-in required")
+        try:
+            claims = verify_user_session(config.jwt_secret, token)
+            claims.require_current_account(db)
+        except AuthError as exc:
+            raise HTTPException(401, "Named sign-in required") from exc
         return claims
 
     @app.get("/ui/api/projects")
@@ -324,7 +328,8 @@ def mount_project_api(app: FastAPI, config: ServerConfig, store: ServerStore) ->
             if member is None:
                 raise HTTPException(403, "Project membership required")
             resp = JSONResponse({"org_id": org_id, "role": member.role})
-            return named_cookie(config, resp, ActiveSession(claims.user_id, org_id, member.role),
+            selected = ActiveSession(claims.user_id, org_id, member.role)
+            return named_cookie(db, config, resp, selected,
                                 expires_at=claims.expires_at, session_id=claims.session_id)
 
 

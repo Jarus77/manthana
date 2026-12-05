@@ -104,7 +104,7 @@ def set_membership(db: Session, org_id: str, user_id: str, role: str) -> None:
     _membership(db, org_id, user_id, role, update_role=True)
 
 
-def provision_named_seat(db: Session, org_id: str, uid: str, role: str) -> None:
+def provision_named_seat(db: Session, org_id: str, uid: str, role: str) -> UserRow:
     """Only the local operator may assign a UID and role without provider proof."""
     _require_active(db)
     if not uid.strip() or uid != uid.strip() or role not in ROLES:
@@ -113,11 +113,13 @@ def provision_named_seat(db: Session, org_id: str, uid: str, role: str) -> None:
         raise ValueError("The google: prefix is reserved for Google subjects")
     if db.get(OrgRow, org_id, with_for_update=True) is None:
         raise ValueError("Unknown project")
-    db.execute(text("INSERT INTO users (id,email,created_at) VALUES (:uid,'',:now) "
+    db.execute(text("INSERT INTO users (id,email,created_at,incarnation) "
+                    "VALUES (:uid,'',:now,:key) "
                     "ON CONFLICT (id) DO NOTHING"),
-               {"uid": uid, "now": datetime.now(UTC).isoformat()})
-    db.get_one(UserRow, uid, with_for_update=True)
+               {"uid": uid, "now": datetime.now(UTC).isoformat(), "key": uuid4().hex})
+    user = db.get_one(UserRow, uid, with_for_update=True)
     set_membership(db, org_id, uid, role)
+    return user
 
 
 def register_google(

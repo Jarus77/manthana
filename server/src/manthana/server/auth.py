@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 
 import jwt
 
+from .tables import UserRow
+
 if TYPE_CHECKING:
     from sqlmodel import Session
 
@@ -71,16 +73,24 @@ class ActiveSession:
 class UserSessionClaims(ActiveSession):
     expires_at: int
     session_id: str
+    incarnation: str | None = None
+
+    def require_current_account(self, db: Session, *, lock: bool = True) -> None:
+        # Hold the account through the membership read or project-selection write.
+        user = db.get(UserRow, self.user_id, with_for_update={"read": True} if lock else None)
+        if user is None or user.incarnation != self.incarnation:
+            raise AuthError("Account session expired")
 
 
 def issue_user_session(
     secret: str, *, user_id: str, org_id: str, role: str, expires_days: int,
-    expires_at: int | None = None, session_id: str | None = None,
+    expires_at: int | None = None, session_id: str | None = None, incarnation: str | None = None,
 ) -> str:
     if not user_id or not org_id or role not in ("founder", "engineer"):
         raise ValueError("Invalid project membership")
     deadline = int((datetime.now(UTC) + timedelta(days=expires_days)).timestamp())
     return jwt.encode({
+        "account": incarnation,
         "scope": "user", "sub": user_id, "uid": user_id, "org": org_id, "role": role,
         "exp": deadline if expires_at is None else min(deadline, expires_at),
         "jti": secrets.token_urlsafe(24), "sid": session_id or secrets.token_urlsafe(24),
@@ -100,11 +110,12 @@ def verify_user_session(secret: str, token: str) -> UserSessionClaims:
             or claims["uid"] != claims["sub"] or not isinstance(claims["org"], str)):
         raise AuthError("Invalid user session")
     return UserSessionClaims(claims["uid"], claims["org"], claims["role"],
-                             claims["exp"], sid)
+                             claims["exp"], sid, claims.get("account"))
 
 
 def issue_team_token(
-    secret: str, *, org_id: str, team_id: str, actor: str, expires_days: int = 365
+    secret: str, *, org_id: str, team_id: str, actor: str, expires_days: int = 365,
+    generation: str | None = None,
 ) -> str:
     payload = {
         "sub": actor,
@@ -113,12 +124,22 @@ def issue_team_token(
         "scope": "agent",
         "exp": datetime.now(UTC) + timedelta(days=expires_days),
     }
+    if generation is not None:
+        payload["generation"] = generation
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
-def _credential_org(org: str, store: ServerStore | None, db: Session | None) -> str:
-    if store is not None and store.is_project_retired(org, db=db):
-        raise AuthError("Project ID is retired")
+def _credential_org(org: str, generation: str | None, store: ServerStore | None,
+                    db: Session | None) -> str:
+    if store is not None:
+        from .store import OrgNotFoundError, RetiredProjectIdError
+
+        try:
+            current = store.project_generation(org, db=db)
+        except (RetiredProjectIdError, OrgNotFoundError) as exc:
+            raise AuthError("Project ID is retired") from exc
+        if generation != current:
+            raise AuthError("Project credential expired")
     return org
 
 
@@ -137,19 +158,23 @@ def verify_team_token(
     if payload.get("scope") != "agent":
         raise AuthError("not an agent token")
     try:
-        return TeamClaims(actor=payload["sub"], org_id=_credential_org(payload["org"], store, db),
-                          team_id=payload["team"])
+        org = _credential_org(payload["org"], payload.get("generation"), store, db)
+        return TeamClaims(actor=payload["sub"], org_id=org, team_id=payload["team"])
     except KeyError as exc:
         raise AuthError(f"missing claim: {exc}") from exc
 
 
-def issue_founder_token(secret: str, *, org_id: str, expires_days: int = 365) -> str:
+def issue_founder_token(
+    secret: str, *, org_id: str, expires_days: int = 365, generation: str | None = None,
+) -> str:
     payload = {
         "sub": "founder",
         "org": org_id,
         "scope": "founder",
         "exp": datetime.now(UTC) + timedelta(days=expires_days),
     }
+    if generation is not None:
+        payload["generation"] = generation
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
@@ -167,11 +192,12 @@ def verify_founder_token(
         raise AuthError(str(exc)) from exc
     if payload.get("scope") != "founder":
         raise AuthError("not a founder token")
-    return FounderClaims(org_id=_credential_org(payload["org"], store, db))
+    org = _credential_org(payload["org"], payload.get("generation"), store, db)
+    return FounderClaims(org_id=org)
 
 
 def issue_engineer_token(
-    secret: str, *, org_id: str, actor: str, expires_days: int = 365
+    secret: str, *, org_id: str, actor: str, expires_days: int = 365, generation: str | None = None,
 ) -> str:
     """A named engineer's WIKI login. Carries the actor so every note they write
     is attributable to a person rather than to a shared role."""
@@ -183,6 +209,8 @@ def issue_engineer_token(
         "scope": "engineer",
         "exp": datetime.now(UTC) + timedelta(days=expires_days),
     }
+    if generation is not None:
+        payload["generation"] = generation
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
@@ -200,7 +228,8 @@ def verify_engineer_token(
         raise AuthError(str(exc)) from exc
     if payload.get("scope") != "engineer":
         raise AuthError("not an engineer token")
-    return EngineerClaims(org_id=_credential_org(payload["org"], store, db), actor=payload["sub"])
+    org = _credential_org(payload["org"], payload.get("generation"), store, db)
+    return EngineerClaims(org_id=org, actor=payload["sub"])
 
 
 @dataclass(frozen=True)

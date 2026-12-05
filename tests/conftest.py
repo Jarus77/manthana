@@ -58,6 +58,8 @@ def db_engine(
         scoped_url = url.render_as_string(hide_password=False)
         engine = create_db_engine(scoped_url)
         try:
+            # Each fixture owns all writers in its isolated database.
+            monkeypatch.setenv("MANTHANA_PROJECT_ID_MIGRATION", "deletes-drained")
             monkeypatch.setenv("MANTHANA_SERVER_DB_URL", scoped_url)
             yield engine
         finally:

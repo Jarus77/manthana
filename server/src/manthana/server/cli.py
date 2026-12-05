@@ -190,9 +190,9 @@ def user_token(
 ) -> None:
     """Provision a named project seat and print its login credential."""
     with _operator_database(data) as (config, db):
-        provision_named_seat(db, org, user_id, role)
+        user = provision_named_seat(db, org, user_id, role)
         token = issue_user_session(config.jwt_secret, user_id=user_id, org_id=org, role=role,
-                                   expires_days=config.session_days)
+                                   expires_days=config.session_days, incarnation=user.incarnation)
     typer.echo(token)
 
 
@@ -314,7 +314,9 @@ def create_team(team_id: str, org_id: str, name: str) -> None:
 def token(org_id: str, team_id: str, actor: str) -> None:
     """Mint a team-scoped agent token."""
     config = ServerConfig.from_env()
-    typer.echo(issue_team_token(config.jwt_secret, org_id=org_id, team_id=team_id, actor=actor))
+    store = ServerStore.open(config.db_url)
+    typer.echo(issue_team_token(config.jwt_secret, org_id=org_id, team_id=team_id, actor=actor,
+                                generation=store.project_generation(org_id)))
 
 
 @app.command()
@@ -326,7 +328,8 @@ def onboard(org_id: str, org_name: str, team_id: str, team_name: str, actor: str
     store = ServerStore.open(config.db_url)
     store.create_org(org_id, org_name)
     store.create_team(team_id, org_id, team_name)
-    tok = issue_team_token(config.jwt_secret, org_id=org_id, team_id=team_id, actor=actor)
+    tok = issue_team_token(config.jwt_secret, org_id=org_id, team_id=team_id, actor=actor,
+                           generation=store.project_generation(org_id))
     typer.echo(f"provisioned org={org_id} team={team_id} actor={actor}")
     typer.echo(tok)
 

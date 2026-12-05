@@ -20,7 +20,6 @@ import hmac
 import json
 import logging
 import secrets
-from collections.abc import Callable
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -69,7 +68,7 @@ from .signup import mount_signup
 from .signup_api import mount_project_api, mount_signup_api
 from .storage import ObjectStore, make_object_store
 from .store import OrgNotFoundError, RetiredProjectIdError, ServerStore
-from .ui import mount_ui
+from .ui import ConsoleSession, mount_ui, session_for
 from .wiki_api import mount_wiki_api
 from .wiki_ui import mount_retired_wiki, mount_wiki_ui
 
@@ -413,38 +412,23 @@ def _create_app(
     def require_founder_access(
         x_admin_token: Annotated[str, Header()] = "",
         authorization: Annotated[str, Header()] = "",
-    ) -> Callable[[str], None]:
-        """Admin token (any org) OR an org-scoped founder bearer token.
-
-        Returns a checker the handler calls with the REQUESTED org id — a founder
-        token for another org gets 403, so a hosted startup's founder can never
-        read a different tenant. (Agent tokens are rejected here: their scope is
-        'agent', and verify_founder_token requires scope 'founder'.)
-        """
+    ) -> ConsoleSession:
         if x_admin_token and _ct_eq(x_admin_token, config.admin_token):
-            def allow_any(_org_id: str) -> None:
-                return None
-
-            return allow_any
+            return ConsoleSession(role="admin", org_id=None)
         if authorization.startswith("Bearer "):
             bearer = authorization.removeprefix("Bearer ")
+            session = session_for(config, bearer, store)
+            if session is not None and session.role == "founder":
+                return session
             if store.is_token_revoked(bearer):
-                raise HTTPException(status_code=401, detail="token revoked")
-            try:
-                claims = verify_founder_token(config.jwt_secret, bearer, store=store)
-            except AuthError as exc:
-                raise HTTPException(status_code=401, detail=str(exc)) from exc
+                raise HTTPException(401, "token revoked")
+        raise HTTPException(401, "Admin token or founder bearer token required")
 
-            def check(org_id: str) -> None:
-                if org_id != claims.org_id:
-                    raise HTTPException(
-                        status_code=403, detail="founder token is not valid for this org"
-                    )
-
-            return check
-        raise HTTPException(
-            status_code=401, detail="admin token or founder bearer token required"
-        )
+    def require_founder_write(
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+    ) -> ConsoleSession:
+        session.require_write()
+        return session
 
     def require_team(authorization: Annotated[str, Header()] = "") -> TeamClaims:
         if not authorization.startswith("Bearer "):
@@ -503,7 +487,8 @@ def _create_app(
     @app.post("/v1/admin/tokens")
     def mint_token(body: MintToken, _: Annotated[None, Depends(require_admin)]) -> dict[str, str]:
         token = issue_team_token(
-            config.jwt_secret, org_id=body.org_id, team_id=body.team_id, actor=body.actor
+            config.jwt_secret, org_id=body.org_id, team_id=body.team_id, actor=body.actor,
+            generation=store.project_generation(body.org_id),
         )
         return {"token": token}
 
@@ -536,7 +521,8 @@ def _create_app(
         if store.redeem_invite(body.code) is None:
             raise HTTPException(status_code=400, detail="invite expired or already used")
         token = issue_team_token(
-            config.jwt_secret, org_id=invite.org_id, team_id=invite.team_id, actor=actor
+            config.jwt_secret, org_id=invite.org_id, team_id=invite.team_id, actor=actor,
+            generation=store.project_generation(invite.org_id),
         )
         return {"token": token, "actor": actor}
 
@@ -595,9 +581,9 @@ def _create_app(
     @app.post("/v1/founder/query")
     def founder_query(
         body: FounderQueryBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         allow_individual = privacy_open(body.org_id)
         result = run_query(
             store, config, org_id=body.org_id, query=body.query,
@@ -625,12 +611,12 @@ def _create_app(
     @app.post("/v1/founder/ask")
     def founder_ask(
         body: AskBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
         """Ask the org wiki. Answers from consolidated notes first, drilling into
         session digests only when the notes don't cover the question. No k-anon
         gate on this path (see ask.py / pages.py)."""
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         result = ask(
             store, config, org_id=body.org_id, query=body.query,
             provider=org_provider(body.org_id),
@@ -655,9 +641,9 @@ def _create_app(
     @app.get("/v1/founder/topics")
     def founder_topics(
         org_id: str,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
-        check_org(org_id)
+        session.check_org(org_id)
         # Emergent topic clusters across the team. De-identified (>= floor
         # contributors, names dropped) unless the org waived anonymization.
         named = privacy_open(org_id)
@@ -684,11 +670,11 @@ def _create_app(
     @app.post("/v1/founder/thread")
     def founder_thread(
         body: FounderThreadBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
         """The arc of one session across its released slices. Org-scoped: a founder
         token for another org gets 403. Named-ness follows the org's privacy mode."""
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         named = privacy_open(body.org_id)
         comps = thread(store, body.org_id, body.session_id)
         store.record_founder_query(
@@ -710,11 +696,11 @@ def _create_app(
     @app.post("/v1/founder/drill")
     def founder_drill(
         body: FounderDrillBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
         # Tier-2 raw drill-down, org-scoped + audited. Returns the released raw
         # transcript, which was already redacted at sync (redact_turn per turn).
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         key = store.get_raw_key(body.compaction_id, body.org_id)
         turns: list[Any] = []
         if key:
@@ -764,13 +750,14 @@ def _create_app(
         token = issue_founder_token(
             config.jwt_secret, org_id=body.org_id,
             expires_days=max(1, body.expires_days),
+            generation=store.project_generation(body.org_id),
         )
         return {"token": token, "org_id": body.org_id}
 
     @app.post("/v1/engineer-tokens")
     def mint_engineer_token(
         body: EngineerTokenBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_write)],
     ) -> dict[str, str]:
         """Mint a wiki login for one named engineer.
 
@@ -780,20 +767,21 @@ def _create_app(
         own org (``require_founder_access`` + ``check_org``), and it grants the
         WIKI only — read and teach, never the oversight surfaces.
         """
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         actor = body.actor.strip()
         if not actor:
             raise HTTPException(status_code=422, detail="actor is required")
         token = issue_engineer_token(
             config.jwt_secret, org_id=body.org_id, actor=actor,
             expires_days=max(1, body.expires_days),
+            generation=store.project_generation(body.org_id),
         )
         return {"token": token, "org_id": body.org_id, "actor": actor}
 
     @app.post("/v1/founder/invites")
     def founder_create_invite(
         body: FounderInviteBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_write)],
     ) -> dict[str, Any]:
         """Mint an onboarding invite for the founder's OWN org.
 
@@ -803,7 +791,7 @@ def _create_app(
         tenant). Same output an engineer redeems at /v1/enroll; the token never
         travels, only the code.
         """
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         team_id = (body.team_id or "").strip() or "core"
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
@@ -821,14 +809,14 @@ def _create_app(
     @app.get("/v1/founder/invites")
     def founder_list_invites(
         org_id: str,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
         """List the founder's own org's invites and their remaining uses/expiry."""
-        check_org(org_id)
+        session.check_org(org_id)
         return {
             "invites": [
                 {
-                    "code": inv.code,
+                    **({} if session.read_only else {"code": inv.code}),
                     "team_id": inv.team_id,
                     "actor": inv.actor,
                     "uses_left": inv.uses_left,
@@ -842,11 +830,11 @@ def _create_app(
     @app.post("/v1/founder/invites/revoke")
     def founder_revoke_invite(
         body: FounderRevokeInviteBody,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_write)],
     ) -> dict[str, Any]:
         """Revoke one of the founder's own org's invites. A code from another org
         (or an unknown one) is a 404 — never a signal that it exists elsewhere."""
-        check_org(body.org_id)
+        session.check_org(body.org_id)
         if not store.revoke_invite(body.code, org_id=body.org_id):
             raise HTTPException(status_code=404, detail="no such invite in this org")
         return {"revoked": body.code}
@@ -854,13 +842,13 @@ def _create_app(
     @app.get("/v1/founder/digest")
     def founder_digest(
         org_id: str,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
         since: str = "",
         until: str = "",
     ) -> dict[str, Any]:
         """The weekly digest, reachable with an org-scoped founder token (the
         /v1/admin/digest route below stays admin-only for compatibility)."""
-        check_org(org_id)
+        session.check_org(org_id)
         return build_weekly_digest(
             store, config, org_id=org_id, provider=org_provider(org_id),
             since=since or None, until=until or None,
@@ -869,7 +857,7 @@ def _create_app(
     @app.get("/v1/founder/audit")
     def founder_audit(
         org_id: str,
-        check_org: Annotated[Callable[[str], None], Depends(require_founder_access)],
+        session: Annotated[ConsoleSession, Depends(require_founder_access)],
     ) -> dict[str, Any]:
         """The org's founder-query audit trail (same shape as /v1/admin/audit) —
         a founder can see who queried THEIR org.
@@ -878,7 +866,7 @@ def _create_app(
         it mirrors the ``allow_individual`` the query ran with, which is exactly
         the org's privacy mode ('open' = named, 'k_anon' = de-identified). So the
         flag stays truthful now that named access is the founder's own."""
-        check_org(org_id)
+        session.check_org(org_id)
         rows = store.list_founder_audit(org_id)
         return {
             "entries": [

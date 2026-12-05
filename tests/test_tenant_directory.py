@@ -254,9 +254,10 @@ def test_directory_reads_share_pending_writes_and_rollback(head_store):
 
 
 def test_onboarding_keeps_registered_team_across_activation(legacy_db):
+    from auth_helpers import named_founder_token
     from fastapi.testclient import TestClient
     from manthana.server import ServerConfig, create_app
-    from manthana.server.auth import PendingSignup, issue_founder_token
+    from manthana.server.auth import PendingSignup
     from manthana.server.directory import activate_foundation
     from manthana.server.llm import MockProvider
     from manthana.server.signup import join_domain_org, live_invite
@@ -275,7 +276,7 @@ def test_onboarding_keeps_registered_team_across_activation(legacy_db):
     config = ServerConfig(jwt_secret="x" * 40, admin_token="adm")
     client = TestClient(create_app(config, store, InMemoryObjectStore(), MockProvider("{}")))
     welcome_code = live_invite(store, "acme")
-    client.cookies.set(COOKIE, issue_founder_token(config.jwt_secret, org_id="acme"))
+    client.cookies.set(COOKIE, named_founder_token(store, config.jwt_secret, "acme"))
     console = client.post("/ui/api/console/invites", json={})
     assert console.status_code == 200
     for code in (welcome_code, console.json()["code"]):
