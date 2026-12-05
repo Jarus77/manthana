@@ -7,6 +7,20 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: manthana
+          POSTGRES_PASSWORD: manthana
+          POSTGRES_DB: manthana
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U manthana -d manthana"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      MANTHANA_TEST_POSTGRES_URL: postgresql+psycopg://manthana:manthana@127.0.0.1:5432/manthana
     steps:
       - uses: actions/checkout@v4
 

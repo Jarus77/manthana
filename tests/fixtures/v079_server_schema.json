@@ -1,0 +1,884 @@
+{
+  "sqlite": {
+    "action_queue": {
+      "create_table": [
+        "CREATE TABLE action_queue (",
+        "\tid VARCHAR NOT NULL, ",
+        "\taction_id VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR, ",
+        "\tstatus VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_action_queue_action_id ON action_queue (action_id)",
+        "CREATE INDEX ix_action_queue_org_id ON action_queue (org_id)",
+        "CREATE INDEX ix_action_queue_status ON action_queue (status)",
+        "CREATE INDEX ix_action_queue_team_id ON action_queue (team_id)"
+      ]
+    },
+    "actor": {
+      "create_table": [
+        "CREATE TABLE actor (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR NOT NULL, ",
+        "\tdisplay_name VARCHAR, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_actor_org_id ON actor (org_id)",
+        "CREATE INDEX ix_actor_team_id ON actor (team_id)"
+      ]
+    },
+    "consolidation_state": {
+      "create_table": [
+        "CREATE TABLE consolidation_state (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tattempts INTEGER NOT NULL, ",
+        "\tdetail VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_consolidation_state_compaction_id ON consolidation_state (compaction_id)",
+        "CREATE INDEX ix_consolidation_state_org_id ON consolidation_state (org_id)",
+        "CREATE INDEX ix_consolidation_state_state ON consolidation_state (state)"
+      ]
+    },
+    "enrichment_state": {
+      "create_table": [
+        "CREATE TABLE enrichment_state (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\tattempts INTEGER NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tdetail VARCHAR NOT NULL, ",
+        "\tfirst_seen_at VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_enrichment_state_compaction_id ON enrichment_state (compaction_id)",
+        "CREATE INDEX ix_enrichment_state_org_id ON enrichment_state (org_id)",
+        "CREATE INDEX ix_enrichment_state_state ON enrichment_state (state)"
+      ]
+    },
+    "founder_query_audit": {
+      "create_table": [
+        "CREATE TABLE founder_query_audit (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\t\"query\" VARCHAR NOT NULL, ",
+        "\tinsufficient BOOLEAN NOT NULL, ",
+        "\tcitation_count INTEGER NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_founder_query_audit_created_at ON founder_query_audit (created_at)",
+        "CREATE INDEX ix_founder_query_audit_insufficient ON founder_query_audit (insufficient)",
+        "CREATE INDEX ix_founder_query_audit_org_id ON founder_query_audit (org_id)"
+      ]
+    },
+    "identity": {
+      "create_table": [
+        "CREATE TABLE identity (",
+        "\tid VARCHAR NOT NULL, ",
+        "\temail VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\trole VARCHAR NOT NULL, ",
+        "\tdisplay_name VARCHAR, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_identity_email ON identity (email)",
+        "CREATE INDEX ix_identity_org_id ON identity (org_id)",
+        "CREATE INDEX ix_identity_role ON identity (role)"
+      ]
+    },
+    "invite": {
+      "create_table": [
+        "CREATE TABLE invite (",
+        "\tcode VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR NOT NULL, ",
+        "\tactor VARCHAR, ",
+        "\tuses_left INTEGER NOT NULL, ",
+        "\texpires_at VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tredeemed_at VARCHAR, ",
+        "\tPRIMARY KEY (code)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_invite_org_id ON invite (org_id)",
+        "CREATE INDEX ix_invite_team_id ON invite (team_id)"
+      ]
+    },
+    "knowledge_edge": {
+      "create_table": [
+        "CREATE TABLE knowledge_edge (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tsrc_type VARCHAR NOT NULL, ",
+        "\tsrc_id VARCHAR NOT NULL, ",
+        "\tdst_type VARCHAR NOT NULL, ",
+        "\tdst_id VARCHAR NOT NULL, ",
+        "\trelation VARCHAR NOT NULL, ",
+        "\tweight FLOAT NOT NULL, ",
+        "\tevidence_id VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_knowledge_edge_dst_id ON knowledge_edge (dst_id)",
+        "CREATE INDEX ix_knowledge_edge_dst_type ON knowledge_edge (dst_type)",
+        "CREATE INDEX ix_knowledge_edge_org_id ON knowledge_edge (org_id)",
+        "CREATE INDEX ix_knowledge_edge_relation ON knowledge_edge (relation)",
+        "CREATE INDEX ix_knowledge_edge_src_id ON knowledge_edge (src_id)",
+        "CREATE INDEX ix_knowledge_edge_src_type ON knowledge_edge (src_type)"
+      ]
+    },
+    "knowledge_note": {
+      "create_table": [
+        "CREATE TABLE knowledge_note (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tnote_id VARCHAR NOT NULL, ",
+        "\tkind VARCHAR NOT NULL, ",
+        "\tscope VARCHAR NOT NULL, ",
+        "\tproject VARCHAR NOT NULL, ",
+        "\tstatus VARCHAR NOT NULL, ",
+        "\tsource VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_knowledge_note_kind ON knowledge_note (kind)",
+        "CREATE INDEX ix_knowledge_note_note_id ON knowledge_note (note_id)",
+        "CREATE INDEX ix_knowledge_note_org_id ON knowledge_note (org_id)",
+        "CREATE INDEX ix_knowledge_note_project ON knowledge_note (project)",
+        "CREATE INDEX ix_knowledge_note_scope ON knowledge_note (scope)",
+        "CREATE INDEX ix_knowledge_note_source ON knowledge_note (source)",
+        "CREATE INDEX ix_knowledge_note_status ON knowledge_note (status)",
+        "CREATE INDEX ix_knowledge_note_updated_at ON knowledge_note (updated_at)"
+      ]
+    },
+    "knowledge_note_vector": {
+      "create_table": [
+        "CREATE TABLE knowledge_note_vector (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tnote_id VARCHAR NOT NULL, ",
+        "\tdim INTEGER NOT NULL, ",
+        "\ttext_hash VARCHAR NOT NULL, ",
+        "\tvec JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_knowledge_note_vector_note_id ON knowledge_note_vector (note_id)",
+        "CREATE INDEX ix_knowledge_note_vector_org_id ON knowledge_note_vector (org_id)",
+        "CREATE INDEX ix_knowledge_note_vector_text_hash ON knowledge_note_vector (text_hash)"
+      ]
+    },
+    "llm_usage": {
+      "create_table": [
+        "CREATE TABLE llm_usage (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmonth VARCHAR NOT NULL, ",
+        "\tcalls INTEGER NOT NULL, ",
+        "\tinput_tokens INTEGER NOT NULL, ",
+        "\toutput_tokens INTEGER NOT NULL, ",
+        "\test_cost_usd FLOAT NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_llm_usage_month ON llm_usage (month)",
+        "CREATE INDEX ix_llm_usage_org_id ON llm_usage (org_id)"
+      ]
+    },
+    "llm_usage_purpose": {
+      "create_table": [
+        "CREATE TABLE llm_usage_purpose (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmonth VARCHAR NOT NULL, ",
+        "\tpurpose VARCHAR NOT NULL, ",
+        "\tcalls INTEGER NOT NULL, ",
+        "\tinput_tokens INTEGER NOT NULL, ",
+        "\toutput_tokens INTEGER NOT NULL, ",
+        "\test_cost_usd FLOAT NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_llm_usage_purpose_month ON llm_usage_purpose (month)",
+        "CREATE INDEX ix_llm_usage_purpose_org_id ON llm_usage_purpose (org_id)",
+        "CREATE INDEX ix_llm_usage_purpose_purpose ON llm_usage_purpose (purpose)"
+      ]
+    },
+    "org": {
+      "create_table": [
+        "CREATE TABLE org (",
+        "\tid VARCHAR NOT NULL, ",
+        "\tname VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": []
+    },
+    "org_consent": {
+      "create_table": [
+        "CREATE TABLE org_consent (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tsubject VARCHAR NOT NULL, ",
+        "\taction_category VARCHAR NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_org_consent_action_category ON org_consent (action_category)",
+        "CREATE INDEX ix_org_consent_org_id ON org_consent (org_id)",
+        "CREATE INDEX ix_org_consent_state ON org_consent (state)",
+        "CREATE INDEX ix_org_consent_subject ON org_consent (subject)"
+      ]
+    },
+    "org_domain": {
+      "create_table": [
+        "CREATE TABLE org_domain (",
+        "\tdomain VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (domain)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_org_domain_org_id ON org_domain (org_id)"
+      ]
+    },
+    "org_privacy": {
+      "create_table": [
+        "CREATE TABLE org_privacy (",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmode VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (org_id)",
+        ")"
+      ],
+      "indexes": []
+    },
+    "org_quota": {
+      "create_table": [
+        "CREATE TABLE org_quota (",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmonthly_cap_usd FLOAT, ",
+        "\tPRIMARY KEY (org_id)",
+        ")"
+      ],
+      "indexes": []
+    },
+    "project_overview_state": {
+      "create_table": [
+        "CREATE TABLE project_overview_state (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tproject VARCHAR NOT NULL, ",
+        "\tcontributors_hash VARCHAR NOT NULL, ",
+        "\tnote_id VARCHAR NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tattempts INTEGER NOT NULL, ",
+        "\tdetail VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_project_overview_state_contributors_hash ON project_overview_state (contributors_hash)",
+        "CREATE INDEX ix_project_overview_state_org_id ON project_overview_state (org_id)",
+        "CREATE INDEX ix_project_overview_state_project ON project_overview_state (project)",
+        "CREATE INDEX ix_project_overview_state_state ON project_overview_state (state)"
+      ]
+    },
+    "purge_audit": {
+      "create_table": [
+        "CREATE TABLE purge_audit (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tdry_run BOOLEAN NOT NULL, ",
+        "\tmatched INTEGER NOT NULL, ",
+        "\tdeleted INTEGER NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_purge_audit_created_at ON purge_audit (created_at)",
+        "CREATE INDEX ix_purge_audit_dry_run ON purge_audit (dry_run)",
+        "CREATE INDEX ix_purge_audit_org_id ON purge_audit (org_id)"
+      ]
+    },
+    "raw_transcript": {
+      "create_table": [
+        "CREATE TABLE raw_transcript (",
+        "\tid VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tobject_key VARCHAR NOT NULL, ",
+        "\tuploaded_at VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_raw_transcript_compaction_id ON raw_transcript (compaction_id)",
+        "CREATE INDEX ix_raw_transcript_org_id ON raw_transcript (org_id)"
+      ]
+    },
+    "released_compaction": {
+      "create_table": [
+        "CREATE TABLE released_compaction (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR NOT NULL, ",
+        "\tactor VARCHAR NOT NULL, ",
+        "\tproject VARCHAR NOT NULL, ",
+        "\tsurface VARCHAR NOT NULL, ",
+        "\toutcome VARCHAR NOT NULL, ",
+        "\tstarted_at VARCHAR NOT NULL, ",
+        "\tkind VARCHAR NOT NULL, ",
+        "\treleased BOOLEAN NOT NULL, ",
+        "\ttier_used VARCHAR, ",
+        "\test_cost_usd FLOAT, ",
+        "\tdata JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_released_compaction_actor ON released_compaction (actor)",
+        "CREATE INDEX ix_released_compaction_kind ON released_compaction (kind)",
+        "CREATE INDEX ix_released_compaction_org_id ON released_compaction (org_id)",
+        "CREATE INDEX ix_released_compaction_outcome ON released_compaction (outcome)",
+        "CREATE INDEX ix_released_compaction_project ON released_compaction (project)",
+        "CREATE INDEX ix_released_compaction_released ON released_compaction (released)",
+        "CREATE INDEX ix_released_compaction_started_at ON released_compaction (started_at)",
+        "CREATE INDEX ix_released_compaction_surface ON released_compaction (surface)",
+        "CREATE INDEX ix_released_compaction_team_id ON released_compaction (team_id)"
+      ]
+    },
+    "released_compaction_vector": {
+      "create_table": [
+        "CREATE TABLE released_compaction_vector (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\tdim INTEGER NOT NULL, ",
+        "\ttext_hash VARCHAR NOT NULL, ",
+        "\tvec JSON NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_released_compaction_vector_compaction_id ON released_compaction_vector (compaction_id)",
+        "CREATE INDEX ix_released_compaction_vector_org_id ON released_compaction_vector (org_id)",
+        "CREATE INDEX ix_released_compaction_vector_text_hash ON released_compaction_vector (text_hash)"
+      ]
+    },
+    "revoked_token": {
+      "create_table": [
+        "CREATE TABLE revoked_token (",
+        "\ttoken_hash VARCHAR NOT NULL, ",
+        "\trevoked_at VARCHAR NOT NULL, ",
+        "\treason VARCHAR NOT NULL, ",
+        "\trevoked_by VARCHAR NOT NULL, ",
+        "\tactor VARCHAR, ",
+        "\torg_id VARCHAR, ",
+        "\tscope VARCHAR, ",
+        "\texpires_at VARCHAR, ",
+        "\tPRIMARY KEY (token_hash)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_revoked_token_org_id ON revoked_token (org_id)"
+      ]
+    },
+    "team": {
+      "create_table": [
+        "CREATE TABLE team (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tname VARCHAR NOT NULL, ",
+        "\tPRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_team_org_id ON team (org_id)"
+      ]
+    }
+  },
+  "postgresql": {
+    "action_queue": {
+      "create_table": [
+        "CREATE TABLE action_queue (",
+        "\tid VARCHAR NOT NULL, ",
+        "\taction_id VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR, ",
+        "\tstatus VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tCONSTRAINT action_queue_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_action_queue_action_id ON action_queue (action_id)",
+        "CREATE INDEX ix_action_queue_org_id ON action_queue (org_id)",
+        "CREATE INDEX ix_action_queue_status ON action_queue (status)",
+        "CREATE INDEX ix_action_queue_team_id ON action_queue (team_id)"
+      ]
+    },
+    "actor": {
+      "create_table": [
+        "CREATE TABLE actor (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR NOT NULL, ",
+        "\tdisplay_name VARCHAR, ",
+        "\tCONSTRAINT actor_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_actor_org_id ON actor (org_id)",
+        "CREATE INDEX ix_actor_team_id ON actor (team_id)"
+      ]
+    },
+    "consolidation_state": {
+      "create_table": [
+        "CREATE TABLE consolidation_state (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tattempts INTEGER NOT NULL, ",
+        "\tdetail VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT consolidation_state_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_consolidation_state_compaction_id ON consolidation_state (compaction_id)",
+        "CREATE INDEX ix_consolidation_state_org_id ON consolidation_state (org_id)",
+        "CREATE INDEX ix_consolidation_state_state ON consolidation_state (state)"
+      ]
+    },
+    "enrichment_state": {
+      "create_table": [
+        "CREATE TABLE enrichment_state (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\tattempts INTEGER NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tdetail VARCHAR NOT NULL, ",
+        "\tfirst_seen_at VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT enrichment_state_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_enrichment_state_compaction_id ON enrichment_state (compaction_id)",
+        "CREATE INDEX ix_enrichment_state_org_id ON enrichment_state (org_id)",
+        "CREATE INDEX ix_enrichment_state_state ON enrichment_state (state)"
+      ]
+    },
+    "founder_query_audit": {
+      "create_table": [
+        "CREATE TABLE founder_query_audit (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tquery VARCHAR NOT NULL, ",
+        "\tinsufficient BOOLEAN NOT NULL, ",
+        "\tcitation_count INTEGER NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tCONSTRAINT founder_query_audit_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_founder_query_audit_created_at ON founder_query_audit (created_at)",
+        "CREATE INDEX ix_founder_query_audit_insufficient ON founder_query_audit (insufficient)",
+        "CREATE INDEX ix_founder_query_audit_org_id ON founder_query_audit (org_id)"
+      ]
+    },
+    "identity": {
+      "create_table": [
+        "CREATE TABLE identity (",
+        "\tid VARCHAR NOT NULL, ",
+        "\temail VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\trole VARCHAR NOT NULL, ",
+        "\tdisplay_name VARCHAR, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT identity_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_identity_email ON identity (email)",
+        "CREATE INDEX ix_identity_org_id ON identity (org_id)",
+        "CREATE INDEX ix_identity_role ON identity (role)"
+      ]
+    },
+    "invite": {
+      "create_table": [
+        "CREATE TABLE invite (",
+        "\tcode VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR NOT NULL, ",
+        "\tactor VARCHAR, ",
+        "\tuses_left INTEGER NOT NULL, ",
+        "\texpires_at VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tredeemed_at VARCHAR, ",
+        "\tCONSTRAINT invite_pkey PRIMARY KEY (code)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_invite_org_id ON invite (org_id)",
+        "CREATE INDEX ix_invite_team_id ON invite (team_id)"
+      ]
+    },
+    "knowledge_edge": {
+      "create_table": [
+        "CREATE TABLE knowledge_edge (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tsrc_type VARCHAR NOT NULL, ",
+        "\tsrc_id VARCHAR NOT NULL, ",
+        "\tdst_type VARCHAR NOT NULL, ",
+        "\tdst_id VARCHAR NOT NULL, ",
+        "\trelation VARCHAR NOT NULL, ",
+        "\tweight DOUBLE PRECISION NOT NULL, ",
+        "\tevidence_id VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT knowledge_edge_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_knowledge_edge_dst_id ON knowledge_edge (dst_id)",
+        "CREATE INDEX ix_knowledge_edge_dst_type ON knowledge_edge (dst_type)",
+        "CREATE INDEX ix_knowledge_edge_org_id ON knowledge_edge (org_id)",
+        "CREATE INDEX ix_knowledge_edge_relation ON knowledge_edge (relation)",
+        "CREATE INDEX ix_knowledge_edge_src_id ON knowledge_edge (src_id)",
+        "CREATE INDEX ix_knowledge_edge_src_type ON knowledge_edge (src_type)"
+      ]
+    },
+    "knowledge_note": {
+      "create_table": [
+        "CREATE TABLE knowledge_note (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tnote_id VARCHAR NOT NULL, ",
+        "\tkind VARCHAR NOT NULL, ",
+        "\tscope VARCHAR NOT NULL, ",
+        "\tproject VARCHAR NOT NULL, ",
+        "\tstatus VARCHAR NOT NULL, ",
+        "\tsource VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tCONSTRAINT knowledge_note_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_knowledge_note_kind ON knowledge_note (kind)",
+        "CREATE INDEX ix_knowledge_note_note_id ON knowledge_note (note_id)",
+        "CREATE INDEX ix_knowledge_note_org_id ON knowledge_note (org_id)",
+        "CREATE INDEX ix_knowledge_note_project ON knowledge_note (project)",
+        "CREATE INDEX ix_knowledge_note_scope ON knowledge_note (scope)",
+        "CREATE INDEX ix_knowledge_note_source ON knowledge_note (source)",
+        "CREATE INDEX ix_knowledge_note_status ON knowledge_note (status)",
+        "CREATE INDEX ix_knowledge_note_updated_at ON knowledge_note (updated_at)"
+      ]
+    },
+    "knowledge_note_vector": {
+      "create_table": [
+        "CREATE TABLE knowledge_note_vector (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tnote_id VARCHAR NOT NULL, ",
+        "\tdim INTEGER NOT NULL, ",
+        "\ttext_hash VARCHAR NOT NULL, ",
+        "\tvec JSON NOT NULL, ",
+        "\tCONSTRAINT knowledge_note_vector_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_knowledge_note_vector_note_id ON knowledge_note_vector (note_id)",
+        "CREATE INDEX ix_knowledge_note_vector_org_id ON knowledge_note_vector (org_id)",
+        "CREATE INDEX ix_knowledge_note_vector_text_hash ON knowledge_note_vector (text_hash)"
+      ]
+    },
+    "llm_usage": {
+      "create_table": [
+        "CREATE TABLE llm_usage (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmonth VARCHAR NOT NULL, ",
+        "\tcalls INTEGER NOT NULL, ",
+        "\tinput_tokens INTEGER NOT NULL, ",
+        "\toutput_tokens INTEGER NOT NULL, ",
+        "\test_cost_usd DOUBLE PRECISION NOT NULL, ",
+        "\tCONSTRAINT llm_usage_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_llm_usage_month ON llm_usage (month)",
+        "CREATE INDEX ix_llm_usage_org_id ON llm_usage (org_id)"
+      ]
+    },
+    "llm_usage_purpose": {
+      "create_table": [
+        "CREATE TABLE llm_usage_purpose (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmonth VARCHAR NOT NULL, ",
+        "\tpurpose VARCHAR NOT NULL, ",
+        "\tcalls INTEGER NOT NULL, ",
+        "\tinput_tokens INTEGER NOT NULL, ",
+        "\toutput_tokens INTEGER NOT NULL, ",
+        "\test_cost_usd DOUBLE PRECISION NOT NULL, ",
+        "\tCONSTRAINT llm_usage_purpose_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_llm_usage_purpose_month ON llm_usage_purpose (month)",
+        "CREATE INDEX ix_llm_usage_purpose_org_id ON llm_usage_purpose (org_id)",
+        "CREATE INDEX ix_llm_usage_purpose_purpose ON llm_usage_purpose (purpose)"
+      ]
+    },
+    "org": {
+      "create_table": [
+        "CREATE TABLE org (",
+        "\tid VARCHAR NOT NULL, ",
+        "\tname VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT org_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": []
+    },
+    "org_consent": {
+      "create_table": [
+        "CREATE TABLE org_consent (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tsubject VARCHAR NOT NULL, ",
+        "\taction_category VARCHAR NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tCONSTRAINT org_consent_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_org_consent_action_category ON org_consent (action_category)",
+        "CREATE INDEX ix_org_consent_org_id ON org_consent (org_id)",
+        "CREATE INDEX ix_org_consent_state ON org_consent (state)",
+        "CREATE INDEX ix_org_consent_subject ON org_consent (subject)"
+      ]
+    },
+    "org_domain": {
+      "create_table": [
+        "CREATE TABLE org_domain (",
+        "\tdomain VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT org_domain_pkey PRIMARY KEY (domain)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_org_domain_org_id ON org_domain (org_id)"
+      ]
+    },
+    "org_privacy": {
+      "create_table": [
+        "CREATE TABLE org_privacy (",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmode VARCHAR NOT NULL, ",
+        "\tCONSTRAINT org_privacy_pkey PRIMARY KEY (org_id)",
+        ")"
+      ],
+      "indexes": []
+    },
+    "org_quota": {
+      "create_table": [
+        "CREATE TABLE org_quota (",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tmonthly_cap_usd DOUBLE PRECISION, ",
+        "\tCONSTRAINT org_quota_pkey PRIMARY KEY (org_id)",
+        ")"
+      ],
+      "indexes": []
+    },
+    "project_overview_state": {
+      "create_table": [
+        "CREATE TABLE project_overview_state (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tproject VARCHAR NOT NULL, ",
+        "\tcontributors_hash VARCHAR NOT NULL, ",
+        "\tnote_id VARCHAR NOT NULL, ",
+        "\tstate VARCHAR NOT NULL, ",
+        "\tattempts INTEGER NOT NULL, ",
+        "\tdetail VARCHAR NOT NULL, ",
+        "\tupdated_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT project_overview_state_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_project_overview_state_contributors_hash ON project_overview_state (contributors_hash)",
+        "CREATE INDEX ix_project_overview_state_org_id ON project_overview_state (org_id)",
+        "CREATE INDEX ix_project_overview_state_project ON project_overview_state (project)",
+        "CREATE INDEX ix_project_overview_state_state ON project_overview_state (state)"
+      ]
+    },
+    "purge_audit": {
+      "create_table": [
+        "CREATE TABLE purge_audit (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tdry_run BOOLEAN NOT NULL, ",
+        "\tmatched INTEGER NOT NULL, ",
+        "\tdeleted INTEGER NOT NULL, ",
+        "\tcreated_at VARCHAR NOT NULL, ",
+        "\tdata JSON NOT NULL, ",
+        "\tCONSTRAINT purge_audit_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_purge_audit_created_at ON purge_audit (created_at)",
+        "CREATE INDEX ix_purge_audit_dry_run ON purge_audit (dry_run)",
+        "CREATE INDEX ix_purge_audit_org_id ON purge_audit (org_id)"
+      ]
+    },
+    "raw_transcript": {
+      "create_table": [
+        "CREATE TABLE raw_transcript (",
+        "\tid VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tobject_key VARCHAR NOT NULL, ",
+        "\tuploaded_at VARCHAR NOT NULL, ",
+        "\tCONSTRAINT raw_transcript_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_raw_transcript_compaction_id ON raw_transcript (compaction_id)",
+        "CREATE INDEX ix_raw_transcript_org_id ON raw_transcript (org_id)"
+      ]
+    },
+    "released_compaction": {
+      "create_table": [
+        "CREATE TABLE released_compaction (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tteam_id VARCHAR NOT NULL, ",
+        "\tactor VARCHAR NOT NULL, ",
+        "\tproject VARCHAR NOT NULL, ",
+        "\tsurface VARCHAR NOT NULL, ",
+        "\toutcome VARCHAR NOT NULL, ",
+        "\tstarted_at VARCHAR NOT NULL, ",
+        "\tkind VARCHAR NOT NULL, ",
+        "\treleased BOOLEAN NOT NULL, ",
+        "\ttier_used VARCHAR, ",
+        "\test_cost_usd DOUBLE PRECISION, ",
+        "\tdata JSON NOT NULL, ",
+        "\tCONSTRAINT released_compaction_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_released_compaction_actor ON released_compaction (actor)",
+        "CREATE INDEX ix_released_compaction_kind ON released_compaction (kind)",
+        "CREATE INDEX ix_released_compaction_org_id ON released_compaction (org_id)",
+        "CREATE INDEX ix_released_compaction_outcome ON released_compaction (outcome)",
+        "CREATE INDEX ix_released_compaction_project ON released_compaction (project)",
+        "CREATE INDEX ix_released_compaction_released ON released_compaction (released)",
+        "CREATE INDEX ix_released_compaction_started_at ON released_compaction (started_at)",
+        "CREATE INDEX ix_released_compaction_surface ON released_compaction (surface)",
+        "CREATE INDEX ix_released_compaction_team_id ON released_compaction (team_id)"
+      ]
+    },
+    "released_compaction_vector": {
+      "create_table": [
+        "CREATE TABLE released_compaction_vector (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tcompaction_id VARCHAR NOT NULL, ",
+        "\tdim INTEGER NOT NULL, ",
+        "\ttext_hash VARCHAR NOT NULL, ",
+        "\tvec JSON NOT NULL, ",
+        "\tCONSTRAINT released_compaction_vector_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_released_compaction_vector_compaction_id ON released_compaction_vector (compaction_id)",
+        "CREATE INDEX ix_released_compaction_vector_org_id ON released_compaction_vector (org_id)",
+        "CREATE INDEX ix_released_compaction_vector_text_hash ON released_compaction_vector (text_hash)"
+      ]
+    },
+    "revoked_token": {
+      "create_table": [
+        "CREATE TABLE revoked_token (",
+        "\ttoken_hash VARCHAR NOT NULL, ",
+        "\trevoked_at VARCHAR NOT NULL, ",
+        "\treason VARCHAR NOT NULL, ",
+        "\trevoked_by VARCHAR NOT NULL, ",
+        "\tactor VARCHAR, ",
+        "\torg_id VARCHAR, ",
+        "\tscope VARCHAR, ",
+        "\texpires_at VARCHAR, ",
+        "\tCONSTRAINT revoked_token_pkey PRIMARY KEY (token_hash)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_revoked_token_org_id ON revoked_token (org_id)"
+      ]
+    },
+    "team": {
+      "create_table": [
+        "CREATE TABLE team (",
+        "\tid VARCHAR NOT NULL, ",
+        "\torg_id VARCHAR NOT NULL, ",
+        "\tname VARCHAR NOT NULL, ",
+        "\tCONSTRAINT team_pkey PRIMARY KEY (id)",
+        ")"
+      ],
+      "indexes": [
+        "CREATE INDEX ix_team_org_id ON team (org_id)"
+      ]
+    }
+  }
+}
