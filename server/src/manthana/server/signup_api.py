@@ -46,6 +46,7 @@ from .signup import (
     PENDING_COOKIE,
     create_project,
     domain_org_for,
+    is_public_domain,
     join_domain_org,
     landing_path,
     live_invite,
@@ -108,10 +109,18 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                 pass
         raise HTTPException(401, "sign-in expired")
 
+    def needs_domain_refresh(profile: PendingSignup | signin.VerifiedIdentity) -> bool:
+        # v0.7.9 omitted hd even for Workspace users. A newer cookie with hd=null
+        # already records a Google response and must not start a refresh loop.
+        return (isinstance(profile, PendingSignup) and not profile.hosted_domain_checked
+                and not is_public_domain(profile.email.rpartition("@")[2]))
+
     @app.get(f"{API}/pending")
     def pending(request: Request) -> dict[str, Any]:
         with store.transaction() as db:
             p = pending_profile(db, request, consume=False)
+            if needs_domain_refresh(p):
+                raise HTTPException(401, detail={"reauth": "/ui/auth/google"})
             existing = domain_org_for(store, p, db=db)
             org = db.get(OrgRow, existing) if existing else None
             name = p.display_name if isinstance(p, PendingSignup) else p.name
@@ -125,6 +134,8 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
     def place(request: Request, body: CreateOrgBody | JoinOrgBody) -> Response:
         with store.transaction() as db:
             p = pending_profile(db, request, consume=True)
+            if needs_domain_refresh(p):
+                return JSONResponse({"next": "/ui/auth/google"})
             if isinstance(body, CreateOrgBody):
                 role, target = "founder", "/welcome"
                 if isinstance(p, PendingSignup):

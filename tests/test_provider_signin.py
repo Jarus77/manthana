@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from time import time
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -31,7 +32,7 @@ PROJECTS = "/ui/api/projects"
 API = "/ui/api/signup"
 
 
-def browser(store, monkeypatch, *, google=True, hosted_domain=None):
+def browser(store, monkeypatch, *, google=True, hosted_domain=None, slack_verified_at=None):
     config = ServerConfig(
         jwt_secret=SECRET, admin_token="admin", enable_self_serve_signup=True,
         google_client_id="g" if google else "", google_client_secret="g" if google else "",
@@ -45,6 +46,7 @@ def browser(store, monkeypatch, *, google=True, hosted_domain=None):
         assert redirect_uri == f"https://example.org/ui/auth/{provider}/callback" and nonce
         return signin.VerifiedIdentity(
             IdentityKey(provider, issuer, subject), email, "Person", hosted_domain,
+            slack_email_verified_at=slack_verified_at,
         )
 
     monkeypatch.setattr(signin, "exchange_profile", exchange)
@@ -135,7 +137,7 @@ def test_cancelled_callback_spends_state(head_store, monkeypatch):
 
 
 def test_bound_invite_requires_verified_recipient(head_store, monkeypatch):
-    client, _ = browser(head_store, monkeypatch)
+    client, _ = browser(head_store, monkeypatch, slack_verified_at=int(time()))
     head_store.create_org("one", "One")
     invitation(head_store, "one", actor=" BOB@Example.org ")
     assert "error=invite" in login(client, "a", "other@example.org", invite="one")
@@ -145,25 +147,45 @@ def test_bound_invite_requires_verified_recipient(head_store, monkeypatch):
     assert head_store.get_invite("one").uses_left == 0
 
 
-@pytest.mark.parametrize("hd", [None, "different.org"])
-def test_google_work_address_without_matching_hd_has_no_address_grants(head_store, monkeypatch, hd):
-    client, _ = browser(head_store, monkeypatch, hosted_domain=hd)
+@pytest.mark.parametrize(("provider", "hd", "verified_at"), [
+    ("google", None, None), ("google", "different.org", None),
+    ("slack", None, None), ("slack", None, 1),
+])
+def test_stale_or_unproven_mailbox_has_no_address_grants(
+    head_store, monkeypatch, provider, hd, verified_at,
+):
+    client, _ = browser(head_store, monkeypatch, hosted_domain=hd, slack_verified_at=verified_at)
     head_store.create_org("one", "One")
     head_store.claim_domain("example.org", "one")
     invitation(head_store, "one", actor="u@example.org")
 
-    assert login(client, "U", "u@example.org", provider="google") == "/signup/choose"
+    assert login(client, "U", "u@example.org", provider=provider) == "/signup/choose"
     assert client.get(f"{API}/pending").json()["join_org_id"] is None
     assert client.post(f"{API}/join", json={"org_id": "one"}).status_code == 400
-    assert login(client, "U", "u@example.org", provider="google", invite="one") == (
+    assert login(client, "U", "u@example.org", provider=provider, invite="one") == (
         "/signup?error=invite"
     )
     assert head_store.get_invite("one").uses_left == 1
     assert not head_store.list_identities("one")
 
-    assert login(client, "V", "v@unclaimed.org", provider="google") == "/signup/choose"
+    assert login(client, "V", "v@unclaimed.org", provider=provider) == "/signup/choose"
     assert client.post(f"{API}/create", json={"org_name": "New"}).status_code == 200
     assert head_store.get_org_by_domain("unclaimed.org") is None
+
+
+def test_slack_mailbox_proof_can_expire_in_the_chooser(head_store, monkeypatch):
+    verified_at = int(time())
+    client, _ = browser(head_store, monkeypatch, slack_verified_at=verified_at)
+    head_store.create_org("one", "One")
+    head_store.claim_domain("example.org", "one")
+
+    assert login(client, "U", "u@example.org") == "/signup/choose"
+    assert client.get(f"{API}/pending").json()["join_org_id"] == "one"
+    # The browser proof is valid for 30 minutes. Mailbox proof expires first.
+    monkeypatch.setattr(signin.time, "time", lambda: verified_at + 601)
+    assert client.post(f"{API}/join", json={"org_id": "one"}).status_code == 400
+    assert not head_store.list_identities("one")
+    assert client.get(f"{API}/pending").json()["join_org_id"] is None
 
 
 def test_pending_rolls_back_with_failed_create_and_replay(head_store, monkeypatch):
@@ -242,7 +264,7 @@ def test_legacy_pending_replay_cannot_provision_an_orphan(legacy_db, monkeypatch
 
 @pytest.mark.parametrize("operation", ["create", "domain", "invite"])
 def test_failure_after_membership_write_is_atomic(head_store, monkeypatch, operation):
-    client, _ = browser(head_store, monkeypatch)
+    client, _ = browser(head_store, monkeypatch, slack_verified_at=int(time()))
     if operation != "create":
         head_store.create_org("one", "One")
         head_store.claim_domain("example.org", "one")
@@ -288,3 +310,47 @@ def test_selection_rotates_without_extending_provider_session(head_store, monkey
     assert client.post(f"{PROJECTS}/one/select", json={}).status_code == 200
     rotated = claims(client)
     assert rotated["exp"] == original["exp"] and rotated["jti"] != original["jti"]
+
+
+@pytest.mark.parametrize("operation", ["create", "join"])
+def test_v079_pending_work_address_refreshes_google_proof(legacy_db, monkeypatch, operation):
+    from manthana.server import signup
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    client, _ = browser(store, monkeypatch)
+    if operation == "join":
+        store.claim_domain("example.org", "legacy-org")
+    # Exact payload issued by v0.7.9, independent of the current issuer.
+    old_cookie = jwt.encode({
+        "sub": "google:new", "email": "new@example.org", "name": "New User",
+        "scope": "signup_pending", "exp": int(time()) + 1800,
+    }, SECRET, algorithm="HS256")
+    client.cookies.set(PENDING_COOKIE, old_cookie, domain="testserver.local", path="/ui")
+
+    pending = client.get(f"{API}/pending")
+    assert pending.status_code == 401
+    assert pending.json()["detail"]["reauth"] == "/ui/auth/google"
+    body = {"org_name": "New Project"} if operation == "create" else {"org_id": "legacy-org"}
+    url = f"{API}/{operation}"
+    restart = client.post(url, json=body)
+    assert restart.json() == {"next": "/ui/auth/google"}
+    assert store.get_identity("google:new") is None
+    assert store.get_org("new-project") is None
+
+    monkeypatch.setattr(signup, "exchange_code_for_profile", lambda *args: {
+        "sub": "new", "email": "new@example.org", "email_verified": True, "hd": "example.org",
+    })
+    oauth = client.get(restart.json()["next"])
+    state = parse_qs(urlsplit(oauth.headers["location"]).query)["state"][0]
+    response = client.get("/ui/auth/google/callback", params={"state": state, "code": "fresh"})
+    assert response.headers["location"] == "/signup/choose"
+    expected = "new-project" if operation == "create" else "legacy-org"
+    assert client.get(f"{API}/pending").json()["join_org_id"] == (
+        None if operation == "create" else expected
+    )
+    assert client.post(url, json=body).json()["org_id"] == expected
+    assert store.get_org_by_domain("example.org") == expected
+    identity = store.get_identity("google:new")
+    assert identity and identity.org_id == expected
+    assert identity.role == ("founder" if operation == "create" else "engineer")

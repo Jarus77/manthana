@@ -17,6 +17,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING
@@ -96,7 +97,18 @@ class SlidingWindowLimiter:
         return True
 
 
+def _redact_access_query(record: logging.LogRecord) -> bool:
+    # Uvicorn's HTTP protocols log (client, method, request target, version, status).
+    # Redact before handlers receive the record, including structured log handlers.
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+    return True
+
+
 def install_hardening(app: FastAPI, config: ServerConfig) -> None:
+    # Shared by the CLI app and the container's Uvicorn factory.
+    logging.getLogger("uvicorn.access").addFilter(_redact_access_query)
     limiter = SlidingWindowLimiter()
 
     @app.middleware("http")

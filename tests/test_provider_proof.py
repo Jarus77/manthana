@@ -153,6 +153,14 @@ def test_google_accepts_string_verified_email(exchange):
         exchange(changes={"email_verified": False})
 
 
+@pytest.mark.parametrize(("offset", "verified"), [(0, True), (-601, False), (60, False)])
+def test_slack_mailbox_requires_fresh_signed_verification(exchange, offset, verified):
+    proof = exchange("slack", changes={"date_email_verified": int(time.time()) + offset})
+    assert proof.mailbox_verified is verified
+    assert not exchange("slack").mailbox_verified
+    assert not exchange("slack", changes={"date_email_verified": "yesterday"}).mailbox_verified
+
+
 def test_slack_requires_boolean_verified_email(exchange):
     with pytest.raises(AuthError):
         exchange("slack", changes={"email_verified": "true"})

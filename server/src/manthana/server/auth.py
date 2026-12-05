@@ -254,6 +254,7 @@ class PendingSignup:
     email: str
     display_name: str = ""
     hosted_domain: str | None = None
+    hosted_domain_checked: bool = True
 
     @property
     def mailbox_verified(self) -> bool:
@@ -297,6 +298,7 @@ def verify_pending_signup(secret: str, token: str) -> PendingSignup:
         email=payload["email"],
         display_name=payload.get("name", "") or "",
         hosted_domain=payload.get("hd"),
+        hosted_domain_checked="hd" in payload,
     )
 
 

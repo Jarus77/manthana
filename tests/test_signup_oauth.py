@@ -427,13 +427,24 @@ def test_callback_requires_the_state_it_set(monkeypatch) -> None:
     """Signature alone is not enough: an attacker who starts their own sign-in
     holds a validly signed state, and could otherwise replay it into someone
     else's browser."""
-    client, _, _ = _make()
+    origin, _, _ = _make()
+    other = TestClient(origin.app, follow_redirects=False)
     _profile(monkeypatch, "sub-1", "priya@acmeco.com")
-    foreign = issue_oauth_state(_SECRET, nonce="attacker")
-    resp = client.get("/ui/auth/google/callback", params={"code": "c", "state": foreign})
-    assert resp.status_code == 303
-    assert resp.headers["location"] == "/signup?error=state"
-    assert COOKIE not in client.cookies
+    start = origin.get("/ui/auth/google")
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    assert other.get("/ui/auth/google").status_code == 303
+    assert origin.cookies[STATE_COOKIE] != other.cookies[STATE_COOKIE]
+
+    params = {"code": "c", "state": state}
+    callback = "/ui/auth/google/callback"
+    rejected = other.get(callback, params=params)
+    assert rejected.status_code == 303
+    assert rejected.headers["location"] == "/signup?error=expired"
+    assert COOKIE not in other.cookies and PENDING_COOKIE not in other.cookies
+
+    assert origin.get(callback, params=params).headers["location"] == "/signup/choose"
+    assert _create(origin, "Acme").status_code == 200
+    assert _named_founder_org(origin.cookies[COOKIE]) == "acme"
 
 
 def test_callback_rejects_a_garbage_state(monkeypatch) -> None:

@@ -39,7 +39,12 @@ export default function ChoosePage() {
   // The pending cookie is short-lived by design; expiring mid-decision is
   // ordinary, so it sends them back to start rather than showing a failure.
   if (error?.status === 401) {
-    if (typeof window !== 'undefined') window.location.href = '/signup?error=expired'
+    const detail = error.detail
+    const refresh = typeof detail === 'object' && detail !== null &&
+      'reauth' in detail && detail.reauth === '/ui/auth/google'
+    if (typeof window !== 'undefined') {
+      window.location.replace(refresh ? '/ui/auth/google' : '/signup?error=expired')
+    }
     return null
   }
 

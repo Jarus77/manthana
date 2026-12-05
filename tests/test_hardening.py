@@ -5,6 +5,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import socket
+
+import httpx
+import uvicorn
 from fastapi.testclient import TestClient
 from manthana.server import ServerConfig, ServerStore, create_app
 from manthana.server.hardening import RATE_LIMITS, SlidingWindowLimiter
@@ -19,6 +25,40 @@ def _make(**config_kwargs):
         create_app(config, store, InMemoryObjectStore(), ScriptedProvider([]))
     )
     return client, config, store
+
+
+def test_uvicorn_access_records_redact_query_strings(caplog):
+    # Use a real HTTP connection so the record comes from Uvicorn itself.
+    client, *_ = _make(enable_self_serve_signup=True, google_client_id="cid",
+                       google_client_secret="sec")
+    caplog.set_level(logging.INFO, logger="uvicorn.access")
+    paths = [
+        "/ui/auth/google?invite=private-invite",
+        "/ui/auth/google/callback?code=private-code&state=private-state",
+        "/ui/api/signup/invite?code=private-invite",
+        "/ui/join?code=private-invite",
+    ]
+
+    async def request_paths():
+        server = uvicorn.Server(uvicorn.Config(client.app, log_config=None, lifespan="off"))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        await asyncio.sleep(0.01)
+                    async with httpx.AsyncClient(trust_env=False) as http:
+                        for path in paths:
+                            await http.get(f"http://127.0.0.1:{sock.getsockname()[1]}{path}")
+            finally:
+                server.should_exit = True
+                await task
+
+    asyncio.run(request_paths())
+    records = [r for r in caplog.records if r.name == "uvicorn.access"]
+    assert [r.args[2] for r in records] == [path.partition("?")[0] for path in paths]
+    assert all("private-" not in r.getMessage() for r in records)
 
 
 # ── limiter unit ───────────────────────────────────────────────────────────

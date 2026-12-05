@@ -33,6 +33,8 @@ from .store import ServerStore
 from .tables import AuthStateRow, OrgRow, ProjectMembershipRow, UserRow
 
 _SLACK = "https://slack.com"
+# Match the lifetime of a browser sign-in challenge. Check again at grant time.
+_MAILBOX_PROOF_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -64,12 +66,15 @@ class VerifiedIdentity:
     email: str
     name: str | None
     hosted_domain: str | None = None
+    slack_email_verified_at: int | None = None
 
     @property
     def mailbox_verified(self) -> bool:
         if self.key.provider == "google":
             return google_controls_mailbox(self.email, self.hosted_domain)
-        return self.key.provider == "slack"
+        verified_at = self.slack_email_verified_at
+        return (self.key.provider == "slack" and verified_at is not None
+                and 0 <= time.time() - verified_at <= _MAILBOX_PROOF_SECONDS)
 
 
 def _redirect_uri(config: ServerConfig, provider: str) -> str:
@@ -157,13 +162,18 @@ def exchange_profile(
         if email_verified is not True and not (provider == "google" and email_verified == "true"):
             raise UnverifiedEmail("Verified email required")
         issuer = endpoints.issuers[0]
+        verified_at = None
         if provider == "slack":
+            timestamp = claims.get("date_email_verified")
+            if type(timestamp) is int and 0 < timestamp <= time.time():
+                verified_at = timestamp
             issuer += "/" + _required_text(claims.get(f"{_SLACK}/team_id"))
         return VerifiedIdentity(
             IdentityKey(provider, issuer, _required_text(claims["sub"])),
             _required_text(claims.get("email")),
             _required_text(claims["name"]) if claims.get("name") else None,
             claims.get("hd") if provider == "google" else None,
+            slack_email_verified_at=verified_at,
         )
     except (
         httpx.HTTPError,
@@ -333,6 +343,7 @@ def read_pending(
     return VerifiedIdentity(
         IdentityKey(**details["key"]), details["email"], details["name"],
         hosted_domain=details.get("hosted_domain"),
+        slack_email_verified_at=details.get("slack_email_verified_at"),
     )
 
 
