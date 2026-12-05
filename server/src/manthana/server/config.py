@@ -127,6 +127,8 @@ class ServerConfig:
     enable_self_serve_signup: bool = False
     google_client_id: str = ""
     google_client_secret: str = ""
+    slack_client_id: str = ""
+    slack_client_secret: str = ""
     # Lifetime of a BROWSER session minted by signing in with Google. Short on
     # purpose: re-authenticating is one click, so a stolen cookie should not be
     # usable for a year the way the long-lived founder token is. Founders who
@@ -257,15 +259,10 @@ class ServerConfig:
             )
         if self.max_raw_bytes < 1:
             raise ValueError(f"max_raw_bytes must be >= 1, got {self.max_raw_bytes}")
-        # Signup enabled without an OAuth client is a dead sign-in button: the
-        # redirect would reach Google and bounce back with invalid_client, which
-        # reads like our bug. Fail at boot instead, where the message is useful.
-        if self.enable_self_serve_signup and not (
-            self.google_client_id and self.google_client_secret
-        ):
+        if self.enable_self_serve_signup and not self.signin_providers:
             raise ValueError(
-                "enable_self_serve_signup needs MANTHANA_SERVER_GOOGLE_CLIENT_ID and "
-                "MANTHANA_SERVER_GOOGLE_CLIENT_SECRET"
+                "Signup requires MANTHANA_SERVER_GOOGLE_CLIENT_ID or "
+                "MANTHANA_SERVER_SLACK_CLIENT_ID and its matching client secret"
             )
         if self.session_days < 1:
             raise ValueError(f"session_days must be >= 1, got {self.session_days}")
@@ -345,6 +342,15 @@ class ServerConfig:
                 f"consolidate_max_attempts must be >= 1, got {self.consolidate_max_attempts}"
             )
 
+    @property
+    def signin_providers(self) -> tuple[str, ...]:
+        if not self.enable_self_serve_signup:
+            return ()
+        return tuple(name for name, client, secret in (
+            ("google", self.google_client_id, self.google_client_secret),
+            ("slack", self.slack_client_id, self.slack_client_secret),
+        ) if client.strip() and secret.strip())
+
     @classmethod
     def from_env(cls) -> ServerConfig:
         env = os.environ.get
@@ -389,6 +395,8 @@ class ServerConfig:
             google_client_secret=env(
                 "MANTHANA_SERVER_GOOGLE_CLIENT_SECRET", cls.google_client_secret
             ),
+            slack_client_id=env("MANTHANA_SERVER_SLACK_CLIENT_ID", cls.slack_client_id),
+            slack_client_secret=env("MANTHANA_SERVER_SLACK_CLIENT_SECRET", cls.slack_client_secret),
             session_days=int(env("MANTHANA_SERVER_SESSION_DAYS", str(cls.session_days))),
             enable_enrichment=(
                 env("MANTHANA_SERVER_ENABLE_ENRICHMENT", "") in ("1", "true", "yes")

@@ -493,6 +493,18 @@ class ProjectMembershipRow(SQLModel, table=True):
     capture_actor_id: str | None = None
 
 
+class AuthStateRow(SQLModel, table=True):
+    """One-use browser or claim record. Only project-specific claims have an org."""
+
+    __tablename__ = "auth_state"  # type: ignore[assignment]
+    id: str = Field(primary_key=True)
+    binding: str
+    expires_at: int = Field(index=True)
+    consumed: bool
+    details: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
+    org_id: str | None = Field(default=None, foreign_key="org.id", ondelete="CASCADE", index=True)
+
+
 class OrgDomainRow(SQLModel, table=True):
     """Maps a verified WORK email domain to the org that claimed it first, so the
     second person from ``@acme.com`` is offered "join Acme" instead of silently
@@ -517,6 +529,7 @@ SERVER_TABLES = [
     ActorRow,
     ProjectTeamRow,
     ProjectMembershipRow,
+    AuthStateRow,
     UserRow,
     LinkedIdentityRow,
     ProjectActorRow,
@@ -553,6 +566,7 @@ __all__ = [
     "UserRow",
     "LinkedIdentityRow",
     "ProjectMembershipRow",
+    "AuthStateRow",
     "ProjectActorRow",
     "DirectoryJournalRow",
     "FoundationStateRow",

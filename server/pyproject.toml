@@ -12,7 +12,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "sqlmodel>=0.0.22",
     "alembic>=1.13,<2",
-    "pyjwt>=2.9",
+    "pyjwt[crypto]>=2.9",
     "typer>=0.12",
     # Outbound HTTP: the Google token exchange on the self-serve signup path, and
     # the admin-API calls the operator CLI makes (onboard-org, usage, revoke-token).

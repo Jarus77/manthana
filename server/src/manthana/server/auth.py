@@ -20,6 +20,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -241,6 +242,31 @@ def verify_pending_signup(secret: str, token: str) -> PendingSignup:
     )
 
 
+def _reference_key(secret: str, purpose: str) -> bytes:
+    # A separate signing key per purpose also isolates these references from legacy cookies.
+    return hmac.digest(secret.encode(), f"manthana:auth-state:{purpose}".encode(), "sha256")
+
+
+def sign_auth_reference(secret: str, purpose: str, record_id: str, expires_at: int) -> str:
+    return jwt.encode(
+        {"jti": record_id, "scope": purpose, "exp": expires_at},
+        _reference_key(secret, purpose), algorithm=ALGORITHM,
+    )
+
+
+def verify_auth_reference(secret: str, purpose: str, token: str) -> str:
+    try:
+        claims = jwt.decode(
+            token, _reference_key(secret, purpose), algorithms=[ALGORITHM],
+            options={"require": ["exp", "scope", "jti"]},
+        )
+    except jwt.PyJWTError:
+        raise AuthError("Invalid or expired sign-in proof") from None
+    if claims["scope"] != purpose or not isinstance(claims["jti"], str):
+        raise AuthError("Invalid sign-in proof")
+    return claims["jti"]
+
+
 __all__ = [
     "TeamClaims",
     "FounderClaims",
@@ -258,5 +284,7 @@ __all__ = [
     "verify_oauth_state",
     "issue_pending_signup",
     "verify_pending_signup",
+    "sign_auth_reference",
+    "verify_auth_reference",
     "ALGORITHM",
 ]
