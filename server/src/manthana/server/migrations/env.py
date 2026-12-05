@@ -4,8 +4,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
 import os
+from contextlib import nullcontext
 
 from alembic import context
+from alembic.util import CommandError
 from manthana.server.migrations.runner import (
     SchemaMismatch,
     _lock,
@@ -23,18 +25,34 @@ def run(conn: Connection) -> None:
     )
     scripts = context.script
     ctx = context.get_context()
-    if ctx.opts.get("dont_mutate"):
-        inspect_state(conn, scripts)
-        context.run_migrations()
+    read_only = bool(ctx.opts.get("dont_mutate"))
+    if not cfg.attributes.get("migration_lock_held"):
+        _lock(conn, read_only=read_only)
+    if read_only:
+        current, _ = inspect_state(conn, scripts)
+        if cfg.cmd_opts and cfg.cmd_opts.verbose:
+            # Alembic's verbose CLI banner includes the URL and its query values.
+            if (
+                getattr(cfg.cmd_opts, "check_heads", False)
+                and current != scripts.get_current_head()
+            ):
+                raise CommandError("Database is not on all head revisions")
+            if current is not None:
+                revision = scripts.get_revision(current)
+                assert revision is not None
+                cfg.print_stdout(revision.cmd_format(verbose=True))
+        else:
+            context.run_migrations()
         return
     target = ctx.opts.get("destination_rev")
     if not isinstance(target, str):
         raise SchemaMismatch("Use an upgrade target for server migrations")
-    expected = prepare_upgrade(conn, scripts, ctx, target)
-    context.run_migrations()
-    if ctx.get_current_heads() != (expected,):
-        raise SchemaMismatch("Upgrade did not reach the requested revision")
-    context.config.attributes["result"] = expected
+    with conn.begin_nested() if supplied is not None else nullcontext():
+        expected = prepare_upgrade(conn, scripts, ctx, target)
+        context.run_migrations()
+        if ctx.get_current_heads() != (expected,):
+            raise SchemaMismatch("Upgrade did not reach the requested revision")
+        cfg.attributes["result"] = expected
 
 
 cfg = context.config
@@ -44,15 +62,11 @@ if cfg.cmd_opts and cfg.cmd_opts.cmd[0].__name__ not in ("upgrade", "current"):
     raise SchemaMismatch("Use upgrade or current with the server migration environment")
 supplied = cfg.attributes.get("connection")
 if supplied is not None:
-    if not cfg.attributes.get("migration_lock_held"):
-        _lock(supplied)
-    with supplied.begin_nested():
-        run(supplied)
+    run(supplied)
 else:
     engine = create_engine(os.environ["MANTHANA_SERVER_DB_URL"], poolclass=NullPool)
     try:
         with engine.begin() as connection:
-            _lock(connection)
             run(connection)
     finally:
         engine.dispose()

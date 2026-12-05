@@ -51,15 +51,16 @@ def _config() -> Config:
     return cfg
 
 
-def _lock(conn: Connection) -> None:
+def _lock(conn: Connection, *, read_only: bool = False) -> None:
     if conn.dialect.name == "postgresql":
-        conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _PG_LOCK})
+        lock = "pg_advisory_xact_lock_shared" if read_only else "pg_advisory_xact_lock"
+        conn.execute(text(f"SELECT pg_catalog.{lock}(:key)"), {"key": _PG_LOCK})
     elif conn.dialect.name == "sqlite":
         driver = conn.connection.driver_connection
         assert isinstance(driver, sqlite3.Connection)
         if not driver.in_transaction:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-        else:
+            conn.exec_driver_sql("BEGIN" if read_only else "BEGIN IMMEDIATE")
+        elif not read_only:
             # SQLite cannot BEGIN IMMEDIATE inside BEGIN DEFERRED. Promote the
             # caller's transaction to a writer without changing its header value.
             version = int(conn.exec_driver_sql("PRAGMA main.user_version").scalar_one())
@@ -105,6 +106,8 @@ def _business_tables(conn: Connection) -> set[str]:
             SELECT CASE WHEN c.relkind <> 'r' THEN c.relkind::text
                         WHEN c.relpersistence <> 'p' THEN 'non-permanent table'
                         WHEN c.relrowsecurity OR c.relforcerowsecurity THEN 'row-level security'
+                        WHEN EXISTS (SELECT FROM pg_catalog.pg_rewrite r
+                            WHERE r.ev_class = c.oid) THEN 'rewrite rule'
                         ELSE 'table' END, c.relname
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -225,6 +228,23 @@ def _verify_definitions(conn: Connection, expected: dict[str, TableDDL], schema:
             if _sqlite_structure(conn, name) != reference[name]:
                 raise SchemaMismatch(f"DDL differs for {name}")
         return
+    # SQLAlchemy's reflected DDL omits these constraint and index properties.
+    # All primary keys in the frozen definitions are immediate and nondeferrable.
+    drift = conn.execute(
+        text("""
+        SELECT c.relname FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = :schema AND c.relname = ANY(:tables) AND (
+            EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid
+                    AND k.contype = 'p' AND (k.condeferrable OR k.condeferred))
+            OR EXISTS (SELECT FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid
+                       AND NOT (i.indisvalid AND i.indisready AND i.indislive))
+        ) LIMIT 1
+    """),
+        {"schema": schema, "tables": list(expected)},
+    ).scalar_one_or_none()
+    if drift is not None:
+        raise SchemaMismatch(f"DDL differs for {drift}")
     metadata = MetaData(schema=schema)
     metadata.reflect(conn, only=list(expected))
     # Render the target's tables exactly as in the schema-independent manifest.
@@ -335,7 +355,7 @@ def migrate(engine: Engine, target: str = "head") -> str:
 def require_head(engine: Engine) -> None:
     scripts = ScriptDirectory.from_config(_config())
     with engine.begin() as conn:
-        _lock(conn)
+        _lock(conn, read_only=True)
         current, _ = inspect_state(conn, scripts)
         if current is None or current != scripts.get_current_head():
             raise SchemaMismatch("Database must be migrated to the packaged head")

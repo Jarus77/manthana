@@ -14,7 +14,7 @@ from manthana.server.migrations.runner import (
     require_head,
     upgrade_connection,
 )
-from sqlalchemy import Connection, Engine, MetaData, event, inspect
+from sqlalchemy import Connection, Engine, MetaData, create_engine, event, inspect
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 BASELINE = "0001_v079"
@@ -265,8 +265,6 @@ def test_refuse_schema_without_business_tables(db_engine: Engine):
 def test_sqlite_deferred_transaction_locks_before_inspection(tmp_path: Path):
     import sqlite3
 
-    from sqlalchemy import create_engine
-
     path = tmp_path / "deferred.db"
     engine = create_engine(f"sqlite:///{path}")
     attempted = False
@@ -425,3 +423,130 @@ def test_postgres_refuses_schema_containing_only_collation(db_engine: Engine):
     with db_engine.connect() as db:
         assert inspect(db).get_table_names() == []
         assert db.exec_driver_sql("SELECT 'unrelated'::regcollation::oid").scalar_one() == oid
+
+
+def test_sqlite_temp_identity_cannot_capture_baseline_indexes(tmp_path: Path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'shadow.sqlite'}")
+    try:
+        with engine.connect() as db:
+            db.exec_driver_sql("CREATE TEMP TABLE identity (email, org_id, role)")
+            assert upgrade_connection(db, BASELINE) == BASELINE
+            db.commit()
+            assert (
+                db.exec_driver_sql("SELECT name FROM temp.sqlite_schema WHERE type = 'index'").all()
+                == []
+            )
+            assert set(
+                db.exec_driver_sql(
+                    "SELECT name FROM main.sqlite_schema WHERE type = 'index' "
+                    "AND tbl_name = 'identity' AND sql IS NOT NULL"
+                ).scalars()
+            ) == {"ix_identity_email", "ix_identity_org_id", "ix_identity_role"}
+        require_head(engine)
+    finally:
+        engine.dispose()
+
+
+def test_postgres_refuses_deferrable_primary_key(legacy_db: Engine):
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL constraint catalog")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql(
+            "ALTER TABLE identity DROP CONSTRAINT identity_pkey, "
+            "ADD CONSTRAINT identity_pkey PRIMARY KEY (id) DEFERRABLE INITIALLY IMMEDIATE"
+        )
+        before = snapshot(db)
+    with pytest.raises(SchemaMismatch):
+        migrate(legacy_db)
+    with legacy_db.connect() as db:
+        assert snapshot(db) == before
+        assert "alembic_version" not in inspect(db).get_table_names()
+
+
+def test_postgres_refuses_invalid_index(legacy_db: Engine):
+    from sqlalchemy.exc import OperationalError
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL concurrent index build")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("DROP INDEX ix_identity_role")
+    # A writer blocks the concurrent build after PostgreSQL registers the index.
+    with legacy_db.begin() as writer, legacy_db.connect() as builder:
+        writer.exec_driver_sql("LOCK TABLE identity IN ROW EXCLUSIVE MODE")
+        builder.execution_options(isolation_level="AUTOCOMMIT")
+        builder.exec_driver_sql("SET lock_timeout = '250ms'")
+        with pytest.raises(OperationalError, match="lock timeout"):
+            builder.exec_driver_sql("CREATE INDEX CONCURRENTLY ix_identity_role ON identity (role)")
+        builder.exec_driver_sql("RESET lock_timeout")
+    with legacy_db.connect() as db:
+        assert (
+            db.exec_driver_sql(
+                "SELECT indisvalid FROM pg_catalog.pg_index "
+                "WHERE indexrelid = 'ix_identity_role'::regclass"
+            ).scalar_one()
+            is False
+        )
+    with pytest.raises(SchemaMismatch):
+        migrate(legacy_db)
+    assert "alembic_version" not in inspect(legacy_db).get_table_names()
+
+
+def test_postgres_refuses_rewrite_rule(legacy_db: Engine):
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL rewrite rules")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("CREATE RULE keep_org AS ON DELETE TO org DO INSTEAD NOTHING")
+        before = snapshot(db)
+    with pytest.raises(SchemaMismatch):
+        migrate(legacy_db)
+    with legacy_db.connect() as db:
+        assert snapshot(db) == before
+        assert (
+            db.exec_driver_sql(
+                "SELECT rulename FROM pg_catalog.pg_rewrite WHERE ev_class = 'org'::regclass"
+            ).scalar_one()
+            == "keep_org"
+        )
+
+
+def test_sqlite_read_only_head_inspection(tmp_path: Path):
+    path = tmp_path / "readonly.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        migrate(engine)
+        with engine.begin() as db:
+            db.exec_driver_sql("PRAGMA query_only = ON")
+        require_head(engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["rw", "ro"])
+def test_sqlite_read_only_cli_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str):
+    path = tmp_path / "current.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    monkeypatch.setenv(
+        "MANTHANA_SERVER_DB_URL", f"sqlite:///file:{path}?mode={mode}&uri=true&timeout=0"
+    )
+    try:
+        migrate(engine)
+        with engine.begin() as writer:
+            writer.exec_driver_sql("BEGIN IMMEDIATE")
+            current = cli("current")
+            current.check_returncode()
+            assert current.stdout.strip() == f"{package_head()} (head)"
+    finally:
+        engine.dispose()
+
+
+def test_verbose_current_omits_connection_url(db_engine: Engine, monkeypatch: pytest.MonkeyPatch):
+    head = migrate(db_engine)
+    sentinel = "private-query-value"
+    url = db_engine.url.update_query_dict({"application_name": sentinel})
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", url.render_as_string(hide_password=False))
+    current = cli("current", "--verbose")
+    current.check_returncode()
+    assert f"Rev: {head} (head)" in current.stdout
+    for output in (current.stdout, current.stderr):
+        assert sentinel not in output
+        assert "://" not in output
