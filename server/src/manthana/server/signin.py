@@ -133,7 +133,8 @@ def exchange_profile(
             raise AuthError("Invalid provider audience")
         if claims.get("azp", client_id) != client_id:
             raise AuthError("Invalid authorized party")
-        if claims.get("email_verified") is not True:
+        email_verified = claims.get("email_verified")
+        if email_verified is not True and not (provider == "google" and email_verified == "true"):
             raise AuthError("Verified email required")
         issuer = endpoints.issuers[0]
         if provider == "slack":
@@ -317,7 +318,7 @@ def issue_legacy_claim(
         db,
         config,
         "legacy_claim",
-        1800,
+        900,
         _binding(org_id, key.provider, key.issuer, key.subject),
         {"role": role},
         org_id=org_id,

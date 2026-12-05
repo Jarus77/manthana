@@ -12,7 +12,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from manthana.server import signin
-from manthana.server.auth import AuthError
+from manthana.server.auth import AuthError, sign_auth_reference, verify_auth_reference
 from manthana.server.config import ServerConfig
 from manthana.server.identity import IdentityKey
 from manthana.server.migrations.runner import SchemaMismatch, migrate, require_head
@@ -120,8 +120,17 @@ def exchange(config, keys, monkeypatch):
 @pytest.mark.parametrize("issuer", [GOOGLE, "accounts.google.com"])
 def test_google_alias_and_key_rotation(exchange, issuer):
     for kid in ("first", "next"):
-        proof = exchange(kid=kid, changes={"iss": issuer})
+        proof = exchange(kid=kid, published=[kid], changes={"iss": issuer})
         assert proof == signin.VerifiedIdentity(PROFILE_KEY, "human@example.org", "Human")
+
+
+def test_google_accepts_string_verified_email(exchange):
+    assert exchange(changes={"email_verified": "true"}).key == PROFILE_KEY
+
+
+def test_slack_requires_boolean_verified_email(exchange):
+    with pytest.raises(AuthError):
+        exchange("slack", changes={"email_verified": "true"})
 
 
 def test_slack_keys_are_scoped_to_the_verified_team(exchange):
@@ -152,6 +161,8 @@ def test_slack_keys_are_scoped_to_the_verified_team(exchange):
         {"algorithm": "RS512"},
         {"changes": {"email_verified": False}},
         {"changes": {"email_verified": "false"}},
+        {"changes": {"email_verified": "True"}},
+        {"changes": {"email_verified": 1}},
         {"omit": ["email"]},
         {"omit": ["sub"]},
     ],
@@ -205,6 +216,21 @@ def test_provider_settings(monkeypatch, enabled, google, slack, expected):
         assert ServerConfig.from_env().signin_providers == expected
 
 
+def test_auth_references_are_purpose_bound(config):
+    secret = config.jwt_secret
+    record_id = "same-record"
+    expires_at = int(time.time()) + 600
+    state = sign_auth_reference(secret, "signin_state", record_id, expires_at)
+    pending = sign_auth_reference(secret, "signin_pending", record_id, expires_at)
+
+    assert verify_auth_reference(secret, "signin_state", state) == record_id
+    assert verify_auth_reference(secret, "signin_pending", pending) == record_id
+    with pytest.raises(AuthError):
+        verify_auth_reference(secret, "signin_pending", state)
+    with pytest.raises(AuthError):
+        verify_auth_reference(secret, "signin_state", pending)
+
+
 def test_bound_state_and_pending_proof(head_store, config):
     with head_store.transaction() as db:
         start = signin.issue_state(db, config, "google", "link", intended_uid="u", invite="code")
@@ -228,8 +254,6 @@ def test_bound_state_and_pending_proof(head_store, config):
             signin.consume_state(db, config, start.token, **args)
         profile = signin.VerifiedIdentity(PROFILE_KEY, "member@example.org", None)
         pending = signin.issue_pending(db, config, profile, start.browser_cookie)
-        with pytest.raises(AuthError):
-            signin.consume_pending(db, config, start.token, start.browser_cookie)
         with pytest.raises(AuthError):
             signin.consume_pending(db, config, pending, "different")
         assert signin.consume_pending(db, config, pending, start.browser_cookie) == profile
@@ -303,6 +327,20 @@ def test_legacy_claim_binds_project_subject_and_is_removed_on_delete(head_store,
     head_store.create_org("alpha", "New Alpha")
     with head_store.transaction() as db, pytest.raises(AuthError):
         signin.consume_legacy_claim(db, config, outstanding, "alpha", PROFILE_KEY)
+
+
+def test_legacy_claim_expires_at_15_minutes(head_store, config, monkeypatch):
+    head_store.create_org("alpha", "Alpha")
+    issued_at = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: issued_at)
+    with head_store.transaction() as db:
+        first = signin.issue_legacy_claim(db, config, "alpha", PROFILE_KEY, "founder")
+        second = signin.issue_legacy_claim(db, config, "alpha", PROFILE_KEY, "founder")
+        monkeypatch.setattr(time, "time", lambda: issued_at + 899)
+        assert signin.consume_legacy_claim(db, config, first, "alpha", PROFILE_KEY) == "founder"
+        monkeypatch.setattr(time, "time", lambda: issued_at + 900)
+        with pytest.raises(AuthError):
+            signin.consume_legacy_claim(db, config, second, "alpha", PROFILE_KEY)
 
 
 def test_previous_revision_repeated_upgrade_and_legacy_gate(legacy_db, config):
