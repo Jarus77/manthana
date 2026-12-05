@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import JSON, Column
+from sqlalchemy import JSON, Column, Index, text
 from sqlmodel import Field, SQLModel
 
 
@@ -39,9 +39,18 @@ class ActorRow(SQLModel, table=True):
 
 class ProjectTeamRow(SQLModel, table=True):
     __tablename__ = "project_team"  # type: ignore[assignment]
+    __table_args__ = (
+        Index(
+            "uq_project_team_onboarding_default", "org_id", unique=True,
+            postgresql_where=text("onboarding_default"), sqlite_where=text("onboarding_default"),
+        ),
+    )
     org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE")
     id: str = Field(primary_key=True)
     name: str
+    onboarding_default: bool = Field(
+        default=False, sa_column_kwargs={"server_default": text("FALSE")}
+    )
 
 
 class ProjectActorRow(SQLModel, table=True):

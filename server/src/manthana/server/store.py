@@ -39,6 +39,7 @@ from .tables import (
     ActionQueueRow,
     ActorRow,
     ConsolidationStateRow,
+    DirectoryJournalRow,
     EnrichmentStateRow,
     FounderQueryAuditRow,
     IdentityRow,
@@ -77,6 +78,10 @@ from .tables import (
 #: new org because their identity row is gone. Killing a specific live session
 #: means revoking that token — see ``revoke_token``.
 _DELETE_ORG_KEEP = frozenset({"revoked_token"})
+
+
+class OrgNotFoundError(ValueError):
+    """The parent of a tenant-scoped write no longer exists."""
 
 
 class NotReleasedError(ValueError):
@@ -219,6 +224,7 @@ class ServerStore:
     # ── tenancy ──────────────────────────────────────────────────────────
     def create_org(self, org_id: str, name: str, *, db: DBSession | None = None) -> None:
         with self._write(db) as db:
+            foundation_phase(db)
             db.merge(OrgRow(id=org_id, name=name, created_at=_now_iso()))
 
     def create_org_if_absent(self, org_id: str, name: str) -> bool:
@@ -246,13 +252,28 @@ class ServerStore:
             if foundation_phase(db) == "legacy":
                 db.merge(TeamRow(id=team_id, org_id=org_id, name=name))
                 return
+            # Serialize default selection for explicit registrations in this org.
+            self._require_directory_org(db, org_id, registering=True)
             db.execute(text(
-                "INSERT INTO project_team (org_id,id,name) VALUES (:org,:id,:name) "
-                "ON CONFLICT (org_id,id) DO UPDATE SET name=excluded.name"
+                "INSERT INTO project_team (org_id,id,name,onboarding_default) "
+                "VALUES (:org,:id,:name, NOT EXISTS (SELECT 1 FROM project_team "
+                "WHERE org_id=CAST(:org AS VARCHAR) AND onboarding_default)) "
+                "ON CONFLICT (org_id,id) DO UPDATE SET name=excluded.name, "
+                "onboarding_default=project_team.onboarding_default OR excluded.onboarding_default"
             ), {"org": org_id, "id": team_id, "name": name})
 
     @staticmethod
-    def _implicit_team(db: DBSession, org_id: str, team_id: str) -> None:
+    def _require_directory_org(db: DBSession, org_id: str, *, registering: bool = False) -> None:
+        # KEY SHARE protects the parent until commit. Explicit team registrations
+        # take NO KEY UPDATE so only one can choose the first team.
+        stmt = select(OrgRow.id).where(OrgRow.id == org_id).with_for_update(
+            read=not registering, key_share=True
+        )
+        if db.exec(stmt).first() is None:
+            raise OrgNotFoundError(f"unknown org: {org_id}")
+
+    def _implicit_team(self, db: DBSession, org_id: str, team_id: str) -> None:
+        self._require_directory_org(db, org_id)
         db.execute(text(
             "INSERT INTO project_team (org_id,id,name) VALUES (:org,:team,:team) "
             "ON CONFLICT (org_id,id) DO NOTHING"
@@ -293,6 +314,17 @@ class ServerStore:
             stmt = select(model).where(model.org_id == org_id)
             return list(session.exec(stmt.execution_options(populate_existing=True)))
 
+    def onboarding_team(self, org_id: str) -> str | None:
+        """The registered team selected for automatic onboarding."""
+        with DBSession(self.engine) as db:
+            if foundation_phase(db, read_only=True) == "legacy":
+                stmt = select(TeamRow.id).where(TeamRow.org_id == org_id)
+            else:
+                stmt = select(ProjectTeamRow.id).where(
+                    ProjectTeamRow.org_id == org_id, col(ProjectTeamRow.onboarding_default)
+                )
+            return db.exec(stmt.limit(1)).first()
+
     def list_actors(
         self, org_id: str, *, db: DBSession | None = None
     ) -> list[ActorRow | ProjectActorRow]:
@@ -330,6 +362,8 @@ class ServerStore:
             if db.get(OrgRow, org_id) is not None:
                 counts["org"] = 1
             for table in self.org_scoped_tables():
+                if table is DirectoryJournalRow:
+                    continue
                 # Reach for the mapped Column rather than the model attribute: the
                 # table is only known at runtime, so `table.org_id` is an untyped
                 # attribute lookup, while `__table__.c.org_id` is the real column.
@@ -376,14 +410,16 @@ class ServerStore:
 
         deleted: dict[str, int] = {}
         with self.transaction() as db:
-            foundation_phase(db)
+            if foundation_phase(db) == "active":
+                # Drain active directory writes before sweeping the tenant.
+                db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
             for table in self.org_scoped_tables():
                 n = rows_affected(
                     db.execute(
                         sa_delete(table).where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
                     )
                 )
-                if n:
+                if n and table is not DirectoryJournalRow:
                     deleted[str(table.__tablename__)] = n
             n = rows_affected(db.execute(sa_delete(OrgRow).where(col(OrgRow.id) == org_id)))
             if n:
@@ -661,8 +697,8 @@ class ServerStore:
     ) -> None:
         if not compaction.released:
             raise NotReleasedError(f"compaction {compaction.id} is not released")
-        self.upsert_actor(compaction.actor, org_id, team_id)
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
+            self.upsert_actor(compaction.actor, org_id, team_id, db=db)
             existing = db.get(ReleasedCompactionRow, _pk(org_id, compaction.id))
             data = compaction.model_dump(mode="json")
             outcome = str(compaction.outcome)
@@ -685,7 +721,6 @@ class ServerStore:
                     data=data,
                 )
             )
-            db.commit()
 
     def get_compaction(self, compaction_id: str, org_id: str) -> BaseCompaction | None:
         """Org-scoped fetch of a released compaction."""

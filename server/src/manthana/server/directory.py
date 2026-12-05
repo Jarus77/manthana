@@ -61,8 +61,10 @@ def backfill_directory(conn: Connection) -> None:
                 PARTITION BY evidence.org_id, evidence.id
                 ORDER BY priority, started_at DESC, capture_id DESC
             ) AS choice FROM (
-                SELECT org_id, id, team_id, display_name AS label, 1 AS priority,
-                       '' AS started_at, '' AS capture_id FROM {schema}.actor
+                SELECT a.org_id, a.id, a.team_id, coalesce(a.display_name, j.label) AS label,
+                       1 AS priority, '' AS started_at, '' AS capture_id
+                FROM {schema}.actor a LEFT JOIN {schema}.directory_journal j
+                    ON j.kind='actor' AND j.org_id=a.org_id AND j.id=a.id AND NOT j.deleted
                 UNION ALL
                 SELECT org_id, id, team_id, label, 2, '', '' FROM {schema}.directory_journal
                     WHERE kind='actor' AND NOT deleted
@@ -90,6 +92,15 @@ def backfill_directory(conn: Connection) -> None:
         LEFT JOIN {schema}.directory_journal journal ON journal.kind='team'
             AND journal.org_id=keys.org_id AND journal.id=keys.id
         WHERE keys.org_id <> '' AND keys.id <> '' AND NOT coalesce(journal.deleted, FALSE)
+    """)
+    # Freeze the same first registered team the legacy onboarding lookup uses.
+    # An actor, invite or capture can introduce a room but cannot make it the default.
+    conn.exec_driver_sql(f"""
+        UPDATE {schema}.project_team SET onboarding_default=TRUE
+        WHERE (org_id, id) IN (
+            SELECT o.id, (SELECT t.id FROM {schema}.team t WHERE t.org_id=o.id LIMIT 1)
+            FROM {schema}.org o
+        )
     """)
     conn.exec_driver_sql(f"""
         UPDATE {schema}.foundation_state SET orphan_count=(

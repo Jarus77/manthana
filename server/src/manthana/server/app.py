@@ -67,7 +67,7 @@ from .purge import delete_org as delete_org_tenant
 from .signup import mount_signup
 from .signup_api import mount_signup_api
 from .storage import ObjectStore, make_object_store
-from .store import ServerStore
+from .store import OrgNotFoundError, ServerStore
 from .ui import mount_ui
 from .wiki_api import mount_wiki_api
 from .wiki_ui import mount_retired_wiki, mount_wiki_ui
@@ -391,6 +391,10 @@ def _create_app(
         """True when this org waived anonymization (named, per-individual
         results). Per-org override wins over the server default."""
         return (store.get_org_privacy(org_id) or config.privacy_mode) == "open"
+
+    @app.exception_handler(OrgNotFoundError)
+    def org_not_found(_request: Request, exc: OrgNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     @app.exception_handler(QuotaExceededError)
     def quota_exceeded(_request: Request, exc: QuotaExceededError) -> JSONResponse:
@@ -781,17 +785,6 @@ def _create_app(
         )
         return {"token": token, "org_id": body.org_id, "actor": actor}
 
-    def _resolve_team(team_id: str | None) -> str:
-        """The team an invite lands on; defaults to "core", the team onboard-org
-        creates. An explicit value is taken as-is and deliberately NOT validated
-        against the team registry: a team token is just an (org, team, actor)
-        string, nothing joins team_id back to a TeamRow at auth time, and the
-        registry's id is globally unique rather than org-scoped — so it cannot
-        reliably enumerate one org's teams anyway (tracked separately). Inventing
-        a 404 from an unreliable registry would only reject legitimate teams. The
-        org boundary — the part that matters — is enforced by check_org."""
-        return (team_id or "core").strip() or "core"
-
     @app.post("/v1/founder/invites")
     def founder_create_invite(
         body: FounderInviteBody,
@@ -806,7 +799,7 @@ def _create_app(
         travels, only the code.
         """
         check_org(body.org_id)
-        team_id = _resolve_team(body.team_id)
+        team_id = (body.team_id or "").strip() or store.onboarding_team(body.org_id) or "core"
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
         store.create_invite(

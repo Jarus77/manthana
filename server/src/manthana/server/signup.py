@@ -240,8 +240,7 @@ def live_invite(store: ServerStore, org_id: str) -> str:
         if inv.actor is None and inv.uses_left > 0 and expires_at(inv) > now:
             return inv.code
     code = secrets.token_urlsafe(8)
-    teams = store.list_teams(org_id)
-    team_id = teams[0].id if teams else default_team_id(org_id)
+    team_id = store.onboarding_team(org_id) or default_team_id(org_id)
     store.create_invite(
         code, org_id=org_id, team_id=team_id, actor=None, uses=INVITE_USES,
         expires_at=now + timedelta(days=INVITE_DAYS),
@@ -307,8 +306,7 @@ def join_domain_org(store: ServerStore, pending: PendingSignup, org_id: str) -> 
     owner = domain_org_for(store, pending.email)
     if owner is None or owner != org_id:
         return None
-    teams = store.list_teams(owner)
-    team_id = teams[0].id if teams else default_team_id(owner)
+    team_id = store.onboarding_team(owner) or default_team_id(owner)
     who = pending.display_name or None
     store.upsert_actor(pending.email, owner, team_id, who)
     store.upsert_identity(

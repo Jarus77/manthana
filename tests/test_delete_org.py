@@ -324,3 +324,38 @@ def test_old_writer_can_purge_and_recreate_tenant_after_migration(legacy_db):
     store = ServerStore(legacy_db)
     activate_foundation(store)
     assert store.org_footprint("legacy-org") == {"org": 1}
+
+
+def test_legacy_purge_sweeps_journal_without_reporting_it(legacy_db):
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    store.create_team("legacy-team", "legacy-org", "Updated")
+    before = store.org_footprint("legacy-org")
+    assert "directory_journal" not in before
+    report = delete_org(store, InMemoryObjectStore(), org_id="legacy-org", confirm=True)
+    assert report.counts == before
+    assert store.list_purge_audit("legacy-org")[0].deleted == sum(before.values())
+    with legacy_db.connect() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM directory_journal").scalar_one() == 0
+
+
+def test_directory_writes_reject_unknown_or_deleted_org(head_store):
+    from manthana.server.auth import issue_team_token
+
+    config = ServerConfig(jwt_secret="x" * 40, admin_token="adm")
+    client = TestClient(create_app(config, head_store, InMemoryObjectStore(), ScriptedProvider([])))
+    team = {"org_id": "ghost", "team_id": "core"}
+    for path, body in (("teams", {**team, "name": "Core"}), ("invites", team)):
+        response = client.post(f"/v1/admin/{path}", json=body, headers=ADMIN)
+        assert response.status_code == 404
+    head_store.create_org("ghost", "Ghost")
+    token = issue_team_token(config.jwt_secret, org_id="ghost", team_id="core", actor="sam")
+    head_store.delete_org("ghost")
+    response = client.post(
+        "/v1/compactions", headers={"Authorization": f"Bearer {token}"},
+        json={"compactions": [_comp("late").model_dump(mode="json")]},
+    )
+    assert response.status_code == 404
+    assert head_store.org_footprint("ghost") == {}

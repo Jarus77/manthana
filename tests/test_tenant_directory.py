@@ -8,6 +8,8 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from manthana.server.auth import issue_team_token, verify_team_token
 from manthana.server.cli import app
 from manthana.server.migrations.runner import migrate, require_head
@@ -99,7 +101,8 @@ def test_activation_reconciles_surviving_evidence(legacy_db: Engine):
         conn.exec_driver_sql("DELETE FROM team WHERE id='gone'")
     activate_foundation(store)
     activate_foundation(store)
-    assert migrate(legacy_db) == "0002_directory"
+    config = Config(str(Path(__file__).resolve().parents[1] / "server" / "alembic.ini"))
+    assert migrate(legacy_db) == ScriptDirectory.from_config(config).get_current_head()
     assert teams(store, "two") == {"core": "Original Two", "late": "Late"}
     assert teams(store, "legacy-org") == {
         "core": "New Core",
@@ -244,3 +247,118 @@ def test_directory_reads_share_pending_writes_and_rollback(head_store):
             assert head_store.list_actors("one", db=db)[0].display_name == "After"
             raise RuntimeError("abort")
     assert teams(head_store, "one") == actors(head_store, "one") == {}
+
+
+def test_onboarding_keeps_registered_team_across_activation(legacy_db):
+    from fastapi.testclient import TestClient
+    from manthana.server import ServerConfig, create_app
+    from manthana.server.auth import PendingSignup, issue_founder_token
+    from manthana.server.directory import activate_foundation
+    from manthana.server.llm import MockProvider
+    from manthana.server.signup import join_domain_org, live_invite
+    from manthana.server.storage import InMemoryObjectStore
+    from manthana.server.ui import COOKIE
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    store.create_org("acme", "Acme")
+    store.create_team("acme-core", "acme", "Core")
+    store.upsert_actor("sam", "acme", "aaa")
+    activate_foundation(store)
+    store.create_team("another-room", "acme", "Another room")
+    assert "aaa" in teams(store, "acme")
+
+    config = ServerConfig(jwt_secret="x" * 40, admin_token="adm")
+    client = TestClient(create_app(config, store, InMemoryObjectStore(), MockProvider("{}")))
+    welcome_code = live_invite(store, "acme")
+    client.cookies.set(COOKIE, issue_founder_token(config.jwt_secret, org_id="acme"))
+    console = client.post("/ui/api/console/invites", json={})
+    assert console.status_code == 200
+    for code in (welcome_code, console.json()["code"]):
+        response = client.post("/v1/enroll", json={"code": code, "actor": "new"})
+        assert response.status_code == 200
+        claims = verify_team_token(config.jwt_secret, response.json()["token"])
+        assert (claims.org_id, claims.team_id) == ("acme", "acme-core")
+
+    store.claim_domain("acme.example", "acme")
+    pending = PendingSignup("google:new", "new@acme.example")
+    assert join_domain_org(store, pending, "acme") == "acme"
+    assert actors(store, "acme")[pending.email][0] == "acme-core"
+
+
+def test_activation_retains_actor_label_only_until_deletion(legacy_db):
+    from manthana.server.directory import activate_foundation
+
+    with legacy_db.begin() as conn:
+        for actor in ("sam", "recreated"):
+            conn.execute(
+                text("INSERT INTO actor VALUES (:actor,'legacy-org','old','Sam')"),
+                {"actor": actor},
+            )
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    store.upsert_actor("sam", "legacy-org", "current")
+    store.upsert_actor("sam", "legacy-org", "latest")
+    store.upsert_actor("recreated", "legacy-org", "old")
+    with legacy_db.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM actor WHERE id='recreated'")
+        conn.exec_driver_sql("INSERT INTO actor VALUES ('recreated','legacy-org','new',NULL)")
+    activate_foundation(store)
+    assert actors(store, "legacy-org")["sam"] == ("latest", "Sam")
+    assert actors(store, "legacy-org")["recreated"] == ("new", None)
+
+
+def test_activation_between_org_and_team_writes(legacy_db):
+    from time import monotonic, sleep
+
+    from manthana.server.directory import activate_foundation
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL phase and table lock ordering")
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store.transaction() as writer:
+            store.create_org("concurrent", "Concurrent", db=writer)
+            pid = writer.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            activation = pool.submit(activate_foundation, store)
+            waiting = text(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                "WHERE :writer = ANY(pg_blocking_pids(pid)))"
+            )
+            with legacy_db.connect().execution_options(isolation_level="AUTOCOMMIT") as monitor:
+                deadline = monotonic() + 3
+                while not monitor.execute(waiting, {"writer": pid}).scalar_one():
+                    assert monotonic() < deadline, "activation never waited for this writer"
+                    sleep(0.02)
+            store.create_team("late", "concurrent", "Late", db=writer)
+        activation.result(timeout=10)
+    assert teams(store, "concurrent") == {"late": "Late"}
+
+
+def test_slow_backfill_aborts_and_releases_legacy_writer_locks(legacy_db):
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL migration statement timeout")
+    migrate(legacy_db, "0001_v079")
+
+    def slow_backfill(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("INSERT INTO") and ".project_actor " in statement:
+            statement += " AND (SELECT TRUE FROM pg_sleep(7))"
+        return statement, parameters
+
+    event.listen(legacy_db, "before_cursor_execute", slow_backfill, retval=True)
+    try:
+        with pytest.raises(OperationalError, match="statement timeout"):
+            migrate(legacy_db, "0002_directory")
+    finally:
+        event.remove(legacy_db, "before_cursor_execute", slow_backfill)
+    with legacy_db.begin() as db:
+        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
+            "0001_v079"
+        )
+        assert "project_team" not in inspect(db).get_table_names()
+        db.exec_driver_sql("LOCK TABLE team, actor IN ROW EXCLUSIVE MODE NOWAIT")
+    migrate(legacy_db, "0002_directory")

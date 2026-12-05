@@ -474,17 +474,6 @@ def mount_console_write_api(
             },
         )
 
-    def _team_for(org_id: str) -> str:
-        """The org's real team id.
-
-        NOT the literal "core". ``TeamRow.id`` is a global primary key, so
-        self-serve orgs get ``{org_id}-core`` — the HTML console hardcoded "core"
-        here and would mint invites pointing at whichever org happened to own that
-        row. Read the org's own team instead.
-        """
-        teams = store.list_teams(org_id)
-        return teams[0].id if teams else default_team_id(org_id)
-
     # ── asking questions ──────────────────────────────────────────────────
     @app.post(f"{API}/query")
     def query(
@@ -649,7 +638,8 @@ def mount_console_write_api(
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(days=INVITE_DAYS)
         store.create_invite(
-            code, org_id=org_id, team_id=_team_for(org_id), actor=bound,
+            code, org_id=org_id, team_id=store.onboarding_team(org_id) or default_team_id(org_id),
+            actor=bound,
             uses=1 if bound else INVITE_USES, expires_at=expires,
         )
         return {

@@ -6,7 +6,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 from alembic import op
 from manthana.server.directory import backfill_directory
 from manthana.server.migrations.runner import SchemaMismatch, target_schema
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 
 revision = "0002_directory"
 down_revision = "0001_v079"
@@ -17,13 +17,17 @@ depends_on = None
 def _record(table: str, row: str, *, deleted: bool = False) -> str:
     """Fold OLD and NEW independently by tenant, without retaining a write log."""
     label = f"{row}.name" if table == "team" else f"{row}.display_name"
+    # A delete discards the label even if a capture already nulled OLD.display_name.
+    if deleted:
+        label = "NULL"
     team = "NULL" if table == "team" else f"{row}.team_id"
     return f"""
         INSERT INTO directory_journal (org_id, kind, id, team_id, label, deleted)
         SELECT {row}.org_id, '{table}', {row}.id, {team}, {label}, {str(deleted).upper()}
         WHERE EXISTS (SELECT 1 FROM org WHERE id={row}.org_id)
         ON CONFLICT (org_id, kind, id) DO UPDATE SET team_id=excluded.team_id,
-            label=excluded.label, deleted=excluded.deleted;
+            label={"NULL" if deleted else "coalesce(excluded.label, directory_journal.label)"},
+            deleted=excluded.deleted;
     """
 
 
@@ -63,6 +67,9 @@ def upgrade() -> None:
     conn = op.get_bind()
     schema = conn.dialect.identifier_preparer.quote_schema(target_schema(conn))
     if conn.dialect.name == "postgresql":
+        # lock_timeout covers waiting; statement_timeout also bounds each scan
+        # while trigger installation holds writer-conflicting table locks.
+        conn.exec_driver_sql("SET LOCAL statement_timeout = '5s'")
         conn.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
         conn.exec_driver_sql(
             f"LOCK TABLE {schema}.team, {schema}.actor IN SHARE ROW EXCLUSIVE MODE"
@@ -84,9 +91,15 @@ def upgrade() -> None:
     """)
     conn.exec_driver_sql(f"""
         CREATE TABLE {schema}.project_team (
-            {tenant}, id VARCHAR NOT NULL, name VARCHAR NOT NULL, PRIMARY KEY (org_id, id)
+            {tenant}, id VARCHAR NOT NULL, name VARCHAR NOT NULL,
+            onboarding_default BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (org_id, id)
         )
     """)
+    op.create_index(
+        "uq_project_team_onboarding_default", "project_team", ["org_id"],
+        unique=True, schema=target_schema(conn),
+        postgresql_where=text("onboarding_default"), sqlite_where=text("onboarding_default"),
+    )
     conn.exec_driver_sql(f"""
         CREATE TABLE {schema}.project_actor (
             {tenant}, id VARCHAR NOT NULL, team_id VARCHAR NOT NULL, display_name VARCHAR,
