@@ -8,6 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime
 from unittest.mock import Mock
@@ -197,8 +198,9 @@ def test_mcp_endpoint_requires_founder_token():
             "/mcp/", json=_INIT, headers={**_MCP_HEADERS, "Authorization": f"Bearer {bad}"}
         ).status_code == 401
         good = issue_founder_token("x" * 40, org_id="acme")
-        r = c.post("/mcp/", json=_INIT, headers={**_MCP_HEADERS, "Authorization": f"Bearer {good}"})
-        assert r.status_code != 401  # valid founder token passes the tenant boundary
+        for separator in (" ", "  "):
+            headers = {**_MCP_HEADERS, "Authorization": f"Bearer{separator}{good}"}
+            assert c.post("/mcp/", json=_INIT, headers=headers).status_code == 200
 
 
 @pytest.mark.skipif(not available(), reason="mcp extra not installed")
@@ -365,6 +367,57 @@ def test_mcp_revocation_during_retrieval_blocks_publication(monkeypatch):
         assert sorted(r.outcome for r in rows) == ["allow", "deny"]
 
 
+def test_mcp_grep_revocation_during_first_fetch_stops_scan(monkeypatch):
+    store = _store()
+    cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
+    token = named_founder_token(store, cfg.jwt_secret, "acme")
+    objects = InMemoryObjectStore()
+    for cid in ("c1", "c2"):
+        store.record_raw(cid, "acme", f"acme/{cid}.jsonl")
+
+    def revoke_during_fetch(key):
+        store.revoke_token(token)
+        return b'{"text":"private transcript"}'
+
+    fetch = Mock(side_effect=revoke_during_fetch)
+    monkeypatch.setattr(objects, "get", fetch)
+    with TestClient(create_app(cfg, store, objects, ScriptedProvider([]))) as client:
+        result = _tool_result(_call_tool(client, token, "grep", pattern="private"))
+    fetch.assert_called_once()
+    assert result["isError"]
+    assert "private transcript" not in str(result)
+    with store.transaction() as db:
+        rows = db.exec(select(ProjectAuditRow)).all()
+        assert sorted(r.outcome for r in rows) == ["allow", "deny"]
+        assert {r.resource for r in rows} == {hashlib.sha256(b"grep").hexdigest()}
+
+
+@pytest.mark.parametrize(("name", "arguments"), [
+    ("grep", {"pattern": "private"}), ("read_raw", {"compaction_id": "c1"}),
+])
+def test_mcp_revocation_after_key_lookup_stops_object_fetch(monkeypatch, name, arguments):
+    store = _store()
+    cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
+    token = named_founder_token(store, cfg.jwt_secret, "acme")
+    store.record_raw("c1", "acme", "acme/c1.jsonl")
+    get_raw_key = ServerStore.get_raw_key
+
+    def revoke_after_key_lookup(scoped_store, compaction_id, org):
+        key = get_raw_key(scoped_store, compaction_id, org)
+        if key:
+            store.revoke_token(token)
+        return key
+
+    monkeypatch.setattr(ServerStore, "get_raw_key", revoke_after_key_lookup)
+    objects = InMemoryObjectStore()
+    fetch = Mock(wraps=objects.get)
+    monkeypatch.setattr(objects, "get", fetch)
+    with TestClient(create_app(cfg, store, objects, ScriptedProvider([]))) as client:
+        result = _tool_result(_call_tool(client, token, name, **arguments))
+    assert result["isError"]
+    fetch.assert_not_called()
+
+
 def test_mcp_database_transactions_run_off_event_loop(monkeypatch):
     store = _store()
     cfg = ServerConfig(jwt_secret="x" * 40, admin_token="adm", enable_founder_mcp=True)
@@ -382,4 +435,5 @@ def test_mcp_database_transactions_run_off_event_loop(monkeypatch):
     with TestClient(create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))) as client:
         result = _tool_result(_call_tool(client, token, "list_projects"))
     assert not result["isError"]
-    assert checked == [None, "acme", "acme"]
+    # HTTP admission, tool admission, project lookup, then result publication.
+    assert checked == [None, "acme", "acme", "acme"]

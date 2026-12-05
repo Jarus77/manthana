@@ -20,7 +20,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from .llm import LLMProvider, ResilientProvider
+from .llm import LLMProvider, ResilientProvider, complete_with_check
 
 if TYPE_CHECKING:
     from .store import ServerStore
@@ -113,13 +113,7 @@ class MeteredProvider:
             spent = self._store.get_llm_usage(self._org_id, month).est_cost_usd
             if spent >= self._cap_usd:
                 raise QuotaExceededError(self._org_id, self._cap_usd, spent)
-        if self._before_call is None:
-            text = self._inner.complete(prompt)
-        elif isinstance(self._inner, ResilientProvider):
-            text = self._inner.complete(prompt, before_call=self._before_call)
-        else:
-            self._before_call()
-            text = self._inner.complete(prompt)
+        text = complete_with_check(self._inner, prompt, self._before_call)
         base = _unwrap(self._inner)
         usage = getattr(base, "last_usage", None)
         if usage:

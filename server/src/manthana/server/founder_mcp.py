@@ -21,7 +21,8 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from functools import wraps
+from dataclasses import dataclass, replace
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from fastapi import HTTPException
@@ -50,19 +51,29 @@ _current_access: contextvars.ContextVar[FounderAccess | None] = contextvars.Cont
 )
 
 
+@dataclass(frozen=True)
+class _ToolAccess:
+    org: str
+    store: ServerStore
+    check: Callable[[], str]
+
+
 @contextmanager
-def _require_org(tool: str, detail: str = "") -> Iterator[str]:
+def _require_org(store: ServerStore, tool: str, detail: str = "") -> Iterator[_ToolAccess]:
     org = _current_org.get()
     access = _current_access.get()
     if not org or access is None:
         raise RuntimeError("no authenticated org in MCP request context")
     # SDK dispatch may run after admission. Check again before retrieval and at
     # publication, without holding locks across object storage or embedding calls.
-    with access.transaction(org, resource=tool) as (db, _):
+    access = replace(access, route=tool)
+    with access.transaction(org) as (db, _):
         access.store.record_founder_query(org_id=org, query=f"[mcp] {tool} {detail}"[:500],
                                           insufficient=False, citations=[], db=db)
-    yield org
-    access.check(org, resource=tool)
+    scoped = store.with_read_session(partial(access.read_session, org))
+    check = partial(access.check, org)
+    yield _ToolAccess(org, scoped, check)
+    check()
 
 
 INSTALL_HINT = "MCP SDK not installed — run: uv sync --extra mcp"
@@ -159,6 +170,18 @@ def tool_search(
     }
 
 
+def _raw_blob(
+    store: ServerStore, object_store: ObjectStore, org_id: str, compaction_id: str,
+    before_fetch: Callable[[], object] | None,
+) -> bytes | None:
+    key = store.get_raw_key(compaction_id, org_id)
+    if not key:
+        return None
+    if before_fetch is not None:
+        before_fetch()
+    return object_store.get(key)
+
+
 def tool_read_raw(
     store: ServerStore,
     object_store: ObjectStore,
@@ -167,13 +190,11 @@ def tool_read_raw(
     *,
     start: int = 0,
     end: int | None = None,
+    before_fetch: Callable[[], object] | None = None,
 ) -> list[dict[str, Any]]:
     """The redacted raw turns behind a session (paginated) — 'read the file'. Ground
     truth the agent drills to when a summary is thin. Empty if no raw was synced."""
-    key = store.get_raw_key(compaction_id, org_id)
-    if not key:
-        return []
-    blob = object_store.get(key)
+    blob = _raw_blob(store, object_store, org_id, compaction_id, before_fetch)
     if not blob:
         return []
     turns: list[dict[str, Any]] = []
@@ -195,6 +216,7 @@ def tool_grep(
     *,
     max_hits: int = _GREP_MAX_HITS,
     max_sessions: int = _GREP_MAX_SESSIONS,
+    before_fetch: Callable[[], object] | None = None,
 ) -> dict[str, Any]:
     """Literal/regex search across the org's raw turns — the 'grep' for when semantic
     search isn't precise enough. Bounded sweep; ``truncated`` flags a hit/scan cap so
@@ -207,10 +229,7 @@ def tool_grep(
     comps = store.query_compactions(org_id=org_id, limit=max_sessions)
     scanned = 0
     for c in comps:
-        key = store.get_raw_key(c.id, org_id)
-        if not key:
-            continue
-        blob = object_store.get(key)
+        blob = _raw_blob(store, object_store, org_id, c.id, before_fetch)
         if not blob:
             continue
         scanned += 1
@@ -300,9 +319,9 @@ def build_founder_mcp(
     ) -> list[dict[str, Any]]:
         """Browse this org's engineering sessions (newest first), optionally filtered by
         project / engineer / outcome / date. The 'ls' — start here to orient."""
-        with _require_org("list_sessions") as org:
+        with _require_org(store, "list_sessions") as access:
             return tool_list_sessions(
-                store, org, project=project, engineer=engineer, outcome=outcome,
+                access.store, access.org, project=project, engineer=engineer, outcome=outcome,
                 since=since, until=until, limit=limit,
             )
 
@@ -311,24 +330,27 @@ def build_founder_mcp(
     def search(query: str, k: int = 20) -> dict[str, Any]:
         """Rank this org's sessions by relevance to a question (meaning + keywords).
         A starting point for drill-down; check `coverage` to see how much was searched."""
-        with _require_org("search", query) as org:
-            return tool_search(store, org, query, k=k)
+        with _require_org(store, "search", query) as access:
+            return tool_search(access.store, access.org, query, k=k)
 
     @server.tool()
     @_worker_tool
     def grep(pattern: str, max_hits: int = 50) -> dict[str, Any]:
         """Exact/regex search across the raw session turns — use when `search` isn't
         precise enough. Returns matching lines with their session; `truncated` flags a cap."""
-        with _require_org("grep", pattern) as org:
-            return tool_grep(store, object_store, org, pattern, max_hits=max_hits)
+        with _require_org(store, "grep", pattern) as access:
+            return tool_grep(
+                access.store, object_store, access.org, pattern,
+                max_hits=max_hits, before_fetch=access.check,
+            )
 
     @server.tool()
     @_worker_tool
     def read_session(compaction_id: str) -> dict[str, Any] | None:
         """The full structured digest of one session (intent, approach, outcome,
         friction, files, tokens). 'Read the summary.'"""
-        with _require_org("read_session", compaction_id) as org:
-            return tool_read_session(store, org, compaction_id)
+        with _require_org(store, "read_session", compaction_id) as access:
+            return tool_read_session(access.store, access.org, compaction_id)
 
     @server.tool()
     @_worker_tool
@@ -337,29 +359,32 @@ def build_founder_mcp(
     ) -> list[dict[str, Any]]:
         """The raw turns behind a session (paginated) — ground truth to drill into when
         the digest is thin. Secrets are already scrubbed."""
-        with _require_org("read_raw", compaction_id) as org:
-            return tool_read_raw(store, object_store, org, compaction_id, start=start, end=end)
+        with _require_org(store, "read_raw", compaction_id) as access:
+            return tool_read_raw(
+                access.store, object_store, access.org, compaction_id,
+                start=start, end=end, before_fetch=access.check,
+            )
 
     @server.tool()
     @_worker_tool
     def thread(session_id: str) -> list[dict[str, Any]]:
         """The arc of one session across its resumed slices."""
-        with _require_org("thread", session_id) as org:
-            return tool_thread(store, org, session_id)
+        with _require_org(store, "thread", session_id) as access:
+            return tool_thread(access.store, access.org, session_id)
 
     @server.tool()
     @_worker_tool
     def list_projects() -> list[str]:
         """The org's project slugs — orientation before a targeted query."""
-        with _require_org("list_projects") as org:
-            return tool_list_projects(store, org)
+        with _require_org(store, "list_projects") as access:
+            return tool_list_projects(access.store, access.org)
 
     @server.tool()
     @_worker_tool
     def list_engineers() -> list[dict[str, Any]]:
         """The org's engineers (id + name) — who to filter or ask about."""
-        with _require_org("list_engineers") as org:
-            return tool_list_engineers(store, org)
+        with _require_org(store, "list_engineers") as access:
+            return tool_list_engineers(access.store, access.org)
 
     return server
 
@@ -385,7 +410,7 @@ def founder_mcp_asgi(
             scheme, _, token = credentials[0].partition(" ")
             if scheme.lower() != "bearer":
                 raise HTTPException(401, "Founder bearer token required")
-            access = FounderAccess(store, config, token, "mcp", "mcp")
+            access = FounderAccess(store, config, token.strip(), "mcp", "mcp")
             org = await run_in_threadpool(access.check, None)
         except HTTPException as exc:
             await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(

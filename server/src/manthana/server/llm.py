@@ -203,7 +203,9 @@ class OpenAICompatibleProvider:
             body["usage"] = {"include": True}
         return body
 
-    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+    def _post(
+        self, body: dict[str, Any], before_call: Callable[[], object] | None,
+    ) -> dict[str, Any]:
         import json
         import urllib.error
         import urllib.request
@@ -224,6 +226,8 @@ class OpenAICompatibleProvider:
             headers=headers,
             method="POST",
         )
+        if before_call is not None:
+            before_call()
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as resp:  # noqa: S310
                 return json.loads(resp.read().decode("utf-8"))
@@ -239,11 +243,11 @@ class OpenAICompatibleProvider:
             error.status_code = 503  # type: ignore[attr-defined] - transient → retryable
             raise error from exc
 
-    def complete(self, prompt: str) -> str:
+    def complete(self, prompt: str, *, before_call: Callable[[], object] | None = None) -> str:
         self.last_usage = None
         self.last_cost_usd = None
         try:
-            data = self._post(self._payload(prompt))
+            data = self._post(self._payload(prompt), before_call)
         except RuntimeError as exc:
             # The one recoverable 400: this model wants max_completion_tokens.
             if (
@@ -253,7 +257,7 @@ class OpenAICompatibleProvider:
             ):
                 _log.info("%s rejected max_tokens; retrying with max_completion_tokens", self.model)
                 self._use_max_completion_tokens = True
-                data = self._post(self._payload(prompt))
+                data = self._post(self._payload(prompt), before_call)
             else:
                 raise
 
@@ -384,10 +388,8 @@ class ResilientProvider:
     def complete(self, prompt: str, *, before_call: Callable[[], object] | None = None) -> str:
         last: BaseException | None = None
         for attempt in range(self.retries + 1):
-            if before_call is not None:
-                before_call()
             try:
-                return self.inner.complete(prompt)
+                return complete_with_check(self.inner, prompt, before_call)
             except Exception as exc:  # noqa: BLE001 - classify, maybe retry, else re-raise
                 last = exc
                 if attempt == self.retries or not _is_retryable(exc):
@@ -399,6 +401,17 @@ class ResilientProvider:
                 self._sleep(self.backoff * (2**attempt))
         _log.exception("server LLM call failed (%s)", type(last).__name__ if last else "?")
         raise last if last else RuntimeError("LLM call failed")
+
+
+def complete_with_check(
+    provider: LLMProvider, prompt: str, before_call: Callable[[], object] | None,
+) -> str:
+    """Let retrying providers check each attempt, including parameter negotiation."""
+    if before_call is not None:
+        if isinstance(provider, (ResilientProvider, OpenAICompatibleProvider)):
+            return provider.complete(prompt, before_call=before_call)
+        before_call()
+    return provider.complete(prompt)
 
 
 def _build(config: ServerConfig, *, model: str, max_tokens: int, pass_name: str) -> LLMProvider:

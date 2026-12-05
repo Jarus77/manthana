@@ -2,6 +2,10 @@
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
+import io
+import urllib.error
+import urllib.request
+from email.message import Message
 from unittest.mock import Mock
 
 import pytest
@@ -10,7 +14,7 @@ from fastapi.testclient import TestClient
 from manthana.server import ServerConfig, create_app
 from manthana.server import app as app_module
 from manthana.server.auth import issue_founder_token
-from manthana.server.llm import ResilientProvider, ScriptedProvider
+from manthana.server.llm import OpenAICompatibleProvider, ResilientProvider, ScriptedProvider
 from manthana.server.metering import month_key
 from manthana.server.storage import InMemoryObjectStore
 from manthana.server.tables import ProjectAuditRow, ProjectMembershipRow
@@ -167,3 +171,28 @@ def test_revocation_during_provider_backoff_stops_retry(ingress, head_store, mon
                            headers=bearer(founder))
     assert response.status_code == 401
     complete.assert_called_once()
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["resilient", "direct"])
+def test_revocation_during_model_post_stops_parameter_fallback(
+    ingress, head_store, monkeypatch, wrapped,
+):
+    _, _, founder, _ = ingress
+
+    def reject_max_tokens(request, timeout):
+        head_store.revoke_token(founder)
+        raise urllib.error.HTTPError(
+            request.full_url, 400, "Bad Request", Message(), io.BytesIO(b"unsupported max_tokens"),
+        )
+
+    post = Mock(side_effect=reject_max_tokens)
+    monkeypatch.setattr(urllib.request, "urlopen", post)
+    provider = OpenAICompatibleProvider(model="m", api_key="k", base_url="https://model.test")
+    config = ServerConfig(jwt_secret=SECRET, admin_token="adm")
+    app = create_app(config, head_store, InMemoryObjectStore(),
+                     ResilientProvider(provider) if wrapped else provider)
+    with TestClient(app) as client:
+        response = client.post("/v1/founder/query", json={"org_id": "one", "query": "why?"},
+                               headers=bearer(founder))
+    post.assert_called_once()
+    assert response.status_code == 401
