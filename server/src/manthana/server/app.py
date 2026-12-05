@@ -1,7 +1,7 @@
 """FastAPI application: admin bootstrap, ingestion, raw release, founder query.
 
-Auth: agent endpoints require a team-scoped JWT (Authorization: Bearer …); admin
-and founder endpoints require the configured admin token (X-Admin-Token). Sync
+Agent endpoints require a team JWT. Founder routes check project authority. The
+operator uses X-Admin-Token for administration and existing oversight reads. Sync
 endpoints run in FastAPI's threadpool over the sync ServerStore (the decisions
 doc's async note is satisfied at the FastAPI layer; the DB layer mirrors the
 local store for testability — can move to asyncpg later).
@@ -16,12 +16,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
 import asyncio
-import hmac
 import json
 import logging
 import secrets
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -30,7 +27,6 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from manthana.schemas import CompactionAdapter, NoteKind
 from pydantic import BaseModel, ValidationError
-from sqlmodel import Session
 
 from .analyzer import analyze_counterfactual_costs
 from .ask import ask
@@ -51,6 +47,7 @@ from .console_api import mount_console_api, mount_console_write_api
 from .console_retired import mount_retired_console
 from .consolidate import consolidate_org, consolidate_provider_for, run_consolidation_pass
 from .digest import build_weekly_digest
+from .directory import foundation_phase
 from .enrich import (
     MAX_ITEMS,
     compare_enrichment,
@@ -66,14 +63,14 @@ from .metering import MeteredProvider, QuotaExceededError, month_key
 from .migrations.runner import SchemaMismatch, require_head
 from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
 from .overview import overview_provider_for, refresh_org_overviews, run_overview_pass
-from .permissions import OperatorAction, authorize_operator
+from .permissions import FounderAccess, OperatorAction, authorize_operator
 from .purge import PurgeSelector, purge
 from .purge import delete_org as delete_org_tenant
 from .signup import mount_signup
 from .signup_api import mount_project_api, mount_signup_api
 from .storage import ObjectStore, make_object_store
 from .store import OrgNotFoundError, RetiredProjectIdError, ServerStore
-from .ui import ConsoleSession, mount_ui, session_for
+from .ui import mount_ui
 from .wiki_api import mount_wiki_api
 from .wiki_ui import mount_retired_wiki, mount_wiki_ui
 
@@ -231,16 +228,6 @@ class DeleteOrgBody(BaseModel):
 
 
 _log = logging.getLogger(__name__)
-
-
-def _ct_eq(a: str, b: str) -> bool:
-    """Constant-time string compare that won't crash on non-ASCII input.
-
-    ``hmac.compare_digest`` raises TypeError when given a str with non-ASCII chars; a
-    bad token must yield 401, never a 500. Comparing the UTF-8 bytes is safe + still
-    constant-time over equal-length inputs.
-    """
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 def create_app(
@@ -425,40 +412,19 @@ def _create_app(
     inspect = operator_access("oversight.read")
     mine = operator_access("mine.start")
 
-    def require_founder_access(
-        x_admin_token: Annotated[str, Header()] = "",
-        authorization: Annotated[str, Header()] = "",
-    ) -> ConsoleSession:
-        if x_admin_token and _ct_eq(x_admin_token, config.admin_token):
-            return ConsoleSession(role="admin", org_id=None)
-        if authorization.startswith("Bearer "):
-            bearer = authorization.removeprefix("Bearer ")
-            session = session_for(config, bearer, store)
-            if session is not None and session.role == "founder":
-                return session
-            if store.is_token_revoked(bearer):
-                raise HTTPException(401, "token revoked")
-        raise HTTPException(401, "Admin token or founder bearer token required")
-
-    def require_founder_write(
-        request: Request, session: Annotated[ConsoleSession, Depends(require_founder_access)],
-        x_admin_token: Annotated[str, Header()] = "",
-    ) -> ConsoleSession | OperatorAction:
-        session.require_write()
-        if session.role == "admin":
-            return provision(request, x_admin_token)
-        return session
-
-    @contextmanager
-    def provision_member(access: ConsoleSession | OperatorAction, org_id: str,
-                         resource: str) -> Iterator[Session]:
-        if isinstance(access, OperatorAction):
-            with access.transaction(org_id, resource) as db:
-                yield db
+    def founder_access(request: Request) -> FounderAccess:
+        admin = request.headers.getlist("X-Admin-Token")
+        auth = request.headers.getlist("Authorization")
+        if len(admin) + len(auth) != 1:
+            raise HTTPException(401, "One founder credential required")
+        if admin:
+            credential = admin[0]
         else:
-            access.check_org(org_id)
-            with store.transaction() as db:
-                yield db
+            scheme, _, credential = auth[0].partition(" ")
+            if scheme.lower() != "bearer":
+                raise HTTPException(401, "Bearer token required")
+        return FounderAccess(store, config, credential, "rest", request.scope["route"].name,
+                             admin_header=bool(admin))
 
     def require_team(authorization: Annotated[str, Header()] = "") -> TeamClaims:
         if not authorization.startswith("Bearer "):
@@ -623,9 +589,9 @@ def _create_app(
     @app.post("/v1/founder/query")
     def founder_query(
         body: FounderQueryBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
-        session.check_org(body.org_id)
+        access.admit(body.org_id)
         allow_individual = privacy_open(body.org_id)
         result = run_query(
             store, config, org_id=body.org_id, query=body.query,
@@ -634,13 +600,15 @@ def _create_app(
         )
         # ``individual`` is driven by allow_individual itself: whenever the query
         # could resolve to a named person, the audit row says so.
-        store.record_founder_query(
-            org_id=body.org_id,
-            query=body.query,
-            insufficient=result.insufficient_data,
-            citations=result.citations,
-            individual=allow_individual,
-        )
+        with access.transaction(body.org_id) as (db, _):
+            store.record_founder_query(
+                db=db,
+                org_id=body.org_id,
+                query=body.query,
+                insufficient=result.insufficient_data,
+                citations=result.citations,
+                individual=allow_individual,
+            )
         return {
             "filter": result.filter.model_dump(),
             "rollup": result.rollup.__dict__ if result.rollup else None,
@@ -653,23 +621,25 @@ def _create_app(
     @app.post("/v1/founder/ask")
     def founder_ask(
         body: AskBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         """Ask the org wiki. Answers from consolidated notes first, drilling into
         session digests only when the notes don't cover the question. No k-anon
         gate on this path (see ask.py / pages.py)."""
-        session.check_org(body.org_id)
+        access.admit(body.org_id)
         result = ask(
             store, config, org_id=body.org_id, query=body.query,
             provider=org_provider(body.org_id),
         )
-        store.record_founder_query(
-            org_id=body.org_id,
-            query=body.query,
-            insufficient=result.insufficient_data,
-            citations=result.citations,
-            individual=True,  # the wiki path can always name people
-        )
+        with access.transaction(body.org_id) as (db, _):
+            store.record_founder_query(
+                db=db,
+                org_id=body.org_id,
+                query=body.query,
+                insufficient=result.insufficient_data,
+                citations=result.citations,
+                individual=True,  # the wiki path can always name people
+            )
         return {
             "filter": result.filter.model_dump(),
             "narrative": result.narrative,
@@ -683,17 +653,19 @@ def _create_app(
     @app.get("/v1/founder/topics")
     def founder_topics(
         org_id: str,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
-        session.check_org(org_id)
+        access.admit(org_id)
         # Emergent topic clusters across the team. De-identified (>= floor
         # contributors, names dropped) unless the org waived anonymization.
         named = privacy_open(org_id)
         tops, cov = team_topics(store, config, org_id, named=named)
-        store.record_founder_query(
-            org_id=org_id, query="[topics]", insufficient=False, citations=[],
-            individual=named,
-        )
+        with access.transaction(org_id) as (db, _):
+            store.record_founder_query(
+                db=db,
+                org_id=org_id, query="[topics]", insufficient=False, citations=[],
+                individual=named,
+            )
         return {
             "topics": [
                 {
@@ -712,20 +684,22 @@ def _create_app(
     @app.post("/v1/founder/thread")
     def founder_thread(
         body: FounderThreadBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         """The arc of one session across its released slices. Org-scoped: a founder
         token for another org gets 403. Named-ness follows the org's privacy mode."""
-        session.check_org(body.org_id)
+        access.admit(body.org_id)
         named = privacy_open(body.org_id)
         comps = thread(store, body.org_id, body.session_id)
-        store.record_founder_query(
-            org_id=body.org_id,
-            query=f"[thread] {body.session_id}",
-            insufficient=not comps,
-            citations=[c.id for c in comps],
-            individual=named,
-        )
+        with access.transaction(body.org_id) as (db, _):
+            store.record_founder_query(
+                db=db,
+                org_id=body.org_id,
+                query=f"[thread] {body.session_id}",
+                insufficient=not comps,
+                citations=[c.id for c in comps],
+                individual=named,
+            )
         return {
             "session_id": body.session_id,
             "arc": [
@@ -738,11 +712,11 @@ def _create_app(
     @app.post("/v1/founder/drill")
     def founder_drill(
         body: FounderDrillBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         # Tier-2 raw drill-down, org-scoped + audited. Returns the released raw
         # transcript, which was already redacted at sync (redact_turn per turn).
-        session.check_org(body.org_id)
+        access.admit(body.org_id)
         key = store.get_raw_key(body.compaction_id, body.org_id)
         turns: list[Any] = []
         if key:
@@ -755,13 +729,16 @@ def _create_app(
                         turns.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-        store.record_founder_query(
-            org_id=body.org_id,
-            query=f"[drill] {body.compaction_id}",
-            insufficient=not turns,
-            citations=[body.compaction_id] if turns else [],
-            individual=privacy_open(body.org_id),
-        )
+        named = privacy_open(body.org_id)
+        with access.transaction(body.org_id) as (db, _):
+            store.record_founder_query(
+                db=db,
+                org_id=body.org_id,
+                query=f"[drill] {body.compaction_id}",
+                insufficient=not turns,
+                citations=[body.compaction_id] if turns else [],
+                individual=named,
+            )
         return {"compaction_id": body.compaction_id, "turns": turns}
 
     @app.get("/v1/admin/audit")
@@ -802,20 +779,13 @@ def _create_app(
     @app.post("/v1/engineer-tokens")
     def mint_engineer_token(
         body: EngineerTokenBody,
-        access: Annotated[ConsoleSession | OperatorAction, Depends(require_founder_write)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, str]:
-        """Mint a wiki login for one named engineer.
-
-        Deliberately NOT admin-only: a founder must be able to onboard their own
-        team to the shared context without routing every hire through the
-        operator, or the wiki stays a single-reader tool. Scoped to the caller's
-        own org (``require_founder_access`` + ``check_org``), and it grants the
-        WIKI only — read and teach, never the oversight surfaces.
-        """
-        with provision_member(access, body.org_id, body.actor) as db:
-            actor = body.actor.strip()
-            if not actor:
-                raise HTTPException(status_code=422, detail="actor is required")
+        """Mint a project engineer login. After activation a named founder must authorize it."""
+        actor = body.actor.strip()
+        if not actor:
+            raise HTTPException(status_code=422, detail="actor is required")
+        with access.transaction(body.org_id, action="members.manage", resource=actor) as (db, _):
             token = issue_engineer_token(
                 config.jwt_secret, org_id=body.org_id, actor=actor,
                 expires_days=max(1, body.expires_days),
@@ -826,7 +796,7 @@ def _create_app(
     @app.post("/v1/founder/invites")
     def founder_create_invite(
         body: FounderInviteBody,
-        access: Annotated[ConsoleSession | OperatorAction, Depends(require_founder_write)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         """Mint an onboarding invite for the founder's OWN org.
 
@@ -839,7 +809,7 @@ def _create_app(
         team_id = (body.team_id or "").strip() or "core"
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
-        with provision_member(access, body.org_id, code) as db:
+        with access.transaction(body.org_id, action="members.manage", resource=code) as (db, _):
             store.create_invite(
                 code, org_id=body.org_id, team_id=team_id, actor=body.actor,
                 uses=max(1, body.uses), expires_at=expires, db=db,
@@ -854,32 +824,35 @@ def _create_app(
     @app.get("/v1/founder/invites")
     def founder_list_invites(
         org_id: str,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         """List the founder's own org's invites and their remaining uses/expiry."""
-        session.check_org(org_id)
-        return {
-            "invites": [
-                {
-                    **({} if session.read_only else {"code": inv.code}),
-                    "team_id": inv.team_id,
-                    "actor": inv.actor,
-                    "uses_left": inv.uses_left,
-                    "expires_at": inv.expires_at,
-                    "redeemed_at": inv.redeemed_at,
-                }
-                for inv in store.list_invites(org_id)
-            ]
-        }
+        with access.transaction(org_id) as (db, principal):
+            hide_codes = principal.kind == "legacy" and foundation_phase(db) == "active"
+            return {
+                "invites": [
+                    {
+                        **({} if hide_codes else {"code": inv.code}),
+                        "team_id": inv.team_id,
+                        "actor": inv.actor,
+                        "uses_left": inv.uses_left,
+                        "expires_at": inv.expires_at,
+                        "redeemed_at": inv.redeemed_at,
+                    }
+                    for inv in store.list_invites(org_id, db=db)
+                ]
+            }
 
     @app.post("/v1/founder/invites/revoke")
     def founder_revoke_invite(
         body: FounderRevokeInviteBody,
-        access: Annotated[ConsoleSession | OperatorAction, Depends(require_founder_write)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         """Revoke one of the founder's own org's invites. A code from another org
         (or an unknown one) is a 404 — never a signal that it exists elsewhere."""
-        with provision_member(access, body.org_id, body.code) as db:
+        with access.transaction(
+            body.org_id, action="members.manage", resource=body.code
+        ) as (db, _):
             if not store.revoke_invite(body.code, org_id=body.org_id, db=db):
                 raise HTTPException(status_code=404, detail="no such invite in this org")
         return {"revoked": body.code}
@@ -887,22 +860,24 @@ def _create_app(
     @app.get("/v1/founder/digest")
     def founder_digest(
         org_id: str,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
         since: str = "",
         until: str = "",
     ) -> dict[str, Any]:
         """The weekly digest, reachable with an org-scoped founder token (the
         /v1/admin/digest route below stays admin-only for compatibility)."""
-        session.check_org(org_id)
-        return build_weekly_digest(
+        access.admit(org_id)
+        result = build_weekly_digest(
             store, config, org_id=org_id, provider=org_provider(org_id),
             since=since or None, until=until or None,
         ).as_dict()
+        with access.transaction(org_id):
+            return result
 
     @app.get("/v1/founder/audit")
     def founder_audit(
         org_id: str,
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        access: Annotated[FounderAccess, Depends(founder_access)],
     ) -> dict[str, Any]:
         """The org's founder-query audit trail (same shape as /v1/admin/audit) —
         a founder can see who queried THEIR org.
@@ -911,21 +886,21 @@ def _create_app(
         it mirrors the ``allow_individual`` the query ran with, which is exactly
         the org's privacy mode ('open' = named, 'k_anon' = de-identified). So the
         flag stays truthful now that named access is the founder's own."""
-        session.check_org(org_id)
-        rows = store.list_founder_audit(org_id)
-        return {
-            "entries": [
-                {
-                    "id": r.id,
-                    "query": r.query,
-                    "insufficient": r.insufficient,
-                    "citation_count": r.citation_count,
-                    "created_at": r.created_at,
-                    "individual": bool(r.data.get("individual")),
-                }
-                for r in rows
-            ]
-        }
+        with access.transaction(org_id) as (db, _):
+            rows = store.list_founder_audit(org_id, db=db)
+            return {
+                "entries": [
+                    {
+                        "id": r.id,
+                        "query": r.query,
+                        "insufficient": r.insufficient,
+                        "citation_count": r.citation_count,
+                        "created_at": r.created_at,
+                        "individual": bool(r.data.get("individual")),
+                    }
+                    for r in rows
+                ]
+            }
 
     @app.get("/v1/admin/usage")
     def llm_usage(

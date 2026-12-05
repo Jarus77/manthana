@@ -174,3 +174,16 @@ def test_audit_log_lists_hashes_not_tokens() -> None:
     assert len(audit) == 1
     assert audit[0]["reason"] == "leaked in a screenshot"
     assert token not in str(audit)  # the token never appears in the audit view
+
+
+def test_revoke_named_session_records_uid_and_blocks_founder_reads() -> None:
+    from auth_helpers import named_founder_token
+
+    client, store, config = _make()
+    token = named_founder_token(store, config.jwt_secret, "o1")
+    recorded = _revoke(client, token)
+    assert (recorded["scope"], recorded["org_id"]) == ("user", "o1")
+    assert store.list_revoked_tokens()[0].actor == "owner-o1"
+    response = client.get("/v1/founder/audit", params={"org_id": "o1"},
+                          headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401

@@ -736,8 +736,8 @@ class ServerStore:
         if row.uses_left == 0:
             row.redeemed_at = _utc_iso(now)
 
-    def list_invites(self, org_id: str) -> list[InviteRow]:
-        with DBSession(self._engine) as db:
+    def list_invites(self, org_id: str, *, db: DBSession | None = None) -> list[InviteRow]:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as db:
             return list(db.exec(select(InviteRow).where(InviteRow.org_id == org_id)))
 
     # ── token revocation (stateless-JWT kill switch) ──────────────────────
@@ -1863,13 +1863,14 @@ class ServerStore:
         insufficient: bool,
         citations: list[str],
         individual: bool = False,
+        db: DBSession | None = None,
     ) -> str:
         """Append an audit row for a founder query (governance / transparency).
 
         ``individual=True`` marks a query that could name a person —
         the accountability record for the privacy escalation."""
         audit_id = f"fq-{uuid.uuid4().hex[:12]}"
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 FounderQueryAuditRow(
                     id=audit_id,
@@ -1883,8 +1884,10 @@ class ServerStore:
             )
         return audit_id
 
-    def list_founder_audit(self, org_id: str, *, limit: int = 100) -> list[FounderQueryAuditRow]:
-        with DBSession(self._engine) as db:
+    def list_founder_audit(
+        self, org_id: str, *, limit: int = 100, db: DBSession | None = None
+    ) -> list[FounderQueryAuditRow]:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as db:
             stmt = (
                 select(FounderQueryAuditRow)
                 .where(FounderQueryAuditRow.org_id == org_id)

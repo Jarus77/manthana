@@ -177,6 +177,67 @@ def record_audit(db: Session, p: Principal, *, org_id: str, action: str, resourc
 
 
 @dataclass(frozen=True)
+class FounderAccess:
+    store: ServerStore
+    config: ServerConfig = field(repr=False)
+    credential: str = field(repr=False)
+    ingress: str
+    route: str
+    admin_header: bool = False
+
+    @contextmanager
+    def transaction(
+        self, requested_org: str | None, *, action: str = "oversight.read",
+        resource: str | None = None, audit: bool = True,
+    ) -> Iterator[tuple[Session, Principal]]:
+        """Lock current authority with the write or the release of a read result."""
+        principal = None
+        org = requested_org
+        target = resource if resource is not None else self.route
+        try:
+            with self.store.transaction() as db:
+                principal = resolve_principal(self.store, self.config, credential=self.credential,
+                                              ingress=self.ingress, db=db)
+                if org is None:  # MCP derives its tenant solely from the verified grant.
+                    org = principal.org_id
+                if self.admin_header != (principal.kind == "operator") or not org:
+                    raise HTTPException(401, "Invalid founder credential")
+                if principal.kind == "agent" or (
+                    principal.kind == "legacy" and principal.role != "founder"
+                ):
+                    raise HTTPException(401, "Founder credential required")
+                if self.admin_header and action == "oversight.read":
+                    # Existing REST oversight clients use the explicit X-Admin-Token header.
+                    foundation_phase(db)
+                    if db.get(OrgRow, org, with_for_update={"read": True}) is None:
+                        raise HTTPException(404, "Project unavailable")
+                else:
+                    require_project(db, principal, org, action=action)
+                yield db, principal
+                if audit and foundation_phase(db) == "active":
+                    record_audit(db, principal, org_id=org, action=action,
+                                 resource=target, outcome="allow")
+        except HTTPException as exc:
+            if isinstance(exc, DeniedCredential):
+                principal = exc.principal
+            if principal is not None:
+                # Attribute a foreign-project attempt only to the authenticated project.
+                own_org = principal.org_id or org
+                with self.store.transaction() as db:
+                    if (own_org and foundation_phase(db) == "active"
+                            and can_attribute_denial(db, principal, own_org)):
+                        record_audit(db, principal, org_id=own_org, action=action,
+                                     resource=target, outcome="deny")
+            raise
+
+    def admit(self, org_id: str | None) -> str:
+        with self.transaction(org_id, audit=False) as (_, principal):
+            org = org_id if org_id is not None else principal.org_id
+            assert org is not None  # transaction verified the project
+            return org
+
+
+@dataclass(frozen=True)
 class OperatorAction:
     store: ServerStore
     principal: Principal

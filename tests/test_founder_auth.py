@@ -365,8 +365,12 @@ def test_founder_invite_team_defaults_to_core_and_accepts_an_explicit_one() -> N
     assert chosen.status_code == 200 and chosen.json()["team_id"] == "platform"
 
 
-def test_admin_token_can_still_drive_the_founder_invite_endpoints() -> None:
-    # The operator (admin token) retains full access — check_org allows any org.
+def test_operator_provisions_through_admin_invites() -> None:
     client, store = _two_orgs_with_teams()
-    resp = client.post("/v1/founder/invites", json={"org_id": "org-a"}, headers=ADMIN)
+    body = {"org_id": "org-a", "team_id": "core", "actor": "sam"}
+    for path in ("/v1/founder/invites", "/v1/founder/invites/revoke", "/v1/engineer-tokens"):
+        assert client.post(path, json={**body, "code": "unused"}, headers=ADMIN).status_code == 403
+    assert not store.list_invites("org-a")
+    resp = client.post("/v1/admin/invites", json=body, headers=ADMIN)
     assert resp.status_code == 200
+    assert store.get_invite(resp.json()["code"]) is not None

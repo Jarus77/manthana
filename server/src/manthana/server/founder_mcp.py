@@ -19,12 +19,16 @@ from __future__ import annotations
 import contextvars
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from fastapi import HTTPException
 from manthana.skills.embed import Embedder, default_embedder
 
 from .founder import _index_and_rank
 from .founder import thread as _thread
+from .permissions import FounderAccess
 
 if TYPE_CHECKING:
     from .config import ServerConfig
@@ -39,11 +43,24 @@ _current_org: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
-def _require_org() -> str:
+_current_access: contextvars.ContextVar[FounderAccess | None] = contextvars.ContextVar(
+    "manthana_mcp_access", default=None
+)
+
+
+@contextmanager
+def _require_org(tool: str, detail: str = "") -> Iterator[str]:
     org = _current_org.get()
-    if not org:
+    access = _current_access.get()
+    if not org or access is None:
         raise RuntimeError("no authenticated org in MCP request context")
-    return org
+    # SDK dispatch may run after admission. Check again before retrieval and at
+    # publication, without holding locks across object storage or embedding calls.
+    access.admit(org)
+    yield org
+    with access.transaction(org, resource=tool) as (db, _):
+        access.store.record_founder_query(org_id=org, query=f"[mcp] {tool} {detail}"[:500],
+                                          insufficient=False, citations=[], db=db)
 
 
 INSTALL_HINT = "MCP SDK not installed — run: uv sync --extra mcp"
@@ -260,15 +277,6 @@ def build_founder_mcp(
         transport_security=security,
     )
 
-    def _audit(name: str, detail: str = "") -> None:
-        try:
-            store.record_founder_query(
-                org_id=_require_org(), query=f"[mcp] {name} {detail}"[:500],
-                insufficient=False, citations=[],
-            )
-        except Exception:  # noqa: BLE001 - auditing must never break a read
-            pass
-
     @server.tool()
     def list_sessions(
         project: str | None = None, engineer: str | None = None, outcome: str | None = None,
@@ -276,36 +284,32 @@ def build_founder_mcp(
     ) -> list[dict[str, Any]]:
         """Browse this org's engineering sessions (newest first), optionally filtered by
         project / engineer / outcome / date. The 'ls' — start here to orient."""
-        org = _require_org()
-        _audit("list_sessions")
-        return tool_list_sessions(
-            store, org, project=project, engineer=engineer, outcome=outcome,
-            since=since, until=until, limit=limit,
-        )
+        with _require_org("list_sessions") as org:
+            return tool_list_sessions(
+                store, org, project=project, engineer=engineer, outcome=outcome,
+                since=since, until=until, limit=limit,
+            )
 
     @server.tool()
     def search(query: str, k: int = 20) -> dict[str, Any]:
         """Rank this org's sessions by relevance to a question (meaning + keywords).
         A starting point for drill-down; check `coverage` to see how much was searched."""
-        org = _require_org()
-        _audit("search", query)
-        return tool_search(store, org, query, k=k)
+        with _require_org("search", query) as org:
+            return tool_search(store, org, query, k=k)
 
     @server.tool()
     def grep(pattern: str, max_hits: int = 50) -> dict[str, Any]:
         """Exact/regex search across the raw session turns — use when `search` isn't
         precise enough. Returns matching lines with their session; `truncated` flags a cap."""
-        org = _require_org()
-        _audit("grep", pattern)
-        return tool_grep(store, object_store, org, pattern, max_hits=max_hits)
+        with _require_org("grep", pattern) as org:
+            return tool_grep(store, object_store, org, pattern, max_hits=max_hits)
 
     @server.tool()
     def read_session(compaction_id: str) -> dict[str, Any] | None:
         """The full structured digest of one session (intent, approach, outcome,
         friction, files, tokens). 'Read the summary.'"""
-        org = _require_org()
-        _audit("read_session", compaction_id)
-        return tool_read_session(store, org, compaction_id)
+        with _require_org("read_session", compaction_id) as org:
+            return tool_read_session(store, org, compaction_id)
 
     @server.tool()
     def read_raw(
@@ -313,42 +317,36 @@ def build_founder_mcp(
     ) -> list[dict[str, Any]]:
         """The raw turns behind a session (paginated) — ground truth to drill into when
         the digest is thin. Secrets are already scrubbed."""
-        org = _require_org()
-        _audit("read_raw", compaction_id)
-        return tool_read_raw(store, object_store, org, compaction_id, start=start, end=end)
+        with _require_org("read_raw", compaction_id) as org:
+            return tool_read_raw(store, object_store, org, compaction_id, start=start, end=end)
 
     @server.tool()
     def thread(session_id: str) -> list[dict[str, Any]]:
         """The arc of one session across its resumed slices."""
-        org = _require_org()
-        _audit("thread", session_id)
-        return tool_thread(store, org, session_id)
+        with _require_org("thread", session_id) as org:
+            return tool_thread(store, org, session_id)
 
     @server.tool()
     def list_projects() -> list[str]:
         """The org's project slugs — orientation before a targeted query."""
-        _audit("list_projects")
-        return tool_list_projects(store, _require_org())
+        with _require_org("list_projects") as org:
+            return tool_list_projects(store, org)
 
     @server.tool()
     def list_engineers() -> list[dict[str, Any]]:
         """The org's engineers (id + name) — who to filter or ask about."""
-        _audit("list_engineers")
-        return tool_list_engineers(store, _require_org())
+        with _require_org("list_engineers") as org:
+            return tool_list_engineers(store, org)
 
     return server
 
 
 def founder_mcp_asgi(
-    server: Any, config: ServerConfig, store: ServerStore | None = None
-) -> Any:  # pragma: no cover - ASGI transport wiring
-    """Wrap the FastMCP streamable-HTTP app with founder-token auth at the transport
-    edge: reject anything without a valid founder bearer token (401), and pin the
-    request's org into the context the tools read. This is THE tenant boundary for the
-    gateway. ``store``, when supplied, also rejects a revoked token."""
+    server: Any, config: ServerConfig, store: ServerStore
+) -> Any:
+    """Authenticate every HTTP request independently on the stateless transport."""
+    from starlette.datastructures import Headers
     from starlette.responses import JSONResponse
-
-    from .auth import AuthError, verify_founder_token
 
     inner = server.streamable_http_app()
 
@@ -356,26 +354,28 @@ def founder_mcp_asgi(
         if scope.get("type") != "http":
             await inner(scope, receive, send)
             return
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-        auth = headers.get("authorization", "")
-        token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        if store is not None and token and store.is_token_revoked(token):
-            await JSONResponse({"detail": "token revoked"}, status_code=401)(
+        headers = Headers(scope=scope)
+        credentials = headers.getlist("authorization")
+        try:
+            if len(credentials) != 1 or "x-admin-token" in headers:
+                raise HTTPException(401, "One founder bearer token required")
+            scheme, _, token = credentials[0].partition(" ")
+            if scheme.lower() != "bearer":
+                raise HTTPException(401, "Founder bearer token required")
+            access = FounderAccess(store, config, token, "mcp", "mcp")
+            org = access.admit(None)
+        except HTTPException as exc:
+            await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(
                 scope, receive, send
             )
             return
-        try:
-            claims = verify_founder_token(config.jwt_secret, token, store=store)
-        except AuthError:
-            await JSONResponse(
-                {"detail": "a founder bearer token is required"}, status_code=401
-            )(scope, receive, send)
-            return
-        reset = _current_org.set(claims.org_id)
+        reset_org = _current_org.set(org)
+        reset_access = _current_access.set(access)
         try:
             await inner(scope, receive, send)
         finally:
-            _current_org.reset(reset)
+            _current_access.reset(reset_access)
+            _current_org.reset(reset_org)
 
     return app
 

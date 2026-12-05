@@ -234,3 +234,57 @@ def test_unavailable_reason_tells_absent_apart_from_incompatible(monkeypatch) ->
     assert "not installed" not in incompatible
     assert "mcp.server.fastmcp" in incompatible and "2.0" in incompatible
     assert founder_mcp.available() is False
+
+
+def test_stateless_mcp_tool_rechecks_each_grant_on_reused_transport(monkeypatch):
+    import json
+
+    from auth_helpers import named_founder_token
+    from manthana.server import founder_mcp
+    from manthana.server.tables import ProjectAuditRow, ProjectMembershipRow
+    from sqlmodel import select
+
+    store = _store()
+    secret = "x" * 40
+    cfg = ServerConfig(jwt_secret=secret, admin_token="adm", enable_founder_mcp=True)
+    first = named_founder_token(store, secret, "acme")
+    other = named_founder_token(store, secret, "other")
+    legacy = issue_founder_token(secret, org_id="acme")
+    expired = issue_founder_token(secret, org_id="acme", expires_days=-1)
+    app = create_app(cfg, store, InMemoryObjectStore(), ScriptedProvider([]))
+    rpc = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+           "params": {"name": "list_projects", "arguments": {}}}
+    with TestClient(app) as client:
+        def call(token):
+            return client.post("/mcp/", json=rpc, headers={
+                **_MCP_HEADERS, "Authorization": f"Bearer {token}", "Mcp-Session-Id": "reused",
+            })
+
+        for token, expected in ((first, {"checkout", "pipeline"}), (other, {"secret"}),
+                                (legacy, {"checkout", "pipeline"})):
+            response = call(token)
+            assert response.status_code == 200
+            event = next(s[6:] for s in response.text.splitlines() if s.startswith("data: "))
+            result = json.loads(event)["result"]
+            assert not result["isError"]
+            assert {x["text"] for x in result["content"]} == expected
+
+        def forbidden(*args):
+            pytest.fail("denied credential reached the tool")
+
+        monkeypatch.setattr(founder_mcp, "tool_list_projects", forbidden)
+        store.revoke_token(other)
+        with store.transaction() as db:
+            db.delete(db.get_one(ProjectMembershipRow, ("acme", "owner-acme")))
+        for token, status in ((other, 401), (expired, 401), (first, 403)):
+            assert call(token).status_code == status
+    assert len(store.list_founder_audit("acme")) == 2
+    assert len(store.list_founder_audit("other")) == 1
+    with store.transaction() as db:
+        rows = db.exec(select(ProjectAuditRow).where(ProjectAuditRow.ingress == "mcp")).all()
+        assert {(r.org_id, r.grant_ref, r.outcome) for r in rows} == {
+            (org, store.token_fingerprint(token), outcome) for org, token, outcome in (
+                ("acme", first, "allow"), ("other", other, "allow"), ("acme", legacy, "allow"),
+                ("acme", first, "deny"), ("other", other, "deny"), ("acme", expired, "deny"),
+            )
+        }
