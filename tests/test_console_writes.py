@@ -23,7 +23,12 @@ import pytest
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
-from manthana.server.auth import issue_engineer_token, issue_founder_token, verify_engineer_token
+from manthana.server.auth import (
+    issue_engineer_token,
+    issue_founder_token,
+    issue_user_session,
+    verify_engineer_token,
+)
 from manthana.server.console_api import API
 from manthana.server.llm import ScriptedProvider
 from manthana.server.storage import InMemoryObjectStore
@@ -236,19 +241,28 @@ def test_engineer_token_requires_an_actor() -> None:
 def test_promotion_works_and_stays_inside_the_org() -> None:
     client, _, store = _make()
     _seed(store)
-    _as_founder(client, "org-a")
+    store.upsert_identity("google:owner", email="owner@a.com", org_id="org-a", role="founder")
+    owner = store.get_identity("google:owner")
+    assert owner is not None
+    client.cookies.set(COOKIE, issue_user_session(_SECRET, user_id=owner.id, org_id="org-a",
+                                                  role="founder", expires_days=1))
 
     ok = client.post(
         f"{API}/members/promote", json={"org_id": "org-a", "identity_id": "google:org-a"}
     )
     cross = client.post(
-        f"{API}/members/promote", json={"org_id": "org-a", "identity_id": "google:org-b"}
+        f"{API}/members/promote", json={"org_id": "org-b", "identity_id": "google:org-b"}
     )
 
     assert ok.status_code == 200
     assert store.get_identity("google:org-a").role == "founder"  # type: ignore[union-attr]
     assert cross.status_code == 404
     assert store.get_identity("google:org-b").role == "engineer"  # type: ignore[union-attr]
+
+    assert store.set_identity_role(owner.id, "org-a", "engineer")
+    denied = client.post(f"{API}/members/promote", json={"identity_id": owner.id})
+    assert denied.status_code == 403
+    assert store.get_identity(owner.id).role == "engineer"  # type: ignore[union-attr]
 
 
 # ── mining ─────────────────────────────────────────────────────────────────

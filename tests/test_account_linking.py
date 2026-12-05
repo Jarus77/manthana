@@ -11,9 +11,12 @@ from manthana.server import ServerConfig, cli, create_app, signin
 from manthana.server.auth import issue_founder_token, issue_user_session, verify_user_session
 from manthana.server.identity import GOOGLE_ISSUER, IdentityKey, find_user
 from manthana.server.llm import ScriptedProvider
+from manthana.server.migrations.runner import migrate
 from manthana.server.storage import InMemoryObjectStore
+from manthana.server.tables import AuthStateRow, UserRow
 from manthana.server.ui import COOKIE, session_for
-from test_provider_signin import API, SECRET, browser, claims, login
+from sqlmodel import Session
+from test_provider_signin import API, PROJECTS, SECRET, browser, claims, invitation, login
 from typer.testing import CliRunner
 
 ORIGIN = "https://example.org"
@@ -63,6 +66,11 @@ def test_named_link_requires_two_fresh_proofs_and_preserves_project(head_store, 
     client, _ = browser(head_store, monkeypatch)
     assert login(client, "S", EMAIL) == "/signup/choose"
     assert client.post(API + "/create", json={"org_name": "One"}).status_code == 200
+    head_store.create_org("alpha", "Alpha")
+    invitation(head_store, "alpha")
+    assert login(client, "S", EMAIL, invite="alpha") == "/ui/home"
+    assert [p["org_id"] for p in client.get(PROJECTS).json()["items"]] == ["alpha", "one"]
+    assert client.post(PROJECTS + "/one/select", json={}).status_code == 200
     original = claims(client)
     assert link(client, "google", "https://elsewhere.test").status_code == 403
     state = begin(client)
@@ -72,7 +80,8 @@ def test_named_link_requires_two_fresh_proofs_and_preserves_project(head_store, 
     assert finish(client, state).headers["location"] == "/ui"
     assert claims(client)["uid"] == original["uid"] and claims(client)["org"] == "one"
     assert claims(client)["exp"] <= original["exp"]
-    assert login(copied, "G", EMAIL, provider="google") == "/ui"
+    assert login(copied, "G", EMAIL, provider="google") == "/ui/home"
+    assert claims(copied)["org"] == "alpha"
     assert claims(copied)["uid"] == original["uid"]
 
     separate = TestClient(client.app, follow_redirects=False)
@@ -80,7 +89,7 @@ def test_named_link_requires_two_fresh_proofs_and_preserves_project(head_store, 
     assert separate.post(API + "/create", json={"org_name": "Other"}).status_code == 200
     assert claims(separate)["uid"] != original["uid"]
     assert finish(separate, begin(separate, "slack"), "S", "slack").status_code == 409
-    assert login(separate, "S", EMAIL) == "/ui"
+    assert login(separate, "S", EMAIL) == "/ui/home"
     assert claims(separate)["uid"] == original["uid"]
 
 
@@ -119,6 +128,46 @@ def test_legacy_pending_approval_and_single_credential_binding(head_store, monke
     token_login(client, token)
     assert link(client, "google").status_code == 409
     assert approve(monkeypatch).exit_code != 0
+
+
+def test_spent_founder_credential_survives_project_recreation(head_store, monkeypatch):
+    client, _ = browser(head_store, monkeypatch)
+    head_store.create_org("one", "One")
+    token = founder(client)
+    expiry = claims(client)["exp"]
+    assert finish(client, begin(client)).status_code == 200
+    assert approve(monkeypatch).exit_code == 0
+    assert finish(client, begin(client)).headers["location"] == "/ui"
+
+    assert head_store.delete_org("one")["org"] == 1
+    head_store.create_org("one", "Recreated")
+    token_login(client, token)
+    assert link(client, "google").status_code == 409
+    with head_store.transaction() as db:
+        fingerprint = head_store.token_fingerprint(token)
+        receipt = db.get_one(AuthStateRow, "founder:" + fingerprint)
+        assert receipt.org_id is None and receipt.details == {}
+        assert receipt.consumed and receipt.expires_at == expiry
+
+
+def test_upgrade_detaches_existing_spent_receipts(db_engine):
+    from manthana.server import ServerStore
+
+    migrate(db_engine, "0004_domain_proof")
+    store = ServerStore(db_engine)
+    store.create_org("old", "Old")
+    with store.transaction() as db:
+        db.add(AuthStateRow(id="founder:hash", binding="hash", expires_at=2000000000,
+                            consumed=True, details={"uid": "person"}, org_id="old"))
+        db.add(AuthStateRow(id="request", binding="key", expires_at=2000000000,
+                            consumed=False, details={"fingerprint": "other"}, org_id="old"))
+    migrate(db_engine)
+    assert store.delete_org("old")["auth_state"] == 1
+    with Session(db_engine) as db:
+        receipt = db.get_one(AuthStateRow, "founder:hash")
+        assert receipt.org_id is None and receipt.details == {} and receipt.consumed
+        assert receipt.expires_at == 2000000000 and receipt.binding == "hash"
+        assert db.get(AuthStateRow, "request") is None
 
 
 @pytest.mark.parametrize("change", ["revoked", "different-token", "lost-cookie"])
@@ -177,14 +226,17 @@ def test_offline_named_seat(head_store, tmp_path, monkeypatch):
 
     offline = TestClient(create_app(ServerConfig(jwt_secret=SECRET, admin_token="operator"),
                                     head_store, InMemoryObjectStore(), ScriptedProvider([])))
-    def issue(org, role):
+    def issue(org, role, uid="person-17"):
         return CliRunner().invoke(cli.app, [
-            "user-token", "--org", org, "--user-id", "person-17", "--role", role,
+            "user-token", "--org", org, "--user-id", uid, "--role", role,
             "--data", str(tmp_path),
         ])
 
     assert issue("unknown", "founder").exit_code != 0
     assert issue("one", "admin").exit_code != 0
+    assert issue("one", "engineer", "google:subject").exit_code != 0
+    with head_store.transaction() as db:
+        assert db.get(UserRow, "google:subject") is None
     for _ in range(2):
         result = issue("one", "engineer")
         assert result.exit_code == 0, result.output
@@ -201,6 +253,23 @@ def test_shared_token_cannot_issue_new_founder_credentials(head_store, monkeypat
     head_store.create_org("one", "One")
     founder(client)
     assert client.post(API + "/api-token", json={}).status_code == 401
+
+
+@pytest.mark.parametrize("route", ["/ui/members/promote", "/ui/api/console/members/promote"])
+def test_shared_founder_cannot_grant_enrollment_entitlement(head_store, monkeypatch, route):
+    client, _ = browser(head_store, monkeypatch)
+    head_store.create_org("one", "One")
+    invitation(head_store, "one")
+    assert login(client, "G", EMAIL, provider="google", invite="one") == "/ui/home"
+    uid = claims(client)["uid"]
+    token = founder(client)
+    body = {"identity_id": uid, "org_id": "one"}
+    response = client.post(route, json=body) if "/api/" in route else client.post(route, data=body)
+    assert response.status_code == 403
+    assert head_store.get_identity(uid, org_id="one").role == "engineer"
+    pending = finish(client, begin(client))
+    assert pending.status_code == 200 and "Founder approval pending" in pending.text
+    assert client.cookies[COOKIE] == token
 
 
 def test_expired_provider_proof_cannot_link(head_store, monkeypatch):

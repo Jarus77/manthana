@@ -46,7 +46,7 @@ from .metering import QuotaExceededError, month_key
 from .mining import MineRun, MineRunRegistry, check_quota, run_mining
 from .signup import INVITE_DAYS, INVITE_USES, default_team_id
 from .store import ServerStore
-from .ui import ConsoleSession, scope_org, session_for
+from .ui import ConsoleSession, promote_console_member, scope_org, session_for
 
 _log = logging.getLogger(__name__)
 
@@ -691,12 +691,8 @@ def mount_console_write_api(
         """Raise a joiner to founder. Tenant-scoped by ``set_identity_role``, which
         checks the target belongs to the caller's org — so this cannot reach across
         tenants even if the id is forged."""
-        sess = _session(manthana_admin)
-        org_id = _org(sess, body.org_id)
-        if not store.set_identity_role(body.identity_id.strip(), org_id, "founder"):
-            raise HTTPException(
-                status_code=404, detail="that member is not in your organization"
-            )
+        org_id = promote_console_member(config, store, manthana_admin, body.identity_id,
+                                        body.org_id)
         return {"org_id": org_id, "identity_id": body.identity_id, "role": "founder"}
 
 

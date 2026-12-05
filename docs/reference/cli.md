@@ -340,6 +340,7 @@ existing provider and choose a second provider. Both sign-ins then open the same
 ### `manthana-server user-token --org ORG --user-id UID --role ROLE [--data DIR]`
 
 On an active self-host, choose a durable ID for the person and an existing project.
+The `google:` prefix is reserved for Google subjects.
 The command creates or updates that person's project seat and prints a secret login
 token. Roles are `engineer` and `founder`. Reuse the same UID when issuing another
 token for the same person. Deliver the token privately for use at `/login`. Its

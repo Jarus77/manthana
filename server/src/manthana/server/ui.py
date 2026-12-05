@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import BackgroundTasks, Cookie, FastAPI, Form
+from fastapi import BackgroundTasks, Cookie, FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from manthana.schemas import encode_invite
 from sqlmodel import Session
@@ -57,7 +57,7 @@ from .mining import (
 )
 from .storage import ObjectStore
 from .store import ServerStore
-from .tables import ProjectMembershipRow
+from .tables import OrgRow, ProjectMembershipRow
 
 _log = logging.getLogger(__name__)
 
@@ -173,7 +173,7 @@ class ConsoleSession:
 
 def session_for(
     config: ServerConfig, cookie: str, store: ServerStore | None = None, *,
-    db: Session | None = None,
+    db: Session | None = None, lock_membership: bool = False,
 ) -> ConsoleSession | None:
     """Resolve the console cookie to a session, or None when not signed in.
 
@@ -204,7 +204,11 @@ def session_for(
             else:
                 if foundation_phase(session, read_only=True) != "active":
                     return None
-                member = session.get(ProjectMembershipRow, (claims.org_id, claims.user_id))
+                if lock_membership:
+                    # Serialize promotions within the project and lock in purge order.
+                    session.get(OrgRow, claims.org_id, with_for_update=True)
+                member = session.get(ProjectMembershipRow, (claims.org_id, claims.user_id),
+                                     with_for_update=lock_membership)
                 if member is None:
                     return None
                 return ConsoleSession(
@@ -231,6 +235,30 @@ def scope_org(sess: ConsoleSession, requested: str) -> str:
     own org — the client-supplied form/query value is ignored. This (not the
     form) is the tenant-isolation enforcement for the console."""
     return sess.org_id if sess.org_id is not None else requested
+
+
+def promote_console_member(config: ServerConfig, store: ServerStore, cookie: str,
+                           identity_id: str, requested_org: str | None = None) -> str:
+    """Authorize and update the role in one transaction on either console."""
+    with store.transaction() as db:
+        phase = foundation_phase(db)
+        store.lock_credential(db, cookie)
+        sess = session_for(config, cookie, store, db=db, lock_membership=True)
+        # The HTML console sends wiki-only sessions back through its login page.
+        if sess is None or (sess.is_engineer and requested_org is None):
+            raise HTTPException(401, "Sign-in required")
+        if phase == "active" and (sess.role != "founder" or sess.user_id is None):
+            raise HTTPException(403, "Named founder sign-in required")
+        if sess.is_engineer:
+            raise HTTPException(403, "Founder sign-in required")
+        org_id = scope_org(sess, requested_org or "")
+        if not org_id:
+            if requested_org is None:
+                raise HTTPException(403, "Sign in as a founder to manage members.")
+            raise HTTPException(400, "org_id is required")
+        if not store.set_identity_role(identity_id.strip(), org_id, "founder", db=db):
+            raise HTTPException(404, "That member is not in your organization.")
+        return org_id
 
 
 def _quota_page(exc: QuotaExceededError, back: str = "/ui") -> str:
@@ -309,20 +337,13 @@ def mount_ui(
         ``set_identity_role`` checks the target belongs to the caller's org, so this
         cannot reach across tenants even if a caller forges the id.
         """
-        sess = _session(manthana_admin)
-        if sess is None or sess.is_engineer:
-            return RedirectResponse(url="/ui/login", status_code=303)
-        org_id = sess.org_id
-        if org_id is None:
-            return HTMLResponse(
-                _page("Members", "<p class='warn'>Sign in as a founder to manage members.</p>"),
-                status_code=403,
-            )
-        if not store.set_identity_role(identity_id.strip(), org_id, "founder"):
-            return HTMLResponse(
-                _page("Members", "<p class='warn'>That member is not in your organization.</p>"),
-                status_code=404,
-            )
+        try:
+            promote_console_member(config, store, manthana_admin, identity_id)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/ui/login", status_code=303)
+            return HTMLResponse(_page("Members", f"<p class='warn'>{_e(exc.detail)}</p>"),
+                                status_code=exc.status_code)
         return RedirectResponse(url="/ui", status_code=303)
 
     @app.post("/ui/logout")

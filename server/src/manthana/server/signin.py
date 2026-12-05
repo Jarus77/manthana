@@ -677,8 +677,7 @@ def finish_link(
         uid = user.id
     if member is None or member.role != "founder":
         set_membership(db, actor.org_id, uid, "founder")
-    # Retain the receipt for the original credential's entire usable lifetime.
+    # A credential stays spent through expiry, even if its project ID is reused.
     db.add(AuthStateRow(id="founder:" + actor.binding, binding=actor.binding, consumed=True,
-                        expires_at=actor.credential_expiry, details={"uid": uid},
-                        org_id=actor.org_id))
+                        expires_at=actor.credential_expiry, details={}))
     return ActiveSession(uid, actor.org_id, "founder")

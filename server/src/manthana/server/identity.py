@@ -109,6 +109,8 @@ def provision_named_seat(db: Session, org_id: str, uid: str, role: str) -> None:
     _require_active(db)
     if not uid.strip() or uid != uid.strip() or role not in ROLES:
         raise ValueError("Provide a user ID and a founder or engineer role")
+    if uid.startswith("google:"):
+        raise ValueError("The google: prefix is reserved for Google subjects")
     if db.get(OrgRow, org_id, with_for_update=True) is None:
         raise ValueError("Unknown project")
     db.execute(text("INSERT INTO users (id,email,created_at) VALUES (:uid,'',:now) "
