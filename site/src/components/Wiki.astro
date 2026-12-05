@@ -1,0 +1,76 @@
+---
+import Ink from "./Ink.astro";
+---
+
+<section class="wiki wrap" id="wiki" aria-labelledby="wiki-title">
+  <div class="running">
+    <span>04 / The team wiki</span>
+    <span>v0.7.9 · Demo data</span>
+  </div>
+  <div class="wiki-heading">
+    <h2 id="wiki-title">
+      Read the <em>evidence.</em>
+    </h2>
+    <p>
+      One engineer tested video analysis on a shop-floor recording. Here’s the
+      article their session produced.
+    </p>
+  </div>
+  <div class="wiki-spread">
+    <figure class="wiki-print">
+      <a
+        href="/media/wiki.webp"
+        aria-label="Open the full-size demo wiki article"
+      >
+        <picture>
+          <source
+            media="(max-width:720px)"
+            srcset="/media/wiki-mobile.webp"
+            width="420"
+            height="680"
+          />
+          <img
+            src="/media/wiki.webp"
+            width="1100"
+            height="740"
+            loading="lazy"
+            alt="The pilot-video-ey-inprime project article, including its unreviewed status, findings and open questions"
+          />
+        </picture>
+      </a>
+      <figcaption>
+        Project article &nbsp; / &nbsp; pilot-video-ey-inprime
+      </figcaption>
+    </figure>
+    <aside class="wiki-margin">
+      <span class="margin-no">04</span>
+      <Ink kind="arrow" />
+      <p>Still waiting for a human review.</p>
+      <a href="/media/wiki.webp" class="ink-link">
+        View at full size ↗
+      </a>
+    </aside>
+  </div>
+  <details class="article-text">
+    <summary>Read the article as text</summary>
+    <article>
+      <h3>pilot-video-ey-inprime</h3>
+      <p>Unreviewed · 1 session · Revision 1</p>
+      <h4>What this is</h4>
+      <p>
+        A pilot project evaluating Gemini 2.5 Pro’s capability to perform
+        detailed video analysis for three financial underwriting tasks (business
+        premises, residential premises, post-disbursement asset verification)
+        using real video content.
+      </p>
+      <h4>Current state</h4>
+      <ul>
+        <li>Integrated the google-genai SDK with Vertex AI authentication.</li>
+        <li>Tested end-to-end analysis on a 5:26 convenience-store video.</li>
+        <li>The model returned structured JSON with inventory valuations.</li>
+      </ul>
+      <h4>Open questions / next steps</h4>
+      <p>Does fidelity hold on lower-resolution field footage?</p>
+    </article>
+  </details>
+</section>
