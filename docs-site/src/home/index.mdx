@@ -1,38 +1,34 @@
 ---
-title: A team wiki from coding sessions
-description: Turn released Claude Code and Codex sessions into a searchable team wiki. Follow a checkout decision back to the session that explains it.
+title: Manthana handbook
+description: Set up Manthana for a team or a single laptop. Find commands, privacy settings and help with sync.
 template: splash
 hero:
-  title: Turn your team’s coding sessions into a wiki.
-  tagline: Manthana reads Claude Code and Codex sessions on each engineer’s laptop. Released work becomes a record your team can search, question and correct.
+  tagline: Connect your laptop to the team wiki, choose which coding sessions to share, or run a wiki of your own.
 ---
-import ReleaseTimeline from '../../components/ReleaseTimeline.astro';
 
-## From one laptop to the next engineer
-
-<ReleaseTimeline />
-
-[Follow a session →](/product/)
-
-<div class="paired-notes not-content">
-<section>
-<h2>Ask why a decision was made</h2>
-<p>What happens if a payment times out? Ask the wiki, then follow a citation to the test that explains the answer.</p>
-<figure class="inline-digest">
-  <img src="/examples/evidence.webp" srcset="/examples/evidence.webp 1x, /examples/evidence@2x.webp 2x" width="568" height="89" loading="lazy" alt="Mira retried with the original key. The provider returned the first payment." />
-  <figcaption>Supporting session · Synthetic checkout test</figcaption>
-</figure>
-<a href="/team-wiki/#example">Explore the team wiki →</a>
+<div class="handbook-index not-content">
+<section id="pick-your-path" aria-labelledby="guides">
+  <h2 id="guides">Guides</h2>
+  <dl>
+    <dt><a href="/engineers/">Join a team</a></dt>
+    <dd>Use your invite to connect a laptop. See what gets shared and how to hold a session.</dd>
+    <dt><a href="/founders/">Set up a team wiki</a></dt>
+    <dd>Invite engineers, choose privacy settings and set a budget for your organization.</dd>
+    <dt><a href="/solo/">Run Manthana solo</a></dt>
+    <dd>Search your own work in a personal wiki that stays on your laptop.</dd>
+    <dt><a href="/self-hosting/">Host your own server</a></dt>
+    <dd>Deploy the server and web client behind HTTPS and keep them up to date.</dd>
+  </dl>
 </section>
-<section>
-<h2>Know what the team can read</h2>
-<p>Personal sessions stay on the laptop. Released work can identify its author to signed-in members of the organization.</p>
-<a href="/security/">See what gets shared →</a>
+<section id="look-up-the-details" aria-labelledby="reference">
+  <h2 id="reference">Reference</h2>
+  <ul>
+    <li><a href="/reference/architecture/">How Manthana works</a></li>
+    <li><a href="/reference/privacy/">Privacy and security</a></li>
+    <li><a href="/reference/cli/">CLI commands and flags</a></li>
+    <li><a href="/reference/environment/">Environment variables</a></li>
+  </ul>
+  <h2 id="something-missing-from-the-wiki">Troubleshooting</h2>
+  <p>If a session is missing, <a href="/troubleshooting/">check release, sync and server processing</a> in that order.</p>
 </section>
 </div>
-
-## Start with one project
-
-[Try the hosted pilot](https://api.latentspaces.in/) to invite your team. Manage the data and model budget on your own infrastructure with the [self-hosting guide](/self-hosting/), or [run solo](/solo/) for a personal wiki on your laptop.
-
-[Star on GitHub ↗](https://github.com/Jarus77/manthana)

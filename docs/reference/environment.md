@@ -1,14 +1,14 @@
 # Environment variables
 
-Two namespaces. `MANTHANA_*` (no `SERVER`) configures the **agent** on an
-engineer's laptop. `MANTHANA_SERVER_*` configures the **org server**.
+`MANTHANA_*` variables configure the agent on an engineer's laptop.
+`MANTHANA_SERVER_*` variables configure the org server.
 
-A ready-to-edit file with every server variable lives at
-[`../../.env.example`](../../.env.example) — `cp .env.example .env`, or run
-`manthana-server init .` to have it written for you without a repo checkout.
+The [`../../.env.example`](../../.env.example) file lists every server variable.
+Run `cp .env.example .env` to copy it. Without a repo checkout, run
+`manthana-server init .` to write the file.
 
-Boolean variables accept `1`, `true`, or `yes`; anything else (including unset)
-is false.
+Boolean variables accept `1`, `true`, or `yes`. Any other value, including an
+unset variable, is false.
 
 ---
 

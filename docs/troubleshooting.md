@@ -1,14 +1,14 @@
 # Troubleshooting
 
-Start here:
+Run the diagnostic command for the machine you're checking.
 
 ```bash
 manthana doctor            # engineer's laptop
 manthana-server doctor     # the org server
 ```
 
-Both exit non-zero on a critical failure, and both print more than they check —
-data counts, last sync time, backlog states. Read the whole output.
+Both commands exit non-zero on a critical failure. Read the full output for
+data counts, the last sync time and the state of the backlog.
 
 ---
 

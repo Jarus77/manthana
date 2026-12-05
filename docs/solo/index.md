@@ -1,14 +1,12 @@
 # Solo & independent use
 
-No company, no org server, no API key. Manthana runs entirely on your laptop and
-becomes a memory of your own work.
+You can keep a searchable record of your coding sessions on your own laptop.
+Solo setup works without a company account, an org server or an API key.
 
 ```bash
 curl -LsSf https://github.com/Jarus77/manthana/releases/latest/download/install.sh | sh
 manthana solo
 ```
-
-That's the whole setup.
 
 ## What `manthana solo` does
 

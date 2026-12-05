@@ -1,6 +1,7 @@
 # How Manthana works
 
-One page, read once. Every other page assumes this vocabulary.
+A session starts on an engineer's laptop. Follow it through capture and release
+to see how the team wiki gets its sources.
 
 ## The pipeline
 

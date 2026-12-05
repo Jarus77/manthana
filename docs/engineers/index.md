@@ -1,17 +1,15 @@
 # Manthana for engineers
 
-Someone sent you an invite. Here's what this is, what it does with your data, and
-the ten minutes of setup.
+If your team sent you an invite, setup takes about ten minutes.
 
 ## What it is
 
-Manthana watches the transcripts your AI coding tools already write, distills each
-finished session into a short structured digest, and — for the sessions you're
-willing to share — sends those digests to your team's server, where they become a
-small wiki your team can actually read.
+Manthana reads the transcripts your coding tools already write and turns each
+finished session into a short digest. The digests you release go to your team's
+server, where they feed the project wiki.
 
-You get something out of it locally too: a searchable memory of your own work,
-"you've solved this before" surfacing, and cost rollups.
+On your laptop, you can search past sessions, find earlier solutions to a
+problem and see how much your sessions cost.
 
 ## What it does with your data — the short version
 

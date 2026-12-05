@@ -2,19 +2,15 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
-/*
- * Manthana docs site.
- *
- * Astro + Starlight, built to a plain directory of static files (`dist/`) that
- * is served from S3 + CloudFront. There is no Node server at runtime: search is
- * a client-side Pagefind index generated at build time, and every page is
- * prerendered HTML.
- *
- * The theme is overridden down to the Wikimedia Codex tokens the org wiki uses
- * (see ../web/app/globals.css) so this reads as a sibling of the wiki. It is
- * LIGHT ONLY — ThemeProvider and ThemeSelect are replaced with light-only stubs
- * so there is no dark mode to accidentally engage.
- */
+import tokens from '../docs/brand/tokens.json' with { type: 'json' };
+
+const { light } = tokens.color;
+const declarations = Object.entries(tokens.bindings.starlight.color)
+  .map(([property, token]) => `${property}: ${light[token]};`);
+for (const [name, family] of Object.entries(tokens.fontFamily)) {
+  declarations.push(`--font-${name}: ${family};`);
+}
+
 export default defineConfig({
   // Feeds canonical tags and the sitemap, so it must be the hostname the site is
   // actually served from — CloudFront in front of a private S3 bucket, alongside
@@ -22,13 +18,27 @@ export default defineConfig({
   site: 'https://docs.latentspaces.in',
   trailingSlash: 'always',
   build: { format: 'directory' },
+  redirects: {
+    '/docs/': '/',
+    '/product/': 'https://latentspaces.in/#product',
+    '/team-wiki/': 'https://latentspaces.in/#wiki',
+    '/sources/': '/reference/architecture/',
+    '/security/': 'https://latentspaces.in/#trust',
+    '/open-source/': 'https://latentspaces.in/#open-source',
+    '/roadmap/': 'https://latentspaces.in/#product',
+  },
   integrations: [
     starlight({
       title: 'Manthana',
       description:
         'A searchable team wiki built from released Claude Code and Codex sessions.',
-      tagline: 'The wiki your team never had to write',
-      customCss: ['./src/styles/codex.css'],
+      favicon: '/favicon.svg',
+      head: [
+        { tag: 'style', content: `:root, :root[data-theme] { ${declarations.join(' ')} }` },
+        { tag: 'link', attrs: { rel: 'icon', href: '/favicon.ico', sizes: '16x16 32x32 48x48' } },
+        { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' } },
+      ],
+      customCss: ['./src/styles/marginalia.css'],
       // Expressive Code ships a light AND a dark syntax theme by default and
       // picks between them with a `prefers-color-scheme` media query — which
       // would put dark code blocks on this light page for anyone on a dark-mode
@@ -45,6 +55,7 @@ export default defineConfig({
           borderRadius: '0',
           borderColor: 'var(--border-subtle)',
           codeBackground: 'var(--neutral)',
+          codeFontFamily: 'var(--font-mono)',
           frames: { shadowColor: 'transparent' },
         },
       },
@@ -56,29 +67,11 @@ export default defineConfig({
         ThemeProvider: './src/components/LightThemeProvider.astro',
         ThemeSelect: './src/components/Empty.astro',
       },
-      social: [
-        {
-          icon: 'github',
-          label: 'GitHub',
-          href: 'https://github.com/Jarus77/manthana',
-        },
-      ],
-      editLink: {
-        baseUrl: 'https://github.com/Jarus77/manthana/edit/main/docs/',
-      },
       pagination: true,
       lastUpdated: false,
       credits: false,
       sidebar: [
-        { label: 'Documentation home', link: '/docs/' },
-        { label: 'Explore Manthana', items: [
-          { label: 'Product', link: '/product/' },
-          { label: 'Team wiki', link: '/team-wiki/' },
-          { label: 'Sources', link: '/sources/' },
-          { label: 'Security', link: '/security/' },
-          { label: 'Open source', link: '/open-source/' },
-          { label: 'Roadmap', link: '/roadmap/' },
-        ], collapsed: true },
+        { label: 'Documentation home', link: '/' },
         {
           label: 'Founders & admins',
           items: [
