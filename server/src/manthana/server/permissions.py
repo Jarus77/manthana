@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import time
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
@@ -25,11 +26,12 @@ from .auth import (
 )
 from .config import ServerConfig
 from .directory import foundation_phase
-from .store import ServerStore
+from .store import OrgNotFoundError, ServerStore
 from .tables import OrgRow, ProjectAuditRow, ProjectMembershipRow, UserRow
 
 _MEMBER = frozenset({"wiki.read", "wiki.teach", "room.read", "thread.write"})
 _FOUNDER = _MEMBER | {"oversight.read", "members.manage", "mine.start", "room.manage"}
+_AUDIT_ACTIONS = _FOUNDER | {"operator.maintain", "operator.purge"}
 _NESTED = {"room.read", "room.manage", "thread.write"}
 
 
@@ -165,10 +167,65 @@ def record_audit(db: Session, p: Principal, *, org_id: str, action: str, resourc
     """Flush only. The caller owns commit, including a fresh transaction for a denial."""
     if foundation_phase(db) != "active":
         raise HTTPException(403, "Project audit unavailable before activation")
-    if action not in _FOUNDER or outcome not in ("allow", "deny"):
+    if action not in _AUDIT_ACTIONS or outcome not in ("allow", "deny"):
         raise ValueError("Unknown audit action or outcome")
     db.add(ProjectAuditRow(id=uuid4().hex, created_at=datetime.now(UTC).isoformat(),
                            org_id=org_id, user_id=p.user_id, kind=p.kind, ingress=p.source,
                            action=action, resource=hashlib.sha256(resource.encode()).hexdigest(),
                            outcome=outcome, grant_ref=p.grant_ref))
     db.flush()
+
+
+@dataclass(frozen=True)
+class OperatorAction:
+    store: ServerStore
+    principal: Principal
+    action: str
+    route: str
+
+    def allow(self, db: Session, org_id: str, resource: str | None = None) -> None:
+        if foundation_phase(db) == "active":
+            if db.get(OrgRow, org_id, with_for_update={"read": True, "key_share": True}) is None:
+                raise OrgNotFoundError(f"Unknown project {org_id!r}")
+            record_audit(db, self.principal, org_id=org_id, action=self.action,
+                         resource=resource if resource is not None else self.route, outcome="allow")
+
+    @contextmanager
+    def transaction(self, org_id: str, resource: str | None = None) -> Iterator[Session]:
+        with self.store.transaction() as db:
+            # Lock the project before child rows, in the same order as tenant deletion.
+            self.allow(db, org_id, resource)
+            yield db
+
+    def admit(self, org_id: str) -> None:
+        with self.store.transaction() as db:
+            self.allow(db, org_id)
+
+    def start_maintenance(self, org_id: str) -> ServerStore:
+        # Record admission even for an empty batch and before any external I/O.
+        # Each subsequent commit (metering, publication, etc.) gets its own row.
+        self.admit(org_id)
+        return self.store.with_write_audit(lambda db: self.allow(db, org_id))
+
+
+def authorize_operator(store: ServerStore, config: ServerConfig, credential: str, *,
+                       action: str, route: str) -> OperatorAction:
+    principal = None
+    try:
+        with store.transaction() as db:
+            principal = resolve_principal(store, config, credential=credential, ingress="admin",
+                                          db=db)
+            if principal.kind != "operator":
+                raise HTTPException(403, "Operator credential required")
+    except HTTPException as exc:
+        if isinstance(exc, DeniedCredential):
+            principal = exc.principal
+        if principal is not None and principal.org_id:
+            with store.transaction() as db:
+                if foundation_phase(db) == "active" and can_attribute_denial(
+                    db, principal, principal.org_id
+                ):
+                    record_audit(db, principal, org_id=principal.org_id, action=action,
+                                 resource=route, outcome="deny")
+        raise
+    return OperatorAction(store, principal, action, route)

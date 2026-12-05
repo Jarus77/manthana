@@ -20,6 +20,8 @@ import hmac
 import json
 import logging
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -28,26 +30,27 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from manthana.schemas import CompactionAdapter, NoteKind
 from pydantic import BaseModel, ValidationError
+from sqlmodel import Session
 
 from .analyzer import analyze_counterfactual_costs
 from .ask import ask
 from .auth import (
     AuthError,
+    ExpiredProjectCredential,
     TeamClaims,
     issue_engineer_token,
     issue_founder_token,
     issue_team_token,
-    verify_engineer_token,
-    verify_founder_token,
+    matches_project_generation,
+    user_session_claims,
+    verify_project_token,
     verify_team_token,
-    verify_user_session,
 )
 from .config import ServerConfig
 from .console_api import mount_console_api, mount_console_write_api
 from .console_retired import mount_retired_console
 from .consolidate import consolidate_org, consolidate_provider_for, run_consolidation_pass
 from .digest import build_weekly_digest
-from .directory import foundation_phase
 from .enrich import (
     MAX_ITEMS,
     compare_enrichment,
@@ -63,7 +66,7 @@ from .metering import MeteredProvider, QuotaExceededError, month_key
 from .migrations.runner import SchemaMismatch, require_head
 from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
 from .overview import overview_provider_for, refresh_org_overviews, run_overview_pass
-from .permissions import record_audit, resolve_principal
+from .permissions import OperatorAction, authorize_operator
 from .purge import PurgeSelector, purge
 from .purge import delete_org as delete_org_tenant
 from .signup import mount_signup
@@ -380,14 +383,14 @@ def _create_app(
     app = FastAPI(title="Manthana Server", lifespan=lifespan)
     install_hardening(app, config)
 
-    def org_provider(org_id: str) -> LLMProvider:
+    def org_provider(org_id: str, usage_store: ServerStore = store) -> LLMProvider:
         # Per-org metered view of the shared provider: the org's cap override, or
         # the server default. Cheap per-request construction; enforcement raises
         # QuotaExceededError → the 429 handler below.
-        cap = store.get_org_quota(org_id)
+        cap = usage_store.get_org_quota(org_id)
         if cap is None:
             cap = config.llm_monthly_cap_usd
-        return MeteredProvider(provider, store, org_id, cap, purpose="founder")
+        return MeteredProvider(provider, usage_store, org_id, cap, purpose="founder")
 
     def privacy_open(org_id: str) -> bool:
         """True when this org waived anonymization (named, per-individual
@@ -406,10 +409,21 @@ def _create_app(
     def quota_exceeded(_request: Request, exc: QuotaExceededError) -> JSONResponse:
         return JSONResponse(status_code=429, content={"detail": str(exc)})
 
-    def require_admin(x_admin_token: Annotated[str, Header()] = "") -> None:
-        # constant-time comparison — admin token gates org/team/token mint + founder query
-        if not _ct_eq(x_admin_token, config.admin_token):
-            raise HTTPException(status_code=401, detail="invalid admin token")
+    def operator_access(action: str):
+        def authenticate(
+            request: Request, x_admin_token: Annotated[str, Header()] = "",
+        ) -> OperatorAction:
+            if len(request.headers.getlist("X-Admin-Token")) > 1:
+                raise HTTPException(401, "Ambiguous admin credential")
+            return authorize_operator(store, config, x_admin_token, action=action,
+                                      route=request.scope["route"].name)
+        return authenticate
+
+    provision = operator_access("members.manage")
+    maintain = operator_access("operator.maintain")
+    purge_access = operator_access("operator.purge")
+    inspect = operator_access("oversight.read")
+    mine = operator_access("mine.start")
 
     def require_founder_access(
         x_admin_token: Annotated[str, Header()] = "",
@@ -427,10 +441,24 @@ def _create_app(
         raise HTTPException(401, "Admin token or founder bearer token required")
 
     def require_founder_write(
-        session: Annotated[ConsoleSession, Depends(require_founder_access)],
-    ) -> ConsoleSession:
+        request: Request, session: Annotated[ConsoleSession, Depends(require_founder_access)],
+        x_admin_token: Annotated[str, Header()] = "",
+    ) -> ConsoleSession | OperatorAction:
         session.require_write()
+        if session.role == "admin":
+            return provision(request, x_admin_token)
         return session
+
+    @contextmanager
+    def provision_member(access: ConsoleSession | OperatorAction, org_id: str,
+                         resource: str) -> Iterator[Session]:
+        if isinstance(access, OperatorAction):
+            with access.transaction(org_id, resource) as db:
+                yield db
+        else:
+            access.check_org(org_id)
+            with store.transaction() as db:
+                yield db
 
     def require_team(authorization: Annotated[str, Header()] = "") -> TeamClaims:
         if not authorization.startswith("Bearer "):
@@ -477,44 +505,48 @@ def _create_app(
         return {"status": "not ready"}
 
     @app.post("/v1/admin/orgs")
-    def create_org(body: CreateOrg, _: Annotated[None, Depends(require_admin)]) -> dict[str, str]:
-        store.create_org(body.org_id, body.name)
+    def create_org(
+        body: CreateOrg, op: Annotated[OperatorAction, Depends(provision)],
+    ) -> dict[str, str]:
+        with store.transaction() as db:
+            store.create_org(body.org_id, body.name, db=db)
+            op.allow(db, body.org_id)
         return {"created": body.org_id}
 
     @app.post("/v1/admin/teams")
-    def create_team(body: CreateTeam, _: Annotated[None, Depends(require_admin)]) -> dict[str, str]:
-        store.create_team(body.team_id, body.org_id, body.name)
+    def create_team(
+        body: CreateTeam, op: Annotated[OperatorAction, Depends(provision)],
+    ) -> dict[str, str]:
+        with op.transaction(body.org_id, body.team_id) as db:
+            store.create_team(body.team_id, body.org_id, body.name, db=db)
         return {"created": body.team_id}
 
     @app.post("/v1/admin/tokens")
-    def mint_token(body: MintToken, _: Annotated[None, Depends(require_admin)]) -> dict[str, str]:
-        token = issue_team_token(
-            config.jwt_secret, org_id=body.org_id, team_id=body.team_id, actor=body.actor,
-            generation=store.project_generation(body.org_id),
-        )
+    def mint_token(
+        body: MintToken, op: Annotated[OperatorAction, Depends(provision)],
+    ) -> dict[str, str]:
+        with store.transaction() as db:
+            token = issue_team_token(
+                config.jwt_secret, org_id=body.org_id, team_id=body.team_id, actor=body.actor,
+                generation=store.project_generation(body.org_id, db=db),
+            )
+            op.allow(db, body.org_id, token)
         return {"token": token}
 
     @app.post("/v1/admin/invites")
     def create_invite(
-        body: CreateInvite, x_admin_token: Annotated[str, Header()] = "",
+        body: CreateInvite, op: Annotated[OperatorAction, Depends(provision)],
     ) -> dict[str, Any]:
         """Mint an onboarding invite the engineer redeems for a team token (so the token
         never travels in Slack). ``actor`` bound = single-engineer; ``actor`` null = open
         team invite (engineer supplies their email at redemption)."""
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
-        with store.transaction() as db:
-            principal = resolve_principal(store, config, credential=x_admin_token,
-                                          ingress="admin", db=db)
-            if principal.kind != "operator":
-                raise HTTPException(401, "invalid admin token")
+        with op.transaction(body.org_id, code) as db:
             store.create_invite(
                 code, org_id=body.org_id, team_id=body.team_id, actor=body.actor,
                 uses=max(1, body.uses), expires_at=expires, db=db,
             )
-            if foundation_phase(db) == "active":
-                record_audit(db, principal, org_id=body.org_id, action="members.manage",
-                             resource=code, outcome="allow")
         return {"code": code, "expires_at": expires.isoformat(), "actor": body.actor}
 
     @app.post("/v1/enroll")
@@ -734,8 +766,9 @@ def _create_app(
 
     @app.get("/v1/admin/audit")
     def audit(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
+        op.admit(org_id)
         rows = store.list_founder_audit(org_id)
         return {
             "entries": [
@@ -753,21 +786,23 @@ def _create_app(
 
     @app.post("/v1/admin/founder-tokens")
     def mint_founder_token(
-        body: FounderTokenBody, _: Annotated[None, Depends(require_admin)]
+        body: FounderTokenBody, op: Annotated[OperatorAction, Depends(provision)]
     ) -> dict[str, str]:
         """Mint an org-scoped founder token (hosted onboarding: one per customer org).
         Grants that org's console/query/digest view — and only that org's."""
-        token = issue_founder_token(
-            config.jwt_secret, org_id=body.org_id,
-            expires_days=max(1, body.expires_days),
-            generation=store.project_generation(body.org_id),
-        )
+        with store.transaction() as db:
+            token = issue_founder_token(
+                config.jwt_secret, org_id=body.org_id,
+                expires_days=max(1, body.expires_days),
+                generation=store.project_generation(body.org_id, db=db),
+            )
+            op.allow(db, body.org_id, token)
         return {"token": token, "org_id": body.org_id}
 
     @app.post("/v1/engineer-tokens")
     def mint_engineer_token(
         body: EngineerTokenBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_write)],
+        access: Annotated[ConsoleSession | OperatorAction, Depends(require_founder_write)],
     ) -> dict[str, str]:
         """Mint a wiki login for one named engineer.
 
@@ -777,21 +812,21 @@ def _create_app(
         own org (``require_founder_access`` + ``check_org``), and it grants the
         WIKI only — read and teach, never the oversight surfaces.
         """
-        session.check_org(body.org_id)
-        actor = body.actor.strip()
-        if not actor:
-            raise HTTPException(status_code=422, detail="actor is required")
-        token = issue_engineer_token(
-            config.jwt_secret, org_id=body.org_id, actor=actor,
-            expires_days=max(1, body.expires_days),
-            generation=store.project_generation(body.org_id),
-        )
+        with provision_member(access, body.org_id, body.actor) as db:
+            actor = body.actor.strip()
+            if not actor:
+                raise HTTPException(status_code=422, detail="actor is required")
+            token = issue_engineer_token(
+                config.jwt_secret, org_id=body.org_id, actor=actor,
+                expires_days=max(1, body.expires_days),
+                generation=store.project_generation(body.org_id, db=db),
+            )
         return {"token": token, "org_id": body.org_id, "actor": actor}
 
     @app.post("/v1/founder/invites")
     def founder_create_invite(
         body: FounderInviteBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_write)],
+        access: Annotated[ConsoleSession | OperatorAction, Depends(require_founder_write)],
     ) -> dict[str, Any]:
         """Mint an onboarding invite for the founder's OWN org.
 
@@ -801,14 +836,14 @@ def _create_app(
         tenant). Same output an engineer redeems at /v1/enroll; the token never
         travels, only the code.
         """
-        session.check_org(body.org_id)
         team_id = (body.team_id or "").strip() or "core"
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
-        store.create_invite(
-            code, org_id=body.org_id, team_id=team_id, actor=body.actor,
-            uses=max(1, body.uses), expires_at=expires,
-        )
+        with provision_member(access, body.org_id, code) as db:
+            store.create_invite(
+                code, org_id=body.org_id, team_id=team_id, actor=body.actor,
+                uses=max(1, body.uses), expires_at=expires, db=db,
+            )
         return {
             "code": code,
             "team_id": team_id,
@@ -840,13 +875,13 @@ def _create_app(
     @app.post("/v1/founder/invites/revoke")
     def founder_revoke_invite(
         body: FounderRevokeInviteBody,
-        session: Annotated[ConsoleSession, Depends(require_founder_write)],
+        access: Annotated[ConsoleSession | OperatorAction, Depends(require_founder_write)],
     ) -> dict[str, Any]:
         """Revoke one of the founder's own org's invites. A code from another org
         (or an unknown one) is a 404 — never a signal that it exists elsewhere."""
-        session.check_org(body.org_id)
-        if not store.revoke_invite(body.code, org_id=body.org_id):
-            raise HTTPException(status_code=404, detail="no such invite in this org")
+        with provision_member(access, body.org_id, body.code) as db:
+            if not store.revoke_invite(body.code, org_id=body.org_id, db=db):
+                raise HTTPException(status_code=404, detail="no such invite in this org")
         return {"revoked": body.code}
 
     @app.get("/v1/founder/digest")
@@ -894,9 +929,10 @@ def _create_app(
 
     @app.get("/v1/admin/usage")
     def llm_usage(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
         """Month-by-month server-side LLM usage for an org, plus its effective cap."""
+        op.admit(org_id)
         override = store.get_org_quota(org_id)
         cap = override if override is not None else config.llm_monthly_cap_usd
         # Read spend from the same row MeteredProvider gates on, so this endpoint
@@ -936,7 +972,7 @@ def _create_app(
 
     @app.get("/v1/admin/enrichment")
     def enrichment_status(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
         """Enrichment backlog for an org, and the digests that are stuck.
 
@@ -945,6 +981,7 @@ def _create_app(
         that state is observable, including the ones that aged out ("abandoned")
         and will never be retried.
         """
+        op.admit(org_id)
         rows = store.list_enrichment_state(org_id)
         return {
             "org_id": org_id,
@@ -966,17 +1003,18 @@ def _create_app(
 
     @app.post("/v1/admin/enrichment/run")
     def enrichment_run(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, Any]:
         """Run one enrichment pass for a single org now, instead of waiting for the
         background interval. Same bounded batch and same metering."""
+        work = op.start_maintenance(org_id)
         stats = enrich_org(
-            store,
+            work,
             object_store,
-            org_provider(org_id) if enrich_provider is None
+            org_provider(org_id, work) if enrich_provider is None
             else MeteredProvider(
-                enrich_provider, store, org_id,
-                store.get_org_quota(org_id) or config.llm_monthly_cap_usd,
+                enrich_provider, work, org_id,
+                work.get_org_quota(org_id) or config.llm_monthly_cap_usd,
                 purpose="enrich",
             ),
             config,
@@ -988,7 +1026,7 @@ def _create_app(
     @app.post("/v1/admin/enrichment/retry")
     def enrichment_retry(
         org_id: str,
-        _: Annotated[None, Depends(require_admin)],
+        op: Annotated[OperatorAction, Depends(maintain)],
         limit: int = 200,
         include_without_input: bool = False,
     ) -> dict[str, Any]:
@@ -1002,9 +1040,11 @@ def _create_app(
         un-abandoning re-enters the metered queue, and a big backlog should
         drain in deliberate slices against the org's cap.
         """
-        ids = store.reset_abandoned_enrichment(
-            org_id, only_with_input=not include_without_input, limit=min(max(1, limit), 500)
-        )
+        with op.transaction(org_id) as db:
+            ids = store.reset_abandoned_enrichment(
+                org_id, only_with_input=not include_without_input,
+                limit=min(max(1, limit), 500), db=db
+            )
         return {"reset": len(ids), "ids": ids}
 
     def _monthly_projection(org_id: str, cost_per_token: float) -> dict[str, Any] | None:
@@ -1047,7 +1087,7 @@ def _create_app(
 
     @app.post("/v1/admin/enrichment/compare")
     def enrichment_compare(
-        body: CompareEnrichmentBody, _: Annotated[None, Depends(require_admin)]
+        body: CompareEnrichmentBody, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, Any]:
         """DRY RUN a candidate enrichment model against the stored (production)
         output for the same real sessions. Writes NOTHING.
@@ -1069,15 +1109,16 @@ def _create_app(
         except ValueError as exc:  # unknown provider name → the caller's mistake
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        cap = store.get_org_quota(body.org_id)
+        work = op.start_maintenance(body.org_id)
+        cap = work.get_org_quota(body.org_id)
         items = compare_enrichment(
-            store,
+            work,
             object_store,
             config,
             body.org_id,
             provider=MeteredProvider(
                 make_enrich_provider(candidate_config),
-                store,
+                work,
                 body.org_id,
                 cap if cap is not None else config.llm_monthly_cap_usd,
                 purpose="compare",
@@ -1103,10 +1144,11 @@ def _create_app(
 
     @app.get("/v1/admin/consolidation")
     def consolidation_status(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
         """Consolidation backlog for an org: what's waiting to become notes, what
         got stuck, and the current note counts by status."""
+        op.admit(org_id)
         notes = store.query_notes(org_id, exclude_superseded=False)
         by_status: dict[str, int] = {}
         for n in notes:
@@ -1132,16 +1174,17 @@ def _create_app(
 
     @app.post("/v1/admin/consolidation/run")
     def consolidation_run(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, Any]:
         """Run one consolidation pass for a single org now, instead of waiting for
         the background interval. Same bounded batch and same metering."""
+        work = op.start_maintenance(org_id)
         inner = consolidate_provider if consolidate_provider is not None else provider
         stats = consolidate_org(
-            store,
+            work,
             MeteredProvider(
-                inner, store, org_id,
-                store.get_org_quota(org_id) or config.llm_monthly_cap_usd,
+                inner, work, org_id,
+                work.get_org_quota(org_id) or config.llm_monthly_cap_usd,
                 purpose="consolidate",
             ),
             config,
@@ -1152,7 +1195,7 @@ def _create_app(
 
     @app.get("/v1/admin/overview")
     def overview_status(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
         """Why each project does or does not have an article.
 
@@ -1167,6 +1210,7 @@ def _create_app(
         absence: it is what a project looks like before its first pass, and it is
         also what a project looks like when the pass is silently skipping it.
         """
+        op.admit(org_id)
         described = {
             n.scope.removeprefix("project:")
             for n in store.query_notes(
@@ -1206,17 +1250,18 @@ def _create_app(
 
     @app.post("/v1/admin/overview/run")
     def overview_run(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, Any]:
         """Run one overview pass for a single org now, instead of waiting out the
         hour-long interval. Same bounds, same metering, same skip rules — so a
         project the background pass would skip is skipped here too."""
+        work = op.start_maintenance(org_id)
         inner = overview_provider if overview_provider is not None else provider
         stats = refresh_org_overviews(
-            store,
+            work,
             MeteredProvider(
-                inner, store, org_id,
-                store.get_org_quota(org_id) or config.llm_monthly_cap_usd,
+                inner, work, org_id,
+                work.get_org_quota(org_id) or config.llm_monthly_cap_usd,
                 purpose="overview",
             ),
             config,
@@ -1227,7 +1272,7 @@ def _create_app(
 
     @app.post("/v1/admin/overview/retry")
     def overview_retry(
-        org_id: str, project: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, project: str, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, Any]:
         """Put one project back in the queue by forgetting what the pass decided.
 
@@ -1238,15 +1283,17 @@ def _create_app(
         one project on purpose: clearing an org wholesale would re-price every
         description it already paid for.
         """
+        with op.transaction(org_id, project) as db:
+            cleared = store.clear_overview_state(org_id, project, db=db)
         return {
             "org_id": org_id,
             "project": project,
-            "cleared": store.clear_overview_state(org_id, project),
+            "cleared": cleared,
         }
 
     @app.post("/v1/admin/purge")
     def purge_compactions(
-        body: PurgeBody, _: Annotated[None, Depends(require_admin)]
+        body: PurgeBody, op: Annotated[OperatorAction, Depends(purge_access)]
     ) -> dict[str, Any]:
         """Purge compactions for an org — DRY RUN unless ``confirm`` is true.
 
@@ -1277,8 +1324,9 @@ def _create_app(
                     "self_generated, or structural_junk"
                 ),
             )
+        work = op.start_maintenance(body.org_id)
         report = purge(
-            store, object_store, org_id=body.org_id, selector=selector,
+            work, object_store, org_id=body.org_id, selector=selector,
             confirm=body.confirm, actor="admin",
         )
         if report.error:
@@ -1290,7 +1338,7 @@ def _create_app(
 
     @app.post("/v1/admin/delete-org")
     def delete_org_endpoint(
-        body: DeleteOrgBody, _: Annotated[None, Depends(require_admin)]
+        body: DeleteOrgBody, op: Annotated[OperatorAction, Depends(purge_access)]
     ) -> dict[str, Any]:
         """Delete an entire tenant — DRY RUN unless ``confirm`` is true.
 
@@ -1303,8 +1351,10 @@ def _create_app(
         than the org row, and a POST that must carry ``confirm`` in a body is much
         harder to fire by accident than a URL someone can curl from history.
         """
+        op.admit(body.org_id)
         report = delete_org_tenant(
-            store, object_store, org_id=body.org_id, confirm=body.confirm, actor="admin"
+            store, object_store, org_id=body.org_id, confirm=body.confirm, actor="admin",
+            grant_ref=op.principal.grant_ref,
         )
         if not report.found:
             raise HTTPException(status_code=404, detail=report.error)
@@ -1316,9 +1366,12 @@ def _create_app(
 
     @app.get("/v1/admin/purge-audit")
     def purge_audit(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
         """The org's purge audit trail — dry runs and confirmed deletes alike."""
+        with store.transaction() as db:
+            if not store.is_project_retired(org_id, db=db):
+                op.allow(db, org_id)
         return {
             "entries": [
                 {
@@ -1337,27 +1390,29 @@ def _create_app(
 
     @app.put("/v1/admin/orgs/{org_id}/privacy")
     def set_privacy(
-        org_id: str, body: SetPrivacyBody, _: Annotated[None, Depends(require_admin)]
+        org_id: str, body: SetPrivacyBody, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, str]:
         """Set an org's privacy posture: 'open' (named, per-individual) or 'k_anon'."""
         if body.mode not in ("open", "k_anon"):
             raise HTTPException(status_code=422, detail="mode must be 'open' or 'k_anon'")
-        store.set_org_privacy(org_id, body.mode)
+        with op.transaction(org_id) as db:
+            store.set_org_privacy(org_id, body.mode, db=db)
         return {"org_id": org_id, "mode": body.mode}
 
     @app.put("/v1/admin/orgs/{org_id}/quota")
     def set_quota(
-        org_id: str, body: SetQuotaBody, _: Annotated[None, Depends(require_admin)]
+        org_id: str, body: SetQuotaBody, op: Annotated[OperatorAction, Depends(maintain)]
     ) -> dict[str, Any]:
         """Set (or clear, with null) the org's monthly LLM budget override."""
         if body.monthly_cap_usd is not None and body.monthly_cap_usd < 0:
             raise HTTPException(status_code=422, detail="monthly_cap_usd must be >= 0")
-        store.set_org_quota(org_id, body.monthly_cap_usd)
+        with op.transaction(org_id) as db:
+            store.set_org_quota(org_id, body.monthly_cap_usd, db=db)
         return {"org_id": org_id, "monthly_cap_usd": body.monthly_cap_usd}
 
     @app.post("/v1/admin/revoke-token")
     def revoke_token(
-        body: RevokeTokenBody, _: Annotated[None, Depends(require_admin)]
+        body: RevokeTokenBody, op: Annotated[OperatorAction, Depends(provision)]
     ) -> dict[str, Any]:
         """Kill one JWT without rotating the shared secret (which would log out
         every engineer, agent, and founder at once). The token is stored ONLY as a
@@ -1367,41 +1422,44 @@ def _create_app(
         token = body.token.strip()
         if not token:
             raise HTTPException(status_code=422, detail="token is required")
-        # Best-effort provenance for the audit view — try each scope, ignore
-        # failures. A token that no longer verifies is still revoked by its hash.
-        actor = org = scope = expires = None
-        for verify, sc in (
-            (verify_team_token, "agent"),
-            (verify_founder_token, "founder"),
-            (verify_engineer_token, "engineer"),
-            (verify_user_session, "user"),
-        ):
-            try:
-                claims = verify(config.jwt_secret, token)
-            except AuthError:
-                continue
-            scope = sc
-            org = getattr(claims, "org_id", None)
-            actor = getattr(claims, "user_id", None) or getattr(claims, "actor", None)
-            break
-        # exp is informational; pull it without failing on a bad token.
+        # Expired grants retain their signed audit attribution, but revocation of
+        # an expired session still targets only the exact credential supplied.
+        expired = False
         try:
-            import jwt as _jwt
-
-            payload = _jwt.decode(token, options={"verify_signature": False})
-            expires = payload.get("exp")
-            if isinstance(expires, int | float):
-                expires = datetime.fromtimestamp(expires, tz=UTC).isoformat()
-        except Exception:  # noqa: BLE001 - provenance only, never blocks revocation
-            expires = None
-        fp = store.revoke_token(
-            token, reason=body.reason, revoked_by="admin",
-            actor=actor, org_id=org, scope=scope, expires_at=expires, exact_only=scope is None,
-        )
+            payload = verify_project_token(config.jwt_secret, token)
+        except ExpiredProjectCredential as exc:
+            payload = exc.claims
+            expired = True
+        except AuthError:
+            payload = {}
+        scope = payload.get("scope")
+        if scope == "user":
+            try:
+                user_session_claims(payload)
+            except AuthError:
+                scope = None
+        org = payload.get("org") if scope else None
+        actor = payload.get("sub") if scope in {"engineer", "agent", "user"} else None
+        expires = None
+        if "exp" in payload:
+            try:
+                expires = datetime.fromtimestamp(payload["exp"], tz=UTC).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass
+        with store.transaction() as db:
+            fp = store.revoke_token(
+                token, reason=body.reason, revoked_by=f"admin:{op.principal.grant_ref}",
+                actor=actor, org_id=org, scope=scope, expires_at=expires,
+                exact_only=expired or scope is None, db=db,
+            )
+            # A malformed grant has only the global blocklist record. Never attach
+            # a retired generation's revocation to its replacement project.
+            if org and matches_project_generation(db, org, payload.get("generation")):
+                op.allow(db, org, token)
         return {"revoked": True, "fingerprint": fp, "scope": scope, "org_id": org}
 
     @app.get("/v1/admin/revoked-tokens")
-    def revoked_tokens(_: Annotated[None, Depends(require_admin)]) -> dict[str, Any]:
+    def revoked_tokens(_: Annotated[OperatorAction, Depends(inspect)]) -> dict[str, Any]:
         """The revocation audit log — hashes and best-effort provenance, never tokens."""
         return {
             "revoked": [
@@ -1420,29 +1478,31 @@ def _create_app(
 
     @app.get("/v1/admin/router-analysis")
     def router_analysis(
-        org_id: str, _: Annotated[None, Depends(require_admin)]
+        org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
     ) -> dict[str, Any]:
         """Counterfactual cost: what released sessions would cost on cheaper tiers, with
         an estimated saving from routing the low-risk ones one tier down."""
+        op.admit(org_id)
         return analyze_counterfactual_costs(store, org_id).as_dict()
 
     @app.get("/v1/admin/digest")
     def weekly_digest(
         org_id: str,
-        _: Annotated[None, Depends(require_admin)],
+        op: Annotated[OperatorAction, Depends(inspect)],
         since: str = "",
         until: str = "",
     ) -> dict[str, Any]:
         """Founder weekly digest (last 7 days by default) composed from the founder-query
         pipeline; k-anon-insufficient sections are omitted."""
+        work = op.start_maintenance(org_id)
         return build_weekly_digest(
-            store, config, org_id=org_id, provider=org_provider(org_id),
+            work, config, org_id=org_id, provider=org_provider(org_id, work),
             since=since or None, until=until or None,
         ).as_dict()
 
     @app.post("/v1/admin/mine-skills")
     def mine_skills(
-        body: MineSkillsBody, _: Annotated[None, Depends(require_admin)]
+        body: MineSkillsBody, op: Annotated[OperatorAction, Depends(mine)]
     ) -> dict[str, Any]:
         """Cross-engineer org mining over released compactions. k-anonymized
         (>=K_ANON_FLOOR distinct contributors; names dropped). Proposals are enqueued
@@ -1454,7 +1514,8 @@ def _create_app(
         stays synchronous (scripted callers want the result, and quota exhaustion must
         still surface as 429); the console's button runs the same work in the
         background, since a browser sits behind a gateway timeout."""
-        run = run_mining(store, config, body.org_id, provider=org_provider(body.org_id))
+        work = op.start_maintenance(body.org_id)
+        run = run_mining(work, config, body.org_id, provider=org_provider(body.org_id, work))
         if run.state == QUOTA:
             raise HTTPException(status_code=429, detail=run.detail)
         if run.state == FAILED:

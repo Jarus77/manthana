@@ -252,12 +252,15 @@ def test_engineer_cannot_mint_tokens_for_the_team() -> None:
 
 
 # ── tenant isolation still holds for the new role ────────────────────────
-def test_engineer_is_locked_to_their_own_org() -> None:
+@pytest.mark.parametrize("named", [False, True], ids=["legacy", "named"])
+def test_engineer_is_locked_to_their_own_org(named: bool) -> None:
     client, store, config = _make()
     _seed(store)
     store.create_org("o2", "Other")
     store.upsert_note(_note("kn-9", org_id="o2", title="Other org's secret"))
-    _login(client, named_member_token(store, config.jwt_secret, "o1", ENG, "engineer"))
+    token = (named_member_token(store, config.jwt_secret, "o1", ENG, "engineer")
+             if named else _engineer(config))
+    _login(client, token)
     home = client.get("/ui/home?org_id=o2")
     assert home.status_code == 200 and "Other org's secret" not in home.text
     assert client.get("/ui/note/kn-9?org_id=o2").status_code == 404
@@ -266,7 +269,7 @@ def test_engineer_is_locked_to_their_own_org() -> None:
         "/ui/note/edit",
         data={"org_id": "o2", "note_id": "kn-9", "title": "hijacked", "body": "x"},
     )
-    assert resp.status_code == 404
+    assert resp.status_code == (404 if named else 403)
     untouched = store.get_note("kn-9", "o2")
     assert untouched is not None and untouched.title == "Other org's secret"
 

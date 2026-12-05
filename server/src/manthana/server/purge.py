@@ -312,14 +312,15 @@ def purge(
         )
         return report
 
-    deleted, vectors = store.delete_compactions(org_id, ids)
-    report.deleted = deleted
-    report.blobs_deleted = len(keys)
-    report.vectors_deleted = vectors
-    report.audit_id = store.record_purge_audit(
-        org_id=org_id, dry_run=False, matched=len(matched), deleted=deleted,
-        selector=selector.as_dict(), sample_ids=ids[:_SAMPLE_SIZE], actor=actor,
-    )
+    with store.transaction() as db:
+        deleted, vectors = store.delete_compactions(org_id, ids, db=db)
+        report.deleted = deleted
+        report.blobs_deleted = len(keys)
+        report.vectors_deleted = vectors
+        report.audit_id = store.record_purge_audit(
+            org_id=org_id, dry_run=False, matched=len(matched), deleted=deleted,
+            selector=selector.as_dict(), sample_ids=ids[:_SAMPLE_SIZE], actor=actor, db=db,
+        )
     return report
 
 
@@ -358,6 +359,7 @@ def delete_org(
     org_id: str,
     confirm: bool = False,
     actor: str = "admin",
+    grant_ref: str | None = None,
 ) -> DeleteOrgReport:
     """Delete an entire tenant — org, teams, people, sessions, notes, everything.
 
@@ -387,7 +389,7 @@ def delete_org(
     if not confirm:
         report.audit_id = store.record_purge_audit(
             org_id=org_id, dry_run=True, matched=report.total(), deleted=0,
-            selector={"delete_org": True}, sample_ids=[], actor=actor,
+            selector={"delete_org": True}, sample_ids=[], actor=actor, grant_ref=grant_ref,
         )
         return report
 
@@ -400,7 +402,7 @@ def delete_org(
         )
         report.audit_id = store.record_purge_audit(
             org_id=org_id, dry_run=False, matched=report.total(), deleted=0,
-            selector={"delete_org": True}, sample_ids=[], actor=actor,
+            selector={"delete_org": True}, sample_ids=[], actor=actor, grant_ref=grant_ref,
             error=report.error,
         )
         return report
@@ -412,7 +414,7 @@ def delete_org(
         total = sum(deleted.values())
         report.audit_id = store.record_purge_audit(
             org_id=org_id, dry_run=False, matched=total, deleted=total,
-            selector={"delete_org": True}, sample_ids=[], actor=actor, db=db,
+            selector={"delete_org": True}, sample_ids=[], actor=actor, grant_ref=grant_ref, db=db,
         )
     report.counts = deleted
     report.blobs_deleted = len(keys)

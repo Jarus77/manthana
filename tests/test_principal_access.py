@@ -175,10 +175,15 @@ def test_member_write_authorization_holds_membership_through_commit(head_store):
 
 
 @contextmanager
-def fail_audit_insert(store):
+def fail_audit_insert(store, *, after=0):
+    inserts = 0
+
     def audit_failure(conn, cursor, statement, parameters, context, executemany):
+        nonlocal inserts
         if statement.lower().startswith("insert into project_audit"):
-            raise RuntimeError("audit unavailable")
+            inserts += 1
+            if inserts > after:
+                raise RuntimeError("audit unavailable")
 
     event.listen(store.engine, "before_cursor_execute", audit_failure)
     try:
@@ -210,6 +215,99 @@ def test_operator_invite_and_audit_commit_together(head_store):
         "one", None, "operator", "admin", "members.manage", "allow",
         store.token_fingerprint(CONFIG.admin_token), sha256(code.encode()).hexdigest(),
     )
+
+
+@pytest.mark.parametrize("requested_org", ["one", "two"])
+def test_admin_invite_denial_uses_verified_project(head_store, requested_org):
+    for org in ("one", "two"):
+        head_store.create_org(org, org)
+    token = issue_founder_token(CONFIG.jwt_secret, org_id="one")
+    expired = issue_founder_token(CONFIG.jwt_secret, org_id="one", expires_days=-1)
+    client = TestClient(create_app(CONFIG, head_store, InMemoryObjectStore(), ScriptedProvider([])))
+
+    def invite(credential):
+        return client.post("/v1/admin/invites", headers={"X-Admin-Token": credential},
+                           json={"org_id": requested_org, "team_id": "core"})
+
+    assert invite(token).status_code == 403
+    head_store.revoke_token(token)
+    assert invite(token).status_code == 401
+    assert invite(expired).status_code == 401
+    assert invite("invalid").status_code == 401
+    assert not head_store.list_invites(requested_org)
+    with head_store.transaction() as db:
+        rows = db.execute(text(
+            "SELECT org_id, kind, ingress, action, outcome, grant_ref FROM project_audit"
+        )).all()
+    assert sorted(tuple(row) for row in rows) == sorted(
+        ("one", "legacy", "admin", "members.manage", "deny", head_store.token_fingerprint(grant))
+        for grant in (token, token, expired)
+    )
+
+
+def test_operator_provisioning_and_maintenance_commit_with_audit(head_store):
+    store = head_store
+    client = TestClient(create_app(CONFIG, store, InMemoryObjectStore(), ScriptedProvider([])),
+                        raise_server_exceptions=False)
+    headers = {"X-Admin-Token": CONFIG.admin_token}
+    token = issue_founder_token(CONFIG.jwt_secret, org_id="one")
+    routes = [
+        ("POST", "orgs", {"org_id": "one", "name": "One"}, lambda: store.get_org("one")),
+        ("POST", "teams", {"org_id": "one", "team_id": "core", "name": "Core"},
+         lambda: store.list_teams("one")),
+        ("POST", "tokens", {"org_id": "one", "team_id": "core", "actor": "a"}, None),
+        ("POST", "founder-tokens", {"org_id": "one"}, None),
+        ("PUT", "orgs/one/privacy", {"mode": "open"}, lambda: store.get_org_privacy("one")),
+        ("PUT", "orgs/one/quota", {"monthly_cap_usd": 1}, lambda: store.get_org_quota("one")),
+        ("POST", "revoke-token", {"token": token}, lambda: store.is_token_revoked(token)),
+    ]
+    for method, path, body, changed in routes:
+        url = f"/v1/admin/{path}"
+        with fail_audit_insert(store):
+            response = client.request(method, url, headers=headers, json=body)
+        assert response.status_code == 500, path
+        assert "token" not in response.text
+        if changed:
+            assert not changed(), path
+        assert client.request(method, url, headers=headers, json=body).status_code == 200
+        if changed:
+            assert changed(), path
+    with store.transaction() as db:
+        rows = db.execute(text("SELECT * FROM project_audit")).mappings().all()
+    assert len(rows) == len(routes)
+    assert all((r["org_id"], r["kind"], r["user_id"], r["ingress"], r["outcome"], r["grant_ref"])
+               == ("one", "operator", None, "admin", "allow",
+                   store.token_fingerprint(CONFIG.admin_token)) for r in rows)
+    assert CONFIG.admin_token not in repr(rows) and token not in repr(rows)
+
+
+def test_each_operator_maintenance_write_requires_its_own_audit(head_store):
+    from test_enrichment import _pending
+
+    store = head_store
+    store.create_org("one", "One")
+    store.ingest_compaction(_pending(), org_id="one", team_id="core")
+    client = TestClient(create_app(CONFIG, store, InMemoryObjectStore(), ScriptedProvider([])))
+    url = "/v1/admin/enrichment/run?org_id=one"
+    headers = {"X-Admin-Token": CONFIG.admin_token}
+    with fail_audit_insert(store, after=1), pytest.raises(RuntimeError, match="audit unavailable"):
+        client.post(url, headers=headers)
+    assert store.get_enrichment_state("one", "c1") is None
+    assert client.post(url, headers=headers).json()["waiting"] == 1
+    assert store.get_enrichment_state("one", "c1").state == "waiting"
+    with store.transaction() as db:
+        assert db.execute(text("SELECT count(*) FROM project_audit WHERE kind='operator' "
+                               "AND org_id='one' AND outcome='allow'")).scalar_one() == 3
+
+
+def test_operator_revoking_expired_grant_requires_audit(head_store):
+    head_store.create_org("one", "One")
+    token = issue_founder_token(CONFIG.jwt_secret, org_id="one", expires_days=-1)
+    client = TestClient(create_app(CONFIG, head_store, InMemoryObjectStore(), ScriptedProvider([])))
+    headers = {"X-Admin-Token": CONFIG.admin_token}
+    with fail_audit_insert(head_store), pytest.raises(RuntimeError, match="audit unavailable"):
+        client.post("/v1/admin/revoke-token", headers=headers, json={"token": token})
+    assert not head_store.is_token_revoked(token)
 
 
 def test_promotion_audit_is_atomic_and_denial_precedes_target_access(head_store, monkeypatch):

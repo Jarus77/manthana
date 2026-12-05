@@ -18,8 +18,9 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -172,6 +173,13 @@ def _no_downgrade_merge(
 class ServerStore:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+        self._audit_write: Callable[[DBSession], None] | None = None
+
+    def with_write_audit(self, audit: Callable[[DBSession], None]) -> ServerStore:
+        """Give a maintenance request its own audit hook, leaving other writers independent."""
+        scoped = copy(self)
+        scoped._audit_write = audit
+        return scoped
 
     @classmethod
     def open(cls, db_url: str) -> ServerStore:
@@ -202,6 +210,8 @@ class ServerStore:
                 # In legacy transaction mode sqlite3 can issue SAVEPOINT before BEGIN.
                 if not driver.in_transaction:
                     conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if self._audit_write is not None:
+                self._audit_write(session)
             yield session
 
     @contextmanager
@@ -776,11 +786,12 @@ class ServerStore:
         scope: str | None = None,
         expires_at: str | None = None,
         exact_only: bool = False,
+        db: DBSession | None = None,
     ) -> str:
         """Blocklist a named session or an individual credential. For unverified
         input from the admin API, revoke only the exact supplied bytes."""
         fp = self.token_fingerprint(token) if exact_only else self.revocation_key(token)
-        with self.transaction() as db:
+        with self._write(db) as db:
             self.lock_credential(db, token)
             db.merge(
                 RevokedTokenRow(
@@ -819,7 +830,7 @@ class ServerStore:
                 )
             )
 
-    def revoke_invite(self, code: str, *, org_id: str) -> bool:
+    def revoke_invite(self, code: str, *, org_id: str, db: DBSession | None = None) -> bool:
         """Delete an invite, but ONLY if it belongs to ``org_id``. Returns whether
         it did.
 
@@ -829,12 +840,11 @@ class ServerStore:
         Requiring org membership means a founder can only ever act on their own,
         and an unknown-or-other-org code is indistinguishable from a miss.
         """
-        with DBSession(self._engine) as db:
+        with self._write(db) as db:
             row = db.get(InviteRow, code)
             if row is None or row.org_id != org_id:
                 return False
             db.delete(row)
-            db.commit()
             return True
 
     def list_projects(self, org_id: str) -> list[str]:
@@ -866,7 +876,7 @@ class ServerStore:
     def upsert_vector(
         self, org_id: str, compaction_id: str, *, dim: int, text_hash: str, vec: list[float]
     ) -> None:
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 ReleasedCompactionVectorRow(
                     id=_pk(org_id, compaction_id),
@@ -877,7 +887,6 @@ class ServerStore:
                     vec=vec,
                 )
             )
-            db.commit()
 
     def get_vectors(self, org_id: str, ids: list[str], *, dim: int) -> dict[str, list[float]]:
         """Cached vectors for the given org's compaction ids at the active dim. Filters
@@ -1029,7 +1038,7 @@ class ServerStore:
         pass. ``failed`` rows are left alone — their attempts describe real
         model failures, not missing input.
         """
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 RawTranscriptRow(
                     id=f"raw::{org_id}::{compaction_id}",
@@ -1042,7 +1051,6 @@ class ServerStore:
             state = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if state is not None and state.state in ("waiting", "abandoned"):
                 db.delete(state)
-            db.commit()
 
     # ── server-side enrichment (pending digests → qualitative fields) ─────
     # ``source`` lives in the authoritative ``data`` JSON, not an index column —
@@ -1107,7 +1115,7 @@ class ServerStore:
         must never re-home a compaction or change who owns it. Returns False when
         the row vanished (purged mid-pass), so the caller writes nothing.
         """
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(ReleasedCompactionRow, _pk(org_id, compaction.id))
             if row is None or not row.released:
                 return False
@@ -1117,7 +1125,6 @@ class ServerStore:
             row.outcome = str(compaction.outcome)
             row.data = compaction.model_dump(mode="json")
             db.add(row)
-            db.commit()
         return True
 
     def get_enrichment_state(self, org_id: str, compaction_id: str) -> EnrichmentStateRow | None:
@@ -1139,7 +1146,7 @@ class ServerStore:
         age-out clock on first sight.
         """
         now = _now_iso()
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = EnrichmentStateRow(
@@ -1156,11 +1163,11 @@ class ServerStore:
             row.detail = detail[:500]
             row.updated_at = now
             db.add(row)
-            db.commit()
             return row.attempts
 
     def reset_abandoned_enrichment(
-        self, org_id: str, *, only_with_input: bool = True, limit: int = 200
+        self, org_id: str, *, only_with_input: bool = True, limit: int = 200,
+        db: DBSession | None = None,
     ) -> list[str]:
         """Recovery for the abandoned backlog: forget the give-up markers so the
         next pass retries those digests.
@@ -1172,7 +1179,7 @@ class ServerStore:
         queue and a large backlog should drain in deliberate slices.
         """
         reset: list[str] = []
-        with DBSession(self._engine) as db:
+        with self._write(db) as db:
             stmt = (
                 select(EnrichmentStateRow)
                 .where(EnrichmentStateRow.org_id == org_id)
@@ -1200,14 +1207,13 @@ class ServerStore:
                         continue
                 db.delete(row)
                 reset.append(row.compaction_id)
-            db.commit()
         return reset
 
     def mark_enrichment_abandoned(self, org_id: str, compaction_id: str, *, detail: str) -> None:
         """Terminal state: never picked up again. Set when attempts or age are
         exhausted (raw never arrived / permanently failed)."""
         now = _now_iso()
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = EnrichmentStateRow(
@@ -1222,16 +1228,14 @@ class ServerStore:
             row.detail = detail[:500]
             row.updated_at = now
             db.add(row)
-            db.commit()
 
     def clear_enrichment_state(self, org_id: str, compaction_id: str) -> None:
         """Drop the bookkeeping row once the digest enriched successfully — the
         digest's own ``source`` is the record from then on."""
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is not None:
                 db.delete(row)
-                db.commit()
 
     def list_enrichment_state(
         self, org_id: str, *, state: str | None = None, limit: int = 200
@@ -1274,9 +1278,8 @@ class ServerStore:
         )
 
     def upsert_note(self, note: KnowledgeNote) -> None:
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(self._note_row(note))
-            db.commit()
 
     def get_note(self, note_id: str, org_id: str) -> KnowledgeNote | None:
         with DBSession(self._engine) as db:
@@ -1340,7 +1343,7 @@ class ServerStore:
         the old row survives with ``status="superseded"`` + a forward pointer."""
         if new_note.supersedes != old_id:
             new_note = new_note.model_copy(update={"supersedes": old_id})
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             old = db.get(KnowledgeNoteRow, _pk(org_id, old_id))
             if old is None:
                 raise ValueError(f"note {old_id} not found in org {org_id}")
@@ -1353,7 +1356,6 @@ class ServerStore:
             old.data = old_note.model_dump(mode="json")
             db.add(old)
             db.merge(self._note_row(new_note))
-            db.commit()
 
     # ── project-overview pass bookkeeping ────────────────────────────────
     def overview_state(self, org_id: str) -> dict[str, ProjectOverviewStateRow]:
@@ -1371,7 +1373,9 @@ class ServerStore:
         with DBSession(self._engine) as db:
             return db.get(ProjectOverviewStateRow, _pk(org_id, project))
 
-    def clear_overview_state(self, org_id: str, project: str) -> bool:
+    def clear_overview_state(
+        self, org_id: str, project: str, *, db: DBSession | None = None
+    ) -> bool:
         """Forget everything the pass decided about one project, so the next pass
         treats it as new. Returns False when there was nothing to forget.
 
@@ -1383,12 +1387,11 @@ class ServerStore:
         field keeps that recovery in one place: there is exactly one shape a
         never-attempted project has, and this restores it.
         """
-        with DBSession(self._engine) as db:
+        with self._write(db) as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             if row is None:
                 return False
             db.delete(row)
-            db.commit()
             return True
 
     def mark_overview_done(
@@ -1400,7 +1403,7 @@ class ServerStore:
         note_id: str = "",
         state: str = "done",
     ) -> None:
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 ProjectOverviewStateRow(
                     id=_pk(org_id, project),
@@ -1414,12 +1417,11 @@ class ServerStore:
                     updated_at=_now_iso(),
                 )
             )
-            db.commit()
 
     def record_overview_failure(self, org_id: str, project: str, *, detail: str) -> int:
         """Bump the attempt counter. Returns the new count so the caller can
         decide to abandon — bounded retries, same posture as enrichment."""
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             attempts = (row.attempts if row else 0) + 1
             db.merge(
@@ -1435,11 +1437,10 @@ class ServerStore:
                     updated_at=_now_iso(),
                 )
             )
-            db.commit()
             return attempts
 
     def mark_overview_abandoned(self, org_id: str, project: str, *, detail: str) -> None:
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             db.merge(
                 ProjectOverviewStateRow(
@@ -1454,7 +1455,6 @@ class ServerStore:
                     updated_at=_now_iso(),
                 )
             )
-            db.commit()
 
     def list_overview_state(
         self, org_id: str, *, state: str | None = None, limit: int = 200
@@ -1474,7 +1474,7 @@ class ServerStore:
         if not edges:
             return 0
         now = _now_iso()
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             for e in edges:
                 key = f"{org_id}::{e['src_id']}::{e['relation']}::{e['dst_id']}"
                 db.merge(
@@ -1491,7 +1491,6 @@ class ServerStore:
                         created_at=now,
                     )
                 )
-            db.commit()
         return len(edges)
 
     def edges_for(
@@ -1537,7 +1536,7 @@ class ServerStore:
     def upsert_note_vector(
         self, org_id: str, note_id: str, *, dim: int, text_hash: str, vec: list[float]
     ) -> None:
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 KnowledgeNoteVectorRow(
                     id=_pk(org_id, note_id),
@@ -1548,7 +1547,6 @@ class ServerStore:
                     vec=vec,
                 )
             )
-            db.commit()
 
     def get_note_vectors(self, org_id: str, ids: list[str], *, dim: int) -> dict[str, list[float]]:
         wanted = list(dict.fromkeys(ids))
@@ -1620,7 +1618,7 @@ class ServerStore:
 
     def mark_consolidated(self, org_id: str, compaction_id: str) -> None:
         now = _now_iso()
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 ConsolidationStateRow(
                     id=_pk(org_id, compaction_id),
@@ -1630,7 +1628,6 @@ class ServerStore:
                     updated_at=now,
                 )
             )
-            db.commit()
 
     def record_consolidation_failure(
         self, org_id: str, compaction_id: str, *, detail: str = ""
@@ -1638,7 +1635,7 @@ class ServerStore:
         """Bump the attempt counter for a compaction that could NOT be
         consolidated. Returns the new count so the caller can abandon it."""
         now = _now_iso()
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(ConsolidationStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = ConsolidationStateRow(
@@ -1653,7 +1650,6 @@ class ServerStore:
             row.detail = detail[:500]
             row.updated_at = now
             db.add(row)
-            db.commit()
             return row.attempts
 
     def mark_consolidation_abandoned(
@@ -1661,7 +1657,7 @@ class ServerStore:
     ) -> None:
         """Terminal: never picked up again (attempts exhausted)."""
         now = _now_iso()
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             row = db.get(ConsolidationStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = ConsolidationStateRow(
@@ -1675,7 +1671,6 @@ class ServerStore:
             row.detail = detail[:500]
             row.updated_at = now
             db.add(row)
-            db.commit()
 
     def list_consolidation_state(
         self, org_id: str, *, state: str | None = None, limit: int = 200
@@ -1688,7 +1683,9 @@ class ServerStore:
             return list(db.exec(stmt))
 
     # ── purge (admin-only; see purge.py for the selection predicate) ──────
-    def delete_compactions(self, org_id: str, ids: list[str]) -> tuple[int, int]:
+    def delete_compactions(
+        self, org_id: str, ids: list[str], *, db: DBSession | None = None
+    ) -> tuple[int, int]:
         """Delete compactions and everything DERIVED from them, in ONE transaction.
 
         Three tables move together — the released compaction row, its
@@ -1704,7 +1701,7 @@ class ServerStore:
         """
         removed = 0
         vectors = 0
-        with DBSession(self._engine) as db:
+        with self._write(db) as db:
             for compaction_id in ids:
                 pk = _pk(org_id, compaction_id)
                 row = db.get(ReleasedCompactionRow, pk)
@@ -1772,7 +1769,6 @@ class ServerStore:
                 note_row.updated_at = now
                 note_row.data = note.model_dump(mode="json")
                 db.add(note_row)
-            db.commit()
         return removed, vectors
 
     def record_purge_audit(
@@ -1786,6 +1782,7 @@ class ServerStore:
         sample_ids: list[str],
         actor: str = "admin",
         error: str | None = None,
+        grant_ref: str | None = None,
         db: DBSession | None = None,
     ) -> str:
         """Append an audit row for a purge. Dry runs are audited too — knowing
@@ -1802,6 +1799,8 @@ class ServerStore:
                     deleted=deleted,
                     created_at=_now_iso(),
                     data={
+                        **({"grant_ref": grant_ref, "kind": "operator", "ingress": "admin",
+                            "action": "operator.purge", "outcome": "allow"} if grant_ref else {}),
                         "selector": selector,
                         "sample_ids": sample_ids,
                         "actor": actor,
@@ -1832,7 +1831,7 @@ class ServerStore:
     ) -> str:
         """Enqueue a pending org action (e.g. an auto-drafted skill) for approval."""
         queue_id = f"queue-{uuid.uuid4().hex[:12]}"
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 ActionQueueRow(
                     id=queue_id,
@@ -1844,7 +1843,6 @@ class ServerStore:
                     data=payload,
                 )
             )
-            db.commit()
         return queue_id
 
     def list_queue(self, org_id: str, *, status: str = "pending") -> list[ActionQueueRow]:
@@ -1871,7 +1869,7 @@ class ServerStore:
         ``individual=True`` marks a query that could name a person —
         the accountability record for the privacy escalation."""
         audit_id = f"fq-{uuid.uuid4().hex[:12]}"
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 FounderQueryAuditRow(
                     id=audit_id,
@@ -1883,7 +1881,6 @@ class ServerStore:
                     data={"citations": citations, "individual": individual},
                 )
             )
-            db.commit()
         return audit_id
 
     def list_founder_audit(self, org_id: str, *, limit: int = 100) -> list[FounderQueryAuditRow]:
@@ -1911,43 +1908,17 @@ class ServerStore:
         SQL-side increments (not read-modify-write): handlers run concurrently
         in FastAPI's threadpool, and lost updates would under-count spend.
         """
-        row_id = f"{org_id}::{month}"
-        with DBSession(self._engine) as db:
-            updated = db.execute(
-                text(
-                    "UPDATE llm_usage SET calls = calls + 1, "
-                    "input_tokens = input_tokens + :i, "
-                    "output_tokens = output_tokens + :o, "
-                    "est_cost_usd = est_cost_usd + :c WHERE id = :id"
-                ),
-                {"i": input_tokens, "o": output_tokens, "c": est_cost_usd, "id": row_id},
-            )
-            if getattr(updated, "rowcount", 0) == 0:
-                try:
-                    db.add(
-                        LlmUsageRow(
-                            id=row_id, org_id=org_id, month=month, calls=1,
-                            input_tokens=input_tokens, output_tokens=output_tokens,
-                            est_cost_usd=est_cost_usd,
-                        )
-                    )
-                    db.commit()
-                    return
-                except Exception:  # noqa: BLE001 - insert race: another thread created the row
-                    db.rollback()
-                    db.execute(
-                        text(
-                            "UPDATE llm_usage SET calls = calls + 1, "
-                            "input_tokens = input_tokens + :i, "
-                            "output_tokens = output_tokens + :o, "
-                            "est_cost_usd = est_cost_usd + :c WHERE id = :id"
-                        ),
-                        {
-                            "i": input_tokens, "o": output_tokens,
-                            "c": est_cost_usd, "id": row_id,
-                        },
-                    )
-            db.commit()
+        with self.transaction() as db:
+            db.execute(text("""
+                INSERT INTO llm_usage
+                    (id, org_id, month, calls, input_tokens, output_tokens, est_cost_usd)
+                VALUES (:id, :org, :month, 1, :i, :o, :cost)
+                ON CONFLICT (id) DO UPDATE SET calls = llm_usage.calls + 1,
+                    input_tokens = llm_usage.input_tokens + excluded.input_tokens,
+                    output_tokens = llm_usage.output_tokens + excluded.output_tokens,
+                    est_cost_usd = llm_usage.est_cost_usd + excluded.est_cost_usd
+            """), {"id": f"{org_id}::{month}", "org": org_id, "month": month,
+                   "i": input_tokens, "o": output_tokens, "cost": est_cost_usd})
 
     def add_llm_usage_purpose(
         self,
@@ -1962,31 +1933,18 @@ class ServerStore:
         """Attribution twin of ``add_llm_usage`` — same race-safe SQL increment,
         keyed by (org, month, purpose). The cap check never reads this table;
         it exists so an exhausted cap can be traced to the pass that spent it."""
-        row_id = f"{org_id}::{month}::{purpose}"
-        params = {"i": input_tokens, "o": output_tokens, "c": est_cost_usd, "id": row_id}
-        stmt = text(
-            "UPDATE llm_usage_purpose SET calls = calls + 1, "
-            "input_tokens = input_tokens + :i, "
-            "output_tokens = output_tokens + :o, "
-            "est_cost_usd = est_cost_usd + :c WHERE id = :id"
-        )
-        with DBSession(self._engine) as db:
-            updated = db.execute(stmt, params)
-            if getattr(updated, "rowcount", 0) == 0:
-                try:
-                    db.add(
-                        LlmUsagePurposeRow(
-                            id=row_id, org_id=org_id, month=month, purpose=purpose,
-                            calls=1, input_tokens=input_tokens,
-                            output_tokens=output_tokens, est_cost_usd=est_cost_usd,
-                        )
-                    )
-                    db.commit()
-                    return
-                except Exception:  # noqa: BLE001 - insert race
-                    db.rollback()
-                    db.execute(stmt, params)
-            db.commit()
+        with self.transaction() as db:
+            db.execute(text("""
+                INSERT INTO llm_usage_purpose
+                    (id, org_id, month, purpose, calls, input_tokens, output_tokens, est_cost_usd)
+                VALUES (:id, :org, :month, :purpose, 1, :i, :o, :cost)
+                ON CONFLICT (id) DO UPDATE SET calls = llm_usage_purpose.calls + 1,
+                    input_tokens = llm_usage_purpose.input_tokens + excluded.input_tokens,
+                    output_tokens = llm_usage_purpose.output_tokens + excluded.output_tokens,
+                    est_cost_usd = llm_usage_purpose.est_cost_usd + excluded.est_cost_usd
+            """), {"id": f"{org_id}::{month}::{purpose}", "org": org_id,
+                   "month": month, "purpose": purpose,
+                   "i": input_tokens, "o": output_tokens, "cost": est_cost_usd})
 
     def list_llm_usage_purposes(self, org_id: str, month: str) -> list[LlmUsagePurposeRow]:
         with DBSession(self._engine) as db:
@@ -2015,15 +1973,17 @@ class ServerStore:
             )
             return list(db.exec(stmt))
 
-    def set_org_quota(self, org_id: str, monthly_cap_usd: float | None) -> None:
-        with DBSession(self._engine) as db:
+    def set_org_quota(
+        self, org_id: str, monthly_cap_usd: float | None, *, db: DBSession | None = None
+    ) -> None:
+        with self._write(db) as db:
             db.merge(OrgQuotaRow(org_id=org_id, monthly_cap_usd=monthly_cap_usd))
-            db.commit()
 
-    def set_org_privacy(self, org_id: str, mode: str) -> None:
-        with DBSession(self._engine) as db:
+    def set_org_privacy(
+        self, org_id: str, mode: str, *, db: DBSession | None = None
+    ) -> None:
+        with self._write(db) as db:
             db.merge(OrgPrivacyRow(org_id=org_id, mode=mode))
-            db.commit()
 
     def get_org_privacy(self, org_id: str) -> str | None:
         """The org's privacy mode override ('open' | 'k_anon'), or None for default."""
@@ -2041,7 +2001,7 @@ class ServerStore:
     def set_consent(
         self, *, org_id: str, subject: str, action_category: str, state: str
     ) -> None:
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
             db.merge(
                 OrgConsentRow(
                     id=f"{org_id}:{subject}:{action_category}",
@@ -2052,7 +2012,6 @@ class ServerStore:
                     data={"state": state},
                 )
             )
-            db.commit()
 
 
 __all__ = ["ServerStore", "NotReleasedError"]

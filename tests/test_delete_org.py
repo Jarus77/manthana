@@ -311,6 +311,10 @@ def test_endpoint_deletes_on_confirm() -> None:
     assert body["counts"]["org"] == 1
     assert store.get_org("alpha") is None
     assert store.get_org("beta") is not None
+    receipt, = store.list_purge_audit("alpha")
+    assert receipt.id == body["audit_id"]
+    assert receipt.data["kind"] == "operator" and receipt.data["ingress"] == "admin"
+    assert receipt.data["grant_ref"] == store.token_fingerprint(ADMIN["X-Admin-Token"])
 
 
 # ── the CLI contract ───────────────────────────────────────────────────────
