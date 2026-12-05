@@ -1,0 +1,51 @@
+---
+title: Team wiki
+description: Read a synthetic checkout decision, follow its citation to a released session digest and inspect a human correction in the note history.
+template: splash
+hero:
+  title: A project page that remembers why.
+  tagline: Read decisions, open questions and evidence from work your teammates released. Project, people and session pages lead into the same shared record.
+---
+<section id="example" class="example-entry">
+<p class="folio">Example project · Checkout</p>
+<h2>Why keep the original payment key?</h2>
+<p>A request can time out after the provider has accepted the charge. Checkout reuses the original payment key when it retries. The provider can then recognize the first payment. <sup><a id="citation" href="#evidence" aria-label="Source 1, retry after a timeout">[1]</a></sup></p>
+<p><strong>Open question.</strong> How long should the retry window stay open?</p>
+</section>
+
+<figure class="wiki-crop">
+  <img src="/examples/article.webp" srcset="/examples/article.webp 1x, /examples/article@2x.webp 2x" width="568" height="176" loading="lazy" alt="Checkout project article with the retry decision and its open question." />
+  <figcaption>Project article · Seeded checkout project in the v0.7.9 wiki.</figcaption>
+</figure>
+
+<section id="evidence" class="example-entry evidence-entry">
+<p class="folio">[1] Supporting session · Codex</p>
+<h2>Retry after a timeout</h2>
+<p>Mira simulated a timeout after a successful charge. She retried with the original key and the provider returned the first payment.</p>
+<p><a href="#citation">Return to the article citation ↑</a> · <a href="/security/">See who can read this digest →</a></p>
+</section>
+
+<figure class="wiki-crop">
+  <img src="/examples/evidence.webp" srcset="/examples/evidence.webp 1x, /examples/evidence@2x.webp 2x" width="568" height="89" loading="lazy" alt="The supporting session shows Mira’s approach to the timeout test." />
+  <figcaption>Supporting session · Released digest from the synthetic project.</figcaption>
+</figure>
+
+## Ask the wiki
+
+Ask “Why keep the original payment key?” The wiki can cite a note or a session in its answer. Open the source to judge the evidence yourself.
+
+<figure class="wiki-crop">
+  <img src="/examples/question.webp" srcset="/examples/question.webp 1x, /examples/question@2x.webp 2x" width="600" height="363" loading="lazy" alt="A checkout question, an illustrative answer and its linked retry session." />
+  <figcaption>Question · The released Ask interface with a scripted example answer and a citation to the seeded session.</figcaption>
+</figure>
+
+## Leave a correction for the next reader
+
+Signed-in organization members can edit or confirm a note. Mira edited the checkout note to record the result of the timeout test. History keeps both versions. Restoring an earlier version creates a new revision.
+
+<figure class="wiki-crop">
+  <img src="/examples/revision.webp" srcset="/examples/revision.webp 1x, /examples/revision@2x.webp 2x" width="568" height="104" loading="lazy" alt="Note history lists Mira’s current revision and the previous version." />
+  <figcaption>Revision · Two versions of the payment-key decision in the example wiki.</figcaption>
+</figure>
+
+[Read about wiki answers](/founders/reading-the-wiki/) · [Try the hosted pilot](https://api.latentspaces.in/)
