@@ -181,3 +181,137 @@ def test_restart_preserves_in_flight_upload(tmp_path: Path, monkeypatch: pytest.
             resume.set()
         upload.result(timeout=10)
     assert restarted.get("key") == b"complete"
+
+
+@pytest.fixture
+def raw_session(head_store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from datetime import UTC, datetime
+
+    from manthana.schemas import EngineeringCompaction, Outcome, Surface
+
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
+    config = _resolve_config(str(tmp_path))
+    head_store.create_org("acme", "Acme")
+    now = datetime.now(UTC)
+    head_store.ingest_compaction(EngineeringCompaction(
+        id="session", session_id="session", actor="me", project="demo", surface=Surface.codex,
+        started_at=now, ended_at=now, duration_seconds=0, task_intent="test", approach="test",
+        released=True, outcome=Outcome.success,
+    ), org_id="acme", team_id="team")
+    return config, head_store
+
+
+def test_first_upload_crash_after_replace_is_purgeable(raw_session, tmp_path: Path):
+    from manthana.server import ServerStore
+    from manthana.server.purge import delete_org
+
+    config, writer = raw_session
+    writer.record_enrichment_attempt("acme", "session", state="waiting", count_attempt=False)
+    child = """
+import os, sys
+from fastapi.testclient import TestClient
+from manthana.server import ServerStore, create_app
+from manthana.server.auth import issue_team_token
+from manthana.server.cli import _resolve_config
+from manthana.server.llm import ScriptedProvider
+from manthana.server.storage import make_object_store
+
+config = _resolve_config(sys.argv[1])
+store = ServerStore.open(config.db_url)
+client = TestClient(create_app(config, store, make_object_store(config), ScriptedProvider([])))
+record_raw = store.record_raw
+def die_before_commit(*args, **kwargs):
+    record_raw(*args, **kwargs)
+    os._exit(23)
+store.record_raw = die_before_commit
+token = issue_team_token(config.jwt_secret, org_id="acme", team_id="team", actor="me")
+client.post("/v1/compactions/session/raw", json={"content": '{"transcript":1}'},
+            headers={"Authorization": "Bearer " + token})
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(tmp_path)], timeout=20)
+    assert result.returncode == 23
+    store = ServerStore.open(config.db_url)
+    objects = make_object_store(config)
+    key = "acme/team/session.jsonl"
+    try:
+        assert store.get_raw_key("session", "acme") is None
+        state = store.get_enrichment_state("acme", "session")
+        assert state is not None and state.state == "waiting"
+        assert objects.get(key) == b'{"transcript":1}'
+        report = delete_org(store, objects, org_id="acme", confirm=True)
+        assert report.error is None and report.blobs_deleted == 1
+        assert objects.get(key) is None and store.raw_object_keys("acme") == []
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("purge_first", [True, False], ids=["intent-committed", "publishing"])
+@pytest.mark.parametrize("whole_org", [True, False], ids=["tenant", "compaction"])
+def test_purge_racing_first_upload(raw_session, monkeypatch, purge_first, whole_org):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from contextlib import contextmanager
+    from threading import Event
+
+    from manthana.server import ServerStore
+    from manthana.server.purge import PurgeSelector, delete_org, purge
+
+    config, writer = raw_session
+    objects = make_object_store(config)
+    eraser = ServerStore(writer.engine)
+    ready, resume, deleting = Event(), Event(), Event()
+    key = "acme/team/session.jsonl"
+
+    def pause():
+        ready.set()
+        assert resume.wait(timeout=10)
+
+    if purge_first:
+        transaction = writer.raw_transaction
+
+        @contextmanager
+        def pause_after_reservation(org_id):
+            with transaction(org_id) as db:
+                yield db
+            if not ready.is_set():
+                pause()
+
+        monkeypatch.setattr(writer, "raw_transaction", pause_after_reservation)
+    else:
+        put = objects.put
+
+        def paused_put(key, data):
+            pause()
+            return put(key, data)
+
+        monkeypatch.setattr(objects, "put", paused_put)
+
+    original = eraser.get_compaction("session", "acme")
+    assert original is not None
+
+    def erase():
+        deleting.set()
+        if whole_org:
+            return delete_org(eraser, objects, org_id="acme", confirm=True)
+        return purge(eraser, objects, org_id="acme", selector=PurgeSelector(contains="test"),
+                     confirm=True)
+
+    with ThreadPoolExecutor(2) as pool:
+        upload = pool.submit(writer.publish_raw, "session", "acme", "team", key, b"raw", objects)
+        try:
+            assert ready.wait(timeout=10)
+            deletion = pool.submit(erase)
+            assert deleting.wait(timeout=10)
+            if purge_first:
+                assert deletion.result(timeout=10).error is None
+                if not whole_org:
+                    # Even a new digest with the same ID cannot revive the old intent.
+                    eraser.ingest_compaction(original, org_id="acme", team_id="team")
+            else:
+                with pytest.raises(TimeoutError):
+                    deletion.result(timeout=0.2)
+        finally:
+            resume.set()
+        assert upload.result(timeout=10) is (not purge_first)
+        assert deletion.result(timeout=10).error is None
+    assert objects.get(key) is None
+    assert eraser.raw_object_keys("acme") == []

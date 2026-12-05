@@ -923,8 +923,7 @@ def doctor(data: str = "") -> None:
             os_ok = objects.delete(probe)
     except Exception:  # noqa: BLE001 - report initialization failure without exposing credentials
         os_ok = False
-    check(os_ok, "object store", config.object_store,
-          critical=config.enable_enrichment or config.object_store == "filesystem")
+    check(os_ok, "object store", config.object_store)
     if config.llm_provider == "anthropic":
         check(
             bool(_os.environ.get("ANTHROPIC_API_KEY")),

@@ -311,3 +311,24 @@ def test_doctor_checks_filesystem_writability(
     assert result.exit_code == 0
     assert "✓ object store" in result.output
     assert all(p.name == ".manthana-upload.lock" and p.stat().st_size == 0 for p in root.iterdir())
+
+
+@pytest.mark.parametrize(("backend", "error"), [
+    ("filesytem", "MANTHANA_SERVER_OBJECT_STORE"),
+    ("s3", "✗ object store"),
+])
+def test_doctor_rejects_invalid_backend_without_enrichment(
+    monkeypatch: pytest.MonkeyPatch, backend: str, error: str,
+):
+    from manthana.server import cli
+    from typer.testing import CliRunner
+
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", "sqlite://")
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "adm")
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_ENRICHMENT", "0")
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", backend)
+    monkeypatch.delenv("MANTHANA_SERVER_S3_BUCKET", raising=False)
+    result = CliRunner().invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert error in result.output

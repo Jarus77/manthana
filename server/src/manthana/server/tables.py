@@ -124,6 +124,16 @@ class RawTranscriptRow(SQLModel, table=True):
     uploaded_at: str
 
 
+class RawUploadIntentRow(SQLModel, table=True):
+    """A key purge must erase even if publication never commits."""
+
+    __tablename__ = "raw_upload_intent"  # type: ignore[assignment]
+    id: str = Field(primary_key=True)
+    org_id: str = Field(index=True)
+    compaction_id: str = Field(index=True)
+    object_key: str
+
+
 class ActionQueueRow(SQLModel, table=True):
     """Pending org action awaiting human approval (seam; empty in v1)."""
 
@@ -627,6 +637,7 @@ SERVER_TABLES = [
     OrgDomainRow,
     ReleasedCompactionRow,
     RawTranscriptRow,
+    RawUploadIntentRow,
     ActionQueueRow,
     OrgConsentRow,
     FounderQueryAuditRow,
@@ -667,6 +678,7 @@ __all__ = [
     "OrgDomainRow",
     "ReleasedCompactionRow",
     "RawTranscriptRow",
+    "RawUploadIntentRow",
     "ActionQueueRow",
     "OrgConsentRow",
     "FounderQueryAuditRow",

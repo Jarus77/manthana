@@ -37,6 +37,7 @@ from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
 from .identity import GOOGLE_ISSUER, ROLES, find_user, google_key, register_google
 from .migrations.runner import migrate, require_head, target_schema
+from .storage import ObjectStore
 from .tables import (
     SERVER_TABLES,
     ActionQueueRow,
@@ -65,6 +66,7 @@ from .tables import (
     ProjectTeamRow,
     PurgeAuditRow,
     RawTranscriptRow,
+    RawUploadIntentRow,
     ReleasedCompactionRow,
     ReleasedCompactionVectorRow,
     RevokedTokenRow,
@@ -479,14 +481,56 @@ class ServerStore:
                     counts[name] = counts.get(name, 0) + int(n)
         return counts
 
-    def raw_object_keys(self, org_id: str) -> list[str]:
-        """Every object-store key belonging to an org, so the caller can delete the
-        blobs BEFORE the rows that point at them (see ``purge.delete_org``)."""
-        with DBSession(self._engine) as db:
-            rows = db.exec(
-                select(RawTranscriptRow).where(RawTranscriptRow.org_id == org_id)
-            )
-            return [r.object_key for r in rows if r.object_key]
+    @staticmethod
+    def _lock_org_for_delete(db: DBSession, org_id: str) -> bool:
+        legacy = foundation_phase(db) == "legacy"
+        if legacy and db.connection().dialect.name == "postgresql":
+            # Stabilize v0.7.9 login moves before locking the org.
+            db.execute(text("SET LOCAL lock_timeout = '5s'"))
+            db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
+        db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
+        return legacy
+
+    @contextmanager
+    def raw_transaction(self, org_id: str, *, deleting_org: bool = False) -> Iterator[DBSession]:
+        """Serialize publication and purge for this org through the transaction commit."""
+        with self.transaction() as db:
+            if deleting_org:
+                self._lock_org_for_delete(db, org_id)
+            else:
+                foundation_phase(db)
+                # SQLite already holds the writer lock. On PostgreSQL NO KEY UPDATE
+                # serializes raw writers and remains compatible with the operator audit.
+                db.exec(select(OrgRow.id).where(OrgRow.id == org_id)
+                        .with_for_update(key_share=True)).first()
+            yield db
+
+    @staticmethod
+    def _raw_tables(db: DBSession):
+        # Upgrade rehearsals run purges on earlier revisions with only published keys.
+        conn = db.connection()
+        if inspect(conn).has_table("raw_upload_intent", schema=target_schema(conn)):
+            return (RawTranscriptRow, RawUploadIntentRow)
+        return (RawTranscriptRow,)
+
+    def raw_object_keys(
+        self, org_id: str, *, compaction_ids: list[str] | None = None, db: DBSession | None = None
+    ) -> list[str]:
+        """Keys to erase, including uploads interrupted on either side of publication."""
+        keys: set[str] = set()
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            for model in self._raw_tables(session):
+                query = select(model.object_key).where(
+                    model.org_id == org_id, model.object_key != ""
+                )
+                if compaction_ids is None:
+                    keys.update(session.exec(query))
+                    continue
+                # Stay below SQLite's bind limit for bulk purges.
+                for offset in range(0, len(compaction_ids), 500):
+                    batch = compaction_ids[offset:offset + 500]
+                    keys.update(session.exec(query.where(col(model.compaction_id).in_(batch))))
+        return sorted(keys)
 
     def delete_org(self, org_id: str, *, db: DBSession | None = None) -> dict[str, int]:
         """Delete every row belonging to an org, in ONE transaction.
@@ -513,12 +557,7 @@ class ServerStore:
 
         deleted: dict[str, int] = {}
         with self._write(db) as db:
-            legacy = foundation_phase(db) == "legacy"
-            if legacy and db.connection().dialect.name == "postgresql":
-                # Stabilize v0.7.9 login moves while testing final ownership and deleting.
-                db.execute(text("SET LOCAL lock_timeout = '5s'"))
-                db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
-            db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
+            legacy = self._lock_org_for_delete(db, org_id)
             deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
             for table in self.org_scoped_tables(db=db):
                 target, belongs_to_org = self._tenant_target(db, table, org_id)
@@ -969,12 +1008,13 @@ class ServerStore:
             return CompactionAdapter.validate_python(row.data)
 
     def get_owned_compaction(
-        self, compaction_id: str, org_id: str, team_id: str
+        self, compaction_id: str, org_id: str, team_id: str, *, db: DBSession | None = None
     ) -> BaseCompaction | None:
         """Fetch a released compaction only if it belongs to this org AND team."""
-        with DBSession(self._engine) as db:
-            row = db.get(ReleasedCompactionRow, _pk(org_id, compaction_id))
-            if row is None or not row.released or row.team_id != team_id:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            row = session.get(ReleasedCompactionRow, _pk(org_id, compaction_id),
+                              with_for_update=db is not None)
+            if row is None or row.org_id != org_id or not row.released or row.team_id != team_id:
                 return None
             return CompactionAdapter.validate_python(row.data)
 
@@ -1036,7 +1076,34 @@ class ServerStore:
             ).first()
             return row.object_key if row else None
 
-    def record_raw(self, compaction_id: str, org_id: str, object_key: str) -> None:
+    def publish_raw(
+        self, compaction_id: str, org_id: str, team_id: str, key: str, data: bytes,
+        objects: ObjectStore,
+    ) -> bool:
+        intent_id = uuid.uuid4().hex
+        with self.raw_transaction(org_id) as db:
+            if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
+                return False
+            db.add(RawUploadIntentRow(id=intent_id, org_id=org_id, compaction_id=compaction_id,
+                                      object_key=key))
+
+        # A purge may win between commits, even if the same compaction ID is
+        # subsequently ingested again. Only this upload's surviving intent authorizes I/O.
+        with self.raw_transaction(org_id) as db:
+            intent = db.get(RawUploadIntentRow, intent_id)
+            if intent is None:
+                return False
+            if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
+                db.delete(intent)
+                return False
+            objects.put(key, data)
+            self.record_raw(compaction_id, org_id, key, db=db)
+            db.delete(intent)
+        return True
+
+    def record_raw(
+        self, compaction_id: str, org_id: str, object_key: str, *, db: DBSession | None = None
+    ) -> None:
         """Record a raw transcript upload — and UN-STICK its digest.
 
         Raw arriving is the event a waiting digest was waiting FOR, and the
@@ -1046,10 +1113,18 @@ class ServerStore:
         pass. ``failed`` rows are left alone — their attempts describe real
         model failures, not missing input.
         """
-        with self.transaction() as db:
+        with self._write(db) as db:
+            raw_id = f"raw::{org_id}::{compaction_id}"
+            previous = db.get(RawTranscriptRow, raw_id)
+            if previous is not None and previous.object_key != object_key:
+                # A team change can change the upload key. Keep the superseded
+                # key purge-visible when replacing its published pointer.
+                db.add(RawUploadIntentRow(id=uuid.uuid4().hex, org_id=org_id,
+                                          compaction_id=compaction_id,
+                                          object_key=previous.object_key))
             db.merge(
                 RawTranscriptRow(
-                    id=f"raw::{org_id}::{compaction_id}",
+                    id=raw_id,
                     compaction_id=compaction_id,
                     org_id=org_id,
                     object_key=object_key,
@@ -1710,6 +1785,7 @@ class ServerStore:
         removed = 0
         vectors = 0
         with self._write(db) as db:
+            raw_tables = self._raw_tables(db)
             for compaction_id in ids:
                 pk = _pk(org_id, compaction_id)
                 row = db.get(ReleasedCompactionRow, pk)
@@ -1720,13 +1796,10 @@ class ServerStore:
                 if vec is not None:
                     db.delete(vec)
                     vectors += 1
-                raw = db.exec(
-                    select(RawTranscriptRow)
-                    .where(RawTranscriptRow.compaction_id == compaction_id)
-                    .where(RawTranscriptRow.org_id == org_id)
-                ).first()
-                if raw is not None:
-                    db.delete(raw)
+                for model in raw_tables:
+                    db.execute(sa_delete(model).where(
+                        col(model.compaction_id) == compaction_id, col(model.org_id) == org_id
+                    ))
                 # Enrichment bookkeeping is derived too — drop it so a purged id
                 # can't resurface as a permanently "waiting" ghost.
                 state = db.get(EnrichmentStateRow, pk)

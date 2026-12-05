@@ -229,6 +229,8 @@ class ServerConfig:
     raw_dir: str = ""  # shared filesystem directory for raw transcripts
 
     def __post_init__(self) -> None:
+        if self.object_store not in ("filesystem", "s3", "memory"):
+            raise ValueError("MANTHANA_SERVER_OBJECT_STORE must be filesystem, s3, or memory")
         if (
             self.enable_enrichment
             and self.object_store == "memory"
