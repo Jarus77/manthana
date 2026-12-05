@@ -10,6 +10,7 @@ import secrets
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from manthana.schemas import encode_invite
@@ -18,7 +19,6 @@ from sqlalchemy.engine import make_url
 from .auth import issue_team_token
 from .config import (
     HOSTED_MONTHLY_CAP_USD,
-    K_ANON_FLOOR_DEFAULT,
     OPENAI_COMPATIBLE,
     ServerConfig,
     persisted_secrets,
@@ -31,6 +31,9 @@ from .store import ServerStore
 app = typer.Typer(help="Manthana org server.", no_args_is_help=True, add_completion=False)
 
 _DEFAULT_DATA_DIR = Path.home() / ".manthana-server"
+KAnonOption = Annotated[
+    int | None, typer.Option("--k-anon", help="k-anonymity floor (default: env or 4)")
+]
 
 
 def _resolve_config(data: str = "") -> ServerConfig:
@@ -117,7 +120,7 @@ def _run_server(
         raise typer.Exit(code=1)
 
     config = _resolve_config(data)
-    if k_anon is not None:
+    if k_anon is not None and k_anon >= 1:
         config = replace(config, k_anon_floor=k_anon)
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
     if (
@@ -165,7 +168,7 @@ def serve(
     host: str = typer.Option("127.0.0.1", help="bind address; 0.0.0.0 to serve other machines"),
     port: int = 8000,
     public_url: str = typer.Option("", help="the https URL engineers use (when behind TLS)"),
-    k_anon: int = typer.Option(-1, "--k-anon", help="k-anonymity floor (default: env or 4)"),
+    k_anon: KAnonOption = None,
     data: str = "",
     tailscale: bool = typer.Option(
         False, "--tailscale", help="expose over Tailscale (automatic HTTPS)"
@@ -175,7 +178,7 @@ def serve(
     --tailscale exposes the server on your tailnet with automatic HTTPS."""
     _run_server(
         host=host, port=port, public_url=public_url,
-        k_anon=(k_anon if k_anon >= 1 else None), data=data, tailscale=tailscale,
+        k_anon=k_anon, data=data, tailscale=tailscale,
     )
 
 
@@ -264,7 +267,7 @@ def quickstart(
     port: int = 8000,
     host: str = typer.Option("127.0.0.1", help="bind address; 0.0.0.0 to serve other machines"),
     public_url: str = typer.Option("", help="the https URL engineers use (when behind TLS)"),
-    k_anon: int = K_ANON_FLOOR_DEFAULT,
+    k_anon: KAnonOption = None,
     data: str = "",
     tailscale: bool = typer.Option(
         False, "--tailscale", help="expose over Tailscale (automatic HTTPS)"

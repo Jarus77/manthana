@@ -9,6 +9,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +28,14 @@ def _sqlite_fk(dbapi_conn: Any, _record: Any) -> None:
 
 
 def _existing_sqlite_file(
-    _dialect: Any, _record: Any, args: list[Any], options: dict[str, Any]
-) -> None:
-    # The dialect has already separated driver options from the actual filename.
+    dialect: Any, _record: Any, args: list[Any], options: dict[str, Any]
+) -> sqlite3.Connection | None:
+    # SQLAlchemy may reuse these arguments for subsequent physical connections.
     filename = args[0]
     if filename and filename != ":memory:":
-        args[0] = Path(filename).absolute().as_uri() + "?mode=rw"
-        options["uri"] = True
+        uri = Path(filename).absolute().as_uri() + "?mode=rw"
+        return dialect.connect(uri, *args[1:], **(options | {"uri": True}))
+    return None
 
 
 def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:

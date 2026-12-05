@@ -131,6 +131,23 @@ def test_only_quickstart_initializes_fresh_pilot(
     require_head(create_db_engine(f"sqlite:///{path}"))
 
 
+@pytest.mark.parametrize(("args", "floor"), [([], 8), (["--k-anon", "6"], 6)])
+def test_quickstart_k_anon_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uvicorn_run: Mock, args: list[str], floor: int,
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "pilot-token")
+    monkeypatch.setenv("MANTHANA_SERVER_K_ANON", "8")
+    result = CliRunner().invoke(cli.app, ["quickstart", *args])
+    assert result.exit_code == 0, result.output
+    client = TestClient(uvicorn_run.call_args.args[0])
+    client.cookies.set("manthana_admin", "pilot-token")
+    response = client.get("/ui/api/console/topics", params={"org_id": "pilot"})
+    assert response.status_code == 200
+    assert response.json()["k_anon_floor"] == floor
+
+
 def test_doctor_omits_url_secrets_on_success_and_failure(tmp_path: Path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'doctor.db'}?token=confidential-value"
     monkeypatch.setenv("MANTHANA_SERVER_DB_URL", url)
@@ -228,6 +245,21 @@ def test_startup_uses_same_sqlite_file_as_migrate(tmp_path: Path, query: str):
     store.create_org("pilot", "Pilot")
     assert store.get_org("pilot") is not None
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_overlapping_checkouts_open_same_migrated_sqlite_file(tmp_path: Path):
+    url = f"sqlite:///{tmp_path / 'pilot.db'}"
+    engine = create_db_engine(url)
+    revision = migrate(engine)
+    engine.dispose()
+
+    store = ServerStore.open(url)
+    with store.engine.connect() as first, store.engine.connect() as second:
+        assert first.connection.driver_connection is not second.connection.driver_connection
+        for conn in (first, second):
+            result = conn.exec_driver_sql("SELECT version_num FROM alembic_version")
+            assert result.scalar_one() == revision
+    store.engine.dispose()
 
 
 def test_serve_validates_database_before_starting_tailscale(tmp_path: Path, monkeypatch):

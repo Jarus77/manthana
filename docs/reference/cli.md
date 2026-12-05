@@ -253,12 +253,21 @@ it's there. `--port` (default `8787`) applies to the `proxy` action.
 
 ## Running the server
 
+### `manthana-server quickstart`
+
+For a fresh local pilot, run `manthana-server quickstart`. It creates and
+migrates the default SQLite database on first use, then starts the server.
+With no environment configuration, it uses an in-memory object store and saves
+generated secrets in `~/.manthana-server/server-secrets.toml` (mode `0600`).
+
 ### `manthana-server serve`
 
-Runs the org server. Zero-config for a pilot: when the `MANTHANA_SERVER_*`
-secrets are not set it generates them once and persists them to
-`~/.manthana-server/server-secrets.toml` (mode `0600`), on SQLite with an
-in-memory object store. When the env vars *are* set it honours them.
+For an existing database, or whenever you set `MANTHANA_SERVER_DB_URL`, run
+`manthana-server migrate` followed by `manthana-server serve`. Use the same
+environment and `--data` directory for both commands. `migrate` upgrades the
+schema to the packaged revision. `serve` checks that revision before starting.
+
+`quickstart` and `serve` accept the following flags.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -269,14 +278,9 @@ in-memory object store. When the env vars *are* set it honours them.
 | `--data <dir>` | `~/.manthana-server` | Data dir for the SQLite DB and persisted secrets |
 | `--tailscale` | off | `tailscale serve` in front of loopback: automatic HTTPS on your tailnet, no domain, no certs |
 
-It prints the admin token, the data dir, the console URL, a warning if you bound
-a public address without HTTPS, a warning if the k-anon floor is below 4, and the
-exact `enroll` command to run next.
-
-### `manthana-server quickstart`
-
-An alias for `serve` with the same flags. Kept because older docs and scripts
-reference it; new work should say `serve`.
+Both commands print the admin token, data directory, console URL, and the exact
+`enroll` command to run next. They warn if you bind a public address without
+HTTPS or set the k-anonymity floor below 4.
 
 ### `manthana-server init [DIRECTORY]`
 
