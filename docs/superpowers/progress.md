@@ -18,6 +18,8 @@ Read this first after any context reset.
 - 2026-12-05 19:36: app tasks 1–2 done & pushed on `v0.8-foundation` (a0c6013). Infra: baseline drift fixed by merging `latentspaces-homepage` into infra main (5249252, avoided deleting live homepage resources); infra tasks 1, 1B, 2 prepared (prepare-only) on `v0.8-staging`. Runners now on app task 3 and infra task 2A.
 - Review policy: reviewers mark [BLOCKING]/[minor]; 3 fix rounds; REVIEW_EXTRA scopes severity (app: ~/code/orchestrator/app-review-extra.md). Deferred exotic findings: ~/code/orchestrator/deferred-findings.md.
 
+- 2026-12-05 21:25: PUBLIC SITE LIVE at https://docs.latentspaces.in (owner asked to publish). Built from landing-v1 (merged to main), s3 sync --delete to manthana-docs-086561632645 + CloudFront EWIVFW4ZR0KIU invalidation. Backup of the previous site: ~/code/orchestrator/site-backups/docs-20261205-2123 (restore = s3 sync that dir back --delete + invalidate).
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
