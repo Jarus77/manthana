@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -231,6 +232,9 @@ class ServerConfig:
     def __post_init__(self) -> None:
         if self.object_store not in ("filesystem", "s3", "memory"):
             raise ValueError("MANTHANA_SERVER_OBJECT_STORE must be filesystem, s3, or memory")
+        if (self.object_store == "filesystem" and self.raw_dir
+                and not Path(self.raw_dir).is_absolute()):
+            raise ValueError("MANTHANA_SERVER_RAW_DIR must be an absolute path")
         if (
             self.enable_enrichment
             and self.object_store == "memory"
@@ -514,25 +518,27 @@ def persisted_secrets(data_dir: Path, *, existing_only: bool = False) -> tuple[s
     invalidate every already-issued agent token (they're signed with ``jwt_secret``). Used by
     ``manthana-server quickstart`` for a zero-config secure boot."""
     path = data_dir / "server-secrets.toml"
-    if existing_only or path.exists():
-        data = tomllib.loads(path.read_text())
-        sec = data.get("secrets", {})
-        if not isinstance(sec, dict):
-            raise ValueError("Invalid server secrets")
-        jwt, admin = sec.get("jwt_secret"), sec.get("admin_token")
-        if existing_only and not (
-            isinstance(jwt, str) and jwt and isinstance(admin, str) and admin
-        ):
-            raise ValueError("Existing server secrets required")
-        if jwt and admin:
-            return str(jwt), str(admin)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    jwt, admin = secrets.token_hex(32), secrets.token_hex(24)
-    path.write_text(f'[secrets]\njwt_secret = "{jwt}"\nadmin_token = "{admin}"\n')
-    try:
-        path.chmod(0o600)
-    except OSError:  # best-effort on filesystems without POSIX perms
-        pass
+    if not existing_only and not path.exists():
+        data_dir.mkdir(parents=True, exist_ok=True)
+        # link() publishes the complete, private inode only if the name is free.
+        # A competing startup reads the same winner, even with a permissive umask.
+        with tempfile.NamedTemporaryFile(mode="w", dir=data_dir) as candidate:
+            candidate.write(
+                f'[secrets]\njwt_secret = "{secrets.token_hex(32)}"\n'
+                f'admin_token = "{secrets.token_hex(24)}"\n'
+            )
+            candidate.flush()
+            try:
+                os.link(candidate.name, path)
+            except FileExistsError:
+                pass
+    data = tomllib.loads(path.read_text())
+    sec = data.get("secrets", {})
+    if not isinstance(sec, dict):
+        raise ValueError("Invalid server secrets")
+    jwt, admin = sec.get("jwt_secret"), sec.get("admin_token")
+    if not (isinstance(jwt, str) and jwt and isinstance(admin, str) and admin):
+        raise ValueError("Existing server secrets required")
     return jwt, admin
 
 

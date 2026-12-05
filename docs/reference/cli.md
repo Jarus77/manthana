@@ -309,7 +309,9 @@ never have to clone the repo to stand up a Docker or TLS deployment.
 
 Health check for the server: secrets valid, database reachable, object store
 available, LLM provider and key, k-anon floor, and the AI budget default.
-For filesystem storage it writes and deletes a private temporary file. On
+For filesystem storage it writes and deletes a private temporary file. Set
+`MANTHANA_SERVER_RAW_DIR` to an absolute path shared by the API and worker.
+A native pilot defaults to `<data directory>/raw`. On
 a Postgres deployment it additionally flags the two configurations that lose data
 or logins silently — an in-memory object store, and non-secure cookies behind
 TLS. Prints org/actor/compaction/invite counts. Exits non-zero on a critical

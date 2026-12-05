@@ -616,10 +616,11 @@ def _create_app(
             except (json.JSONDecodeError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail=f"raw must be JSONL: {exc}") from exc
         key = f"{claims.org_id}/{claims.team_id}/{compaction_id}.jsonl"
-        if not store.publish_raw(compaction_id, claims.org_id, claims.team_id, key,
-                                 encoded, object_store):
+        published = store.publish_raw(compaction_id, claims.org_id, claims.team_id, key,
+                                      encoded, object_store)
+        if published is None:
             raise HTTPException(status_code=404, detail="unknown compaction")
-        return {"object_key": key}
+        return {"object_key": published}
 
     @app.post("/v1/founder/query")
     def founder_query(

@@ -28,7 +28,7 @@ import jwt
 from manthana.schemas import BaseCompaction, CompactionAdapter, KnowledgeNote, NoteStatus
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, col, select
@@ -37,6 +37,7 @@ from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
 from .identity import GOOGLE_ISSUER, ROLES, find_user, google_key, register_google
 from .migrations.runner import migrate, require_head, target_schema
+from .raw_lock import raw_scope
 from .storage import ObjectStore
 from .tables import (
     SERVER_TABLES,
@@ -204,9 +205,9 @@ class ServerStore:
         return self._engine
 
     @contextmanager
-    def transaction(self) -> Iterator[DBSession]:
+    def transaction(self, bind: Connection | Engine | None = None) -> Iterator[DBSession]:
         """Commit the unit of work once, or roll it back on error."""
-        with DBSession(self.engine) as session, session.begin():
+        with DBSession(bind if bind is not None else self.engine) as session, session.begin():
             if self.engine.dialect.name == "sqlite":
                 conn = session.connection()
                 driver = conn.connection.driver_connection
@@ -491,19 +492,9 @@ class ServerStore:
         db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
         return legacy
 
-    @contextmanager
-    def raw_transaction(self, org_id: str, *, deleting_org: bool = False) -> Iterator[DBSession]:
-        """Serialize publication and purge for this org through the transaction commit."""
-        with self.transaction() as db:
-            if deleting_org:
-                self._lock_org_for_delete(db, org_id)
-            else:
-                foundation_phase(db)
-                # SQLite already holds the writer lock. On PostgreSQL NO KEY UPDATE
-                # serializes raw writers and remains compatible with the operator audit.
-                db.exec(select(OrgRow.id).where(OrgRow.id == org_id)
-                        .with_for_update(key_share=True)).first()
-            yield db
+    def raw_scope(self, org_id: str):
+        """Exclude competing raw writers across the snapshot, blob sweep and final commit."""
+        return raw_scope(self.engine, org_id)
 
     @staticmethod
     def _raw_tables(db: DBSession):
@@ -1066,40 +1057,70 @@ class ServerStore:
             return [CompactionAdapter.validate_python(row.data) for row in db.exec(stmt)]
 
     # ── raw transcript release (org-namespaced; ownership enforced by caller) ─
+    @staticmethod
+    def _raw_pointer(db: DBSession, compaction_id: str, org_id: str) -> RawTranscriptRow | None:
+        return db.exec(select(RawTranscriptRow).where(
+            RawTranscriptRow.compaction_id == compaction_id, RawTranscriptRow.org_id == org_id
+        )).first()
+
     def get_raw_key(self, compaction_id: str, org_id: str) -> str | None:
         """Object-store key for a compaction's released raw transcript (org-scoped)."""
         with DBSession(self._engine) as db:
-            row = db.exec(
-                select(RawTranscriptRow)
-                .where(RawTranscriptRow.compaction_id == compaction_id)
-                .where(RawTranscriptRow.org_id == org_id)
-            ).first()
+            row = self._raw_pointer(db, compaction_id, org_id)
             return row.object_key if row else None
 
     def publish_raw(
         self, compaction_id: str, org_id: str, team_id: str, key: str, data: bytes,
         objects: ObjectStore,
-    ) -> bool:
+    ) -> str | None:
+        raw_id = f"raw::{org_id}::{compaction_id}"
         intent_id = uuid.uuid4().hex
-        with self.raw_transaction(org_id) as db:
-            if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
-                return False
-            db.add(RawUploadIntentRow(id=intent_id, org_id=org_id, compaction_id=compaction_id,
-                                      object_key=key))
+        with self.raw_scope(org_id) as bind:
+            with self.transaction(bind) as db:
+                legacy = foundation_phase(db) == "legacy"
+                if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
+                    return None
+                if legacy:
+                    # v0.7.9 selective purge reads exactly one pointer. Reserve it
+                    # before the first put and keep using it if the team changes.
+                    pointer = self._raw_pointer(db, compaction_id, org_id)
+                    if pointer is None:
+                        db.add(RawTranscriptRow(id=raw_id, org_id=org_id,
+                                                compaction_id=compaction_id, object_key=key,
+                                                uploaded_at=_now_iso()))
+                    else:
+                        key = pointer.object_key
+                else:
+                    db.add(RawUploadIntentRow(id=intent_id, org_id=org_id,
+                                              compaction_id=compaction_id, object_key=key))
 
-        # A purge may win between commits, even if the same compaction ID is
-        # subsequently ingested again. Only this upload's surviving intent authorizes I/O.
-        with self.raw_transaction(org_id) as db:
+            if legacy:
+                with self.transaction(bind) as db:
+                    # A v0.7.9 purge can remove the reserved pointer between commits.
+                    pointer = self._raw_pointer(db, compaction_id, org_id)
+                    if pointer is None or pointer.object_key != key:
+                        return None
+                    return self._put_owned_raw(db, compaction_id, org_id, team_id, key,
+                                               data, objects)
+
+        # A purge followed by re-ingest cannot revive this upload's reservation.
+        with self.raw_scope(org_id) as bind, self.transaction(bind) as db:
             intent = db.get(RawUploadIntentRow, intent_id)
             if intent is None:
-                return False
-            if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
-                db.delete(intent)
-                return False
-            objects.put(key, data)
-            self.record_raw(compaction_id, org_id, key, db=db)
+                return None
+            published = self._put_owned_raw(db, compaction_id, org_id, team_id, key, data, objects)
             db.delete(intent)
-        return True
+            return published
+
+    def _put_owned_raw(
+        self, db: DBSession, compaction_id: str, org_id: str, team_id: str, key: str,
+        data: bytes, objects: ObjectStore,
+    ) -> str | None:
+        if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
+            return None
+        objects.put(key, data)
+        self.record_raw(compaction_id, org_id, key, db=db)
+        return key
 
     def record_raw(
         self, compaction_id: str, org_id: str, object_key: str, *, db: DBSession | None = None
@@ -1114,8 +1135,7 @@ class ServerStore:
         model failures, not missing input.
         """
         with self._write(db) as db:
-            raw_id = f"raw::{org_id}::{compaction_id}"
-            previous = db.get(RawTranscriptRow, raw_id)
+            previous = self._raw_pointer(db, compaction_id, org_id)
             if previous is not None and previous.object_key != object_key:
                 # A team change can change the upload key. Keep the superseded
                 # key purge-visible when replacing its published pointer.
@@ -1124,7 +1144,7 @@ class ServerStore:
                                           object_key=previous.object_key))
             db.merge(
                 RawTranscriptRow(
-                    id=raw_id,
+                    id=previous.id if previous else f"raw::{org_id}::{compaction_id}",
                     compaction_id=compaction_id,
                     org_id=org_id,
                     object_key=object_key,

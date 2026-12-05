@@ -82,7 +82,7 @@ def _resolve_config(data: str = "", *, existing_secrets_only: bool = False) -> S
     )
     if db_url.startswith("sqlite") and db_url not in MEMORY_URLS:
         settings.setdefault("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
-    settings.setdefault("MANTHANA_SERVER_RAW_DIR", str(data_dir / "raw"))
+    settings.setdefault("MANTHANA_SERVER_RAW_DIR", str(data_dir.resolve() / "raw"))
     return ServerConfig.from_env(settings)
 
 

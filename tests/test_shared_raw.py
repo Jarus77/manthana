@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from manthana.server.cli import _resolve_config
 from manthana.server.config import ServerConfig
-from manthana.server.storage import make_object_store
+from manthana.server.storage import FileObjectStore, make_object_store
 
 
 @pytest.fixture(autouse=True)
@@ -266,16 +266,16 @@ def test_purge_racing_first_upload(raw_session, monkeypatch, purge_first, whole_
         assert resume.wait(timeout=10)
 
     if purge_first:
-        transaction = writer.raw_transaction
+        scope = writer.raw_scope
 
         @contextmanager
         def pause_after_reservation(org_id):
-            with transaction(org_id) as db:
-                yield db
+            with scope(org_id) as bind:
+                yield bind
             if not ready.is_set():
                 pause()
 
-        monkeypatch.setattr(writer, "raw_transaction", pause_after_reservation)
+        monkeypatch.setattr(writer, "raw_scope", pause_after_reservation)
     else:
         put = objects.put
 
@@ -311,7 +311,150 @@ def test_purge_racing_first_upload(raw_session, monkeypatch, purge_first, whole_
                     deletion.result(timeout=0.2)
         finally:
             resume.set()
-        assert upload.result(timeout=10) is (not purge_first)
+        assert upload.result(timeout=10) == (None if purge_first else key)
         assert deletion.result(timeout=10).error is None
     assert objects.get(key) is None
     assert eraser.raw_object_keys("acme") == []
+
+
+@pytest.mark.parametrize("env_secrets", [False, True], ids=["pilot", "compose"])
+def test_relative_raw_directory_is_rejected_from_either_cwd(tmp_path, monkeypatch, env_secrets):
+    if env_secrets:
+        monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+        monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "adm")
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
+    monkeypatch.setenv("MANTHANA_SERVER_RAW_DIR", "volume")
+    for process in ("api", "worker"):
+        cwd = tmp_path / process
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        with pytest.raises(ValueError, match="MANTHANA_SERVER_RAW_DIR must be an absolute path"):
+            _resolve_config(str(tmp_path / "pilot"))
+        assert not (cwd / "volume").exists()
+
+
+def test_concurrent_first_start_publishes_one_private_credentials_file(tmp_path, monkeypatch):
+    import secrets
+    import tomllib
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    # Stop both callers after both observed an empty data directory.
+    # Check permissions on the inode itself before it acquires its public name.
+    barrier = Barrier(2)
+    generate = secrets.token_hex
+    open_file = os.open
+    creation_modes = []
+
+    def open_private(path, flags, mode=0o777, **kwargs):
+        fd = open_file(path, flags, mode, **kwargs)
+        if flags & os.O_CREAT and Path(path).parent == tmp_path:
+            creation_modes.append(mode)
+        return fd
+
+    def token_hex(nbytes):
+        if nbytes == 32:
+            barrier.wait(timeout=5)
+        return generate(nbytes)
+
+    monkeypatch.setattr(secrets, "token_hex", token_hex)
+    monkeypatch.setattr(os, "open", open_private)
+    with ThreadPoolExecutor(2) as pool:
+        configs = list(pool.map(_resolve_config, [str(tmp_path)] * 2))
+    path = tmp_path / "server-secrets.toml"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert creation_modes == [0o600, 0o600]
+    assert list(tmp_path.iterdir()) == [path]
+    winner = tomllib.loads(path.read_text())["secrets"]
+    assert all(config.jwt_secret == winner["jwt_secret"] and
+               config.admin_token == winner["admin_token"] for config in configs)
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["changed-team", "interrupted-first"])
+def test_v079_purge_erases_candidate_upload_bytes(legacy_db, tmp_path, monkeypatch, interrupted):
+    from manthana.server import ServerStore
+    from manthana.server.migrations.runner import migrate
+    from sqlalchemy import text
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    objects = FileObjectStore(tmp_path / "raw")
+    org, cid, team = "legacy-org", "legacy-digest", "legacy-team"
+    first_key = f"{org}/{team}/{cid}.jsonl"
+    if interrupted:
+        def stop_before_commit(*args, **kwargs):
+            raise RuntimeError("interrupted after put")
+
+        monkeypatch.setattr(store, "record_raw", stop_before_commit)
+        with pytest.raises(RuntimeError, match="interrupted after put"):
+            store.publish_raw(cid, org, team, first_key, b"first", objects)
+        assert objects.get(first_key) == b"first"
+    else:
+        assert store.publish_raw(cid, org, team, first_key, b"first", objects)
+        compaction = store.get_compaction(cid, org)
+        assert compaction is not None
+        store.ingest_compaction(compaction, org_id=org, team_id="new")
+        assert store.publish_raw(cid, org, "new", f"{org}/new/{cid}.jsonl", b"second", objects)
+        published = store.get_raw_key(cid, org)
+        assert published is not None and objects.get(published) == b"second"
+
+    # Frozen v0.7.9 selective purge: read only the first raw_transcript for
+    # this compaction, delete that blob, then drop its pointer and digest.
+    with legacy_db.begin() as db:
+        params = {"cid": cid, "org": org}
+        row = db.execute(text("SELECT id, object_key FROM raw_transcript "
+                              "WHERE compaction_id=:cid AND org_id=:org LIMIT 1"), params).one()
+        assert objects.delete(row.object_key)
+        db.execute(text("DELETE FROM raw_transcript WHERE id=:id"), {"id": row.id})
+        db.execute(text("DELETE FROM released_compaction WHERE id=:id"), {"id": f"{org}::{cid}"})
+    assert objects.get(first_key) is None
+    assert objects.get(f"{org}/new/{cid}.jsonl") is None
+    assert store.raw_object_keys(org) == []
+
+
+@pytest.mark.parametrize("whole_org", [True, False], ids=["tenant", "compaction"])
+def test_unrelated_identity_write_during_delayed_delete(legacy_db, tmp_path, whole_org):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from manthana.server import ServerStore
+    from manthana.server.migrations.runner import migrate
+    from manthana.server.purge import PurgeSelector, delete_org, purge
+
+    migrate(legacy_db)
+    store = ServerStore(legacy_db)
+    store.create_org("other", "Other")
+    objects = FileObjectStore(tmp_path / "raw")
+    org, cid, team = "legacy-org", "legacy-digest", "legacy-team"
+    key = f"{org}/{team}/{cid}.jsonl"
+    assert store.publish_raw(cid, org, team, key, b"raw", objects)
+    deleting, resume = Event(), Event()
+
+    class DelayedDelete:
+        get = objects.get
+        put = objects.put
+
+        def delete(self, key):
+            deleting.set()
+            assert resume.wait(timeout=10)
+            return objects.delete(key)
+
+    with ThreadPoolExecutor(3) as pool:
+        if whole_org:
+            deletion = pool.submit(delete_org, store, DelayedDelete(), org_id=org, confirm=True)
+        else:
+            deletion = pool.submit(purge, store, DelayedDelete(), org_id=org, confirm=True,
+                                   selector=PurgeSelector(contains="migration"))
+        try:
+            assert deleting.wait(timeout=5)
+            retry = pool.submit(store.publish_raw, cid, org, team, key, b"late", objects)
+            unrelated = pool.submit(store.upsert_identity, "google:other", email="a@example.org",
+                                    org_id="other", role="founder")
+            unrelated.result(timeout=3)
+            assert objects.get(key) == b"raw"
+        finally:
+            resume.set()
+        assert deletion.result(timeout=5).error is None
+        assert retry.result(timeout=5) is None
+    assert objects.get(key) is None
+    assert store.get_identity("google:other") is not None
