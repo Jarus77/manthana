@@ -47,6 +47,7 @@ from .console_api import mount_console_api, mount_console_write_api
 from .console_retired import mount_retired_console
 from .consolidate import consolidate_org, consolidate_provider_for, run_consolidation_pass
 from .digest import build_weekly_digest
+from .directory import foundation_phase
 from .enrich import (
     MAX_ITEMS,
     compare_enrichment,
@@ -62,6 +63,7 @@ from .metering import MeteredProvider, QuotaExceededError, month_key
 from .migrations.runner import SchemaMismatch, require_head
 from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
 from .overview import overview_provider_for, refresh_org_overviews, run_overview_pass
+from .permissions import record_audit, resolve_principal
 from .purge import PurgeSelector, purge
 from .purge import delete_org as delete_org_tenant
 from .signup import mount_signup
@@ -494,17 +496,25 @@ def _create_app(
 
     @app.post("/v1/admin/invites")
     def create_invite(
-        body: CreateInvite, _: Annotated[None, Depends(require_admin)]
+        body: CreateInvite, x_admin_token: Annotated[str, Header()] = "",
     ) -> dict[str, Any]:
         """Mint an onboarding invite the engineer redeems for a team token (so the token
         never travels in Slack). ``actor`` bound = single-engineer; ``actor`` null = open
         team invite (engineer supplies their email at redemption)."""
         code = secrets.token_urlsafe(8)
         expires = datetime.now(UTC) + timedelta(minutes=max(1, body.expires_minutes))
-        store.create_invite(
-            code, org_id=body.org_id, team_id=body.team_id, actor=body.actor,
-            uses=max(1, body.uses), expires_at=expires,
-        )
+        with store.transaction() as db:
+            principal = resolve_principal(store, config, credential=x_admin_token,
+                                          ingress="admin", db=db)
+            if principal.kind != "operator":
+                raise HTTPException(401, "invalid admin token")
+            store.create_invite(
+                code, org_id=body.org_id, team_id=body.team_id, actor=body.actor,
+                uses=max(1, body.uses), expires_at=expires, db=db,
+            )
+            if foundation_phase(db) == "active":
+                record_audit(db, principal, org_id=body.org_id, action="members.manage",
+                             resource=code, outcome="allow")
         return {"code": code, "expires_at": expires.isoformat(), "actor": body.actor}
 
     @app.post("/v1/enroll")

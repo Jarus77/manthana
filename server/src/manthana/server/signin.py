@@ -589,13 +589,9 @@ def link_actor(
     sid = verify_auth_reference(config.jwt_secret, "recent_provider", recent_proof)
     if sid != session.session_id:
         raise AuthError("Recent provider sign-in required")
-    if db.get(OrgRow, session.org_id, with_for_update=True) is None:
-        raise AuthError("Unknown project")
     # The project lock fences removal of its member. Taking a user lock here
     # would invert the provider-key/user lock order when attaching the identity.
-    session.require_current_account(db, lock=False)
-    if db.get(ProjectMembershipRow, (session.org_id, session.user_id),
-              with_for_update=True) is None:
+    if session.current_membership(db, lock=True, lock_account=False) is None:
         raise AuthError("Current membership required")
     binding = _binding(session.user_id, session.org_id, sid)
     return LinkActor(session.org_id, binding, session.user_id)

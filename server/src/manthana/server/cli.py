@@ -35,6 +35,7 @@ from .identity import IdentityKey, InvalidLegacyIdentities, provision_named_seat
 from .migrations.runner import SchemaMismatch, require_head_connection
 from .migrations.runner import migrate as migrate_engine
 from .store import ServerStore
+from .tables import ProjectIdRow
 
 app = typer.Typer(help="Manthana org server.", no_args_is_help=True, add_completion=False)
 
@@ -192,7 +193,8 @@ def user_token(
     with _operator_database(data) as (config, db):
         user = provision_named_seat(db, org, user_id, role)
         token = issue_user_session(config.jwt_secret, user_id=user_id, org_id=org, role=role,
-                                   expires_days=config.session_days, incarnation=user.incarnation)
+                                   expires_days=config.session_days, incarnation=user.incarnation,
+                                   generation=db.get_one(ProjectIdRow, org).generation)
     typer.echo(token)
 
 

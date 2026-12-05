@@ -55,15 +55,15 @@ from .mining import (
     run_mining,
 )
 from .permissions import (
+    DeniedCredential,
     Principal,
-    RevokedCredential,
+    can_attribute_denial,
     record_audit,
     require_project,
     resolve_principal,
 )
 from .storage import ObjectStore
 from .store import ServerStore
-from .tables import OrgRow
 
 _log = logging.getLogger(__name__)
 
@@ -260,13 +260,13 @@ def promote_console_member(config: ServerConfig, store: ServerStore, cookie: str
                 record_audit(db, principal, org_id=org_id, action="members.manage",
                              resource=identity_id, outcome="allow")
     except HTTPException as exc:
-        if isinstance(exc, RevokedCredential):
+        if isinstance(exc, DeniedCredential):
             principal = exc.principal
             org_id = principal.org_id or ""
         if principal is not None and org_id:
             # The domain transaction has rolled back. Don't recreate a purged org's trail.
             with store.transaction() as audit_db:
-                if audit_db.get(OrgRow, org_id, with_for_update={"read": True}) is not None:
+                if can_attribute_denial(audit_db, principal, org_id):
                     record_audit(audit_db, principal, org_id=org_id, action="members.manage",
                                  resource=identity_id, outcome="deny")
         raise

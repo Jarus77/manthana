@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hmac
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -29,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 import jwt
 from jwt.utils import base64url_encode
 
-from .tables import OrgRow, ProjectMembershipRow, UserRow
+from .tables import OrgRow, ProjectIdRow, ProjectMembershipRow, UserRow
 
 if TYPE_CHECKING:
     from sqlmodel import Session
@@ -63,6 +64,14 @@ class AuthError(Exception):
     """Raised on invalid/expired tokens."""
 
 
+class ExpiredProjectCredential(AuthError):
+    """Signed claims may identify a denied request after checking their live tenant binding."""
+
+    def __init__(self, claims: dict[str, Any]):
+        super().__init__("Project credential expired")
+        self.claims = claims
+
+
 @dataclass(frozen=True)
 class ActiveSession:
     user_id: str
@@ -75,6 +84,7 @@ class UserSessionClaims(ActiveSession):
     expires_at: int
     session_id: str
     incarnation: str | None = None
+    generation: str | None = None
 
     def require_current_account(self, db: Session, *, lock: bool = True) -> None:
         # Hold the account through the membership read or project-selection write.
@@ -88,6 +98,8 @@ class UserSessionClaims(ActiveSession):
     ) -> ProjectMembershipRow | None:
         if lock:
             db.get(OrgRow, self.org_id, with_for_update=True)
+        if not matches_project_generation(db, self.org_id, self.generation):
+            raise AuthError("Project credential expired")
         self.require_current_account(db, lock=lock_account)
         return db.get(ProjectMembershipRow, (self.org_id, self.user_id),
                       populate_existing=True, with_for_update=lock)
@@ -96,12 +108,14 @@ class UserSessionClaims(ActiveSession):
 def issue_user_session(
     secret: str, *, user_id: str, org_id: str, role: str, expires_days: int,
     expires_at: int | None = None, session_id: str | None = None, incarnation: str | None = None,
+    generation: str | None = None,
 ) -> str:
     if not user_id or not org_id or role not in ("founder", "engineer"):
         raise ValueError("Invalid project membership")
     deadline = int((datetime.now(UTC) + timedelta(days=expires_days)).timestamp())
     return jwt.encode({
         "account": incarnation,
+        **({"generation": generation} if generation is not None else {}),
         "scope": "user", "sub": user_id, "uid": user_id, "org": org_id, "role": role,
         "exp": deadline if expires_at is None else min(deadline, expires_at),
         "jti": secrets.token_urlsafe(24), "sid": session_id or secrets.token_urlsafe(24),
@@ -112,7 +126,8 @@ def verify_project_token(secret: str, token: str) -> dict[str, Any]:
     """Verify a project credential before using its scope to select an authority."""
     try:
         decoded = jwt.PyJWT().decode_complete(
-            token, secret, algorithms=[ALGORITHM], options={"require": ["exp", "org", "scope"]}
+            token, secret, algorithms=[ALGORITHM],
+            options={"require": ["exp", "org", "scope"], "verify_exp": False},
         )
         claims = decoded["payload"]
         # A blocklist fingerprint identifies the exact serialization issued by this server.
@@ -127,6 +142,9 @@ def verify_project_token(secret: str, token: str) -> dict[str, Any]:
             raise AuthError("Missing actor")
         if claims["scope"] == "agent" and not isinstance(claims.get("team"), str):
             raise AuthError("Missing team")
+        # Check expiry last so only fully verified claims can accompany a denial.
+        if time.time() >= claims["exp"]:
+            raise ExpiredProjectCredential(claims)
         return claims
     except (jwt.PyJWTError, ValueError, TypeError, OverflowError, RecursionError):
         raise AuthError("Invalid project credential") from None
@@ -139,6 +157,10 @@ def authenticate_credential(secret: str, admin_token: str, token: str) -> dict[s
     operator = hmac.compare_digest(token.encode(), admin_token.encode())
     try:
         claims = verify_project_token(secret, token)
+    except ExpiredProjectCredential:
+        if operator:
+            raise AuthError("Ambiguous credential") from None
+        raise
     except AuthError:
         if operator:
             return None
@@ -158,7 +180,7 @@ def user_session_claims(claims: dict[str, Any]) -> UserSessionClaims:
             or claims.get("account") is not None and not isinstance(claims["account"], str)):
         raise AuthError("Invalid user session")
     return UserSessionClaims(claims["uid"], claims["org"], claims["role"],
-                             claims["exp"], sid, claims.get("account"))
+                             claims["exp"], sid, claims.get("account"), claims.get("generation"))
 
 
 def verify_user_session(secret: str, token: str) -> UserSessionClaims:
@@ -193,6 +215,11 @@ def credential_org(org: str, generation: str | None, store: ServerStore | None,
         if generation != current:
             raise AuthError("Project credential expired")
     return org
+
+
+def matches_project_generation(db: Session, org: str, generation: str | None) -> bool:
+    project = db.get(ProjectIdRow, org, populate_existing=True)
+    return project is not None and project.live_id == org and project.generation == generation
 
 
 def verify_team_token(

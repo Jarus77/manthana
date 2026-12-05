@@ -3,11 +3,14 @@
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
+from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 from fastapi import HTTPException
-from manthana.server import ServerConfig
+from fastapi.testclient import TestClient
+from manthana.server import ServerConfig, create_app
 from manthana.server.auth import (
     issue_engineer_token,
     issue_founder_token,
@@ -15,9 +18,11 @@ from manthana.server.auth import (
     issue_user_session,
 )
 from manthana.server.identity import provision_named_seat
-from manthana.server.migrations.runner import migrate, require_head
+from manthana.server.llm import ScriptedProvider
+from manthana.server.migrations.runner import migrate
 from manthana.server.permissions import require_project, resolve_principal
-from manthana.server.ui import promote_console_member, session_for
+from manthana.server.storage import InMemoryObjectStore
+from manthana.server.ui import COOKIE, promote_console_member, session_for
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 
@@ -26,12 +31,12 @@ ACTIONS = {"wiki.read", "wiki.teach", "oversight.read", "members.manage", "mine.
            "room.read", "room.manage", "thread.write"}
 
 
-def named(store, role="engineer", org="one", claimed_role=None, uid="human"):
+def named(store, role="engineer", org="one", claimed_role=None, uid="human", expires_days=1):
     with store.transaction() as db:
         user = provision_named_seat(db, org, uid, role)
         return issue_user_session(CONFIG.jwt_secret, user_id=user.id, org_id=org,
                                   role=claimed_role or role, incarnation=user.incarnation,
-                                  expires_days=1)
+                                  expires_days=expires_days)
 
 
 def resolve(store, token):
@@ -127,20 +132,24 @@ def test_invalid_ambiguous_expired_and_revoked_credentials(head_store):
 
 
 @pytest.mark.parametrize("requested_org", ["one", "two"])
-def test_revoked_founder_promotion_audits_only_verified_project(head_store, requested_org):
+@pytest.mark.parametrize("denial", ["revoked", "expired"])
+def test_denied_founder_promotion_audits_only_verified_project(head_store, requested_org, denial):
     store = head_store
     store.create_org("one", "One")
     store.create_org("two", "Two")
-    token = named(store, "founder")
-    store.revoke_token(token)
+    token = named(store, "founder", expires_days=-1 if denial == "expired" else 1)
+    if denial == "revoked":
+        store.revoke_token(token)
     target = "google:target"
     store.upsert_identity(target, org_id="one", role="engineer", email="target@one.test")
 
     foreign_signature = issue_founder_token("another-secret" * 3, org_id="two")
+    client = TestClient(create_app(CONFIG, store, InMemoryObjectStore(), ScriptedProvider([])))
     for credential in (foreign_signature, token):
-        with pytest.raises(HTTPException) as denied:
-            promote_console_member(CONFIG, store, credential, target, requested_org=requested_org)
-        assert denied.value.status_code == 401
+        client.cookies.set(COOKIE, credential)
+        response = client.post("/ui/api/console/members/promote",
+                               json={"identity_id": target, "org_id": requested_org})
+        assert response.status_code == 401
 
     member = store.get_identity(target, org_id="one")
     assert member and member.role == "engineer"
@@ -165,22 +174,52 @@ def test_member_write_authorization_holds_membership_through_commit(head_store):
     assert head_store.set_identity_role("human", "one", "engineer")
 
 
-def test_promotion_audit_is_atomic_and_denial_precedes_target_access(head_store, monkeypatch):
-    store = head_store
-    store.create_org("one", "One")
-    token = named(store, "founder")
-    store.upsert_identity("google:target", org_id="one", role="engineer", email="target@one.test")
-
+@contextmanager
+def fail_audit_insert(store):
     def audit_failure(conn, cursor, statement, parameters, context, executemany):
         if statement.lower().startswith("insert into project_audit"):
             raise RuntimeError("audit unavailable")
 
     event.listen(store.engine, "before_cursor_execute", audit_failure)
     try:
-        with pytest.raises(RuntimeError, match="audit unavailable"):
-            promote_console_member(CONFIG, store, token, "google:target", "one")
+        yield
     finally:
         event.remove(store.engine, "before_cursor_execute", audit_failure)
+
+
+def test_operator_invite_and_audit_commit_together(head_store):
+    store = head_store
+    store.create_org("one", "One")
+    client = TestClient(create_app(CONFIG, store, InMemoryObjectStore(), ScriptedProvider([])))
+    url = "/v1/admin/invites"
+    body = {"org_id": "one", "team_id": "core"}
+    headers = {"X-Admin-Token": CONFIG.admin_token}
+    with fail_audit_insert(store), pytest.raises(RuntimeError, match="audit unavailable"):
+        client.post(url, headers=headers, json=body)
+    assert store.list_invites("one") == []
+    response = client.post(url, headers=headers, json=body)
+    assert response.status_code == 200
+    code = response.json()["code"]
+    assert store.get_invite(code) is not None
+    with store.transaction() as db:
+        row = db.execute(text(
+            "SELECT org_id, user_id, kind, ingress, action, outcome, grant_ref, resource "
+            "FROM project_audit"
+        )).one()
+    assert tuple(row) == (
+        "one", None, "operator", "admin", "members.manage", "allow",
+        store.token_fingerprint(CONFIG.admin_token), sha256(code.encode()).hexdigest(),
+    )
+
+
+def test_promotion_audit_is_atomic_and_denial_precedes_target_access(head_store, monkeypatch):
+    store = head_store
+    store.create_org("one", "One")
+    token = named(store, "founder")
+    store.upsert_identity("google:target", org_id="one", role="engineer", email="target@one.test")
+
+    with fail_audit_insert(store), pytest.raises(RuntimeError, match="audit unavailable"):
+        promote_console_member(CONFIG, store, token, "google:target", "one")
     assert store.get_identity("google:target", org_id="one").role == "engineer"
     promote_console_member(CONFIG, store, token, "google:target", "one")
     assert store.get_identity("google:target", org_id="one").role == "founder"
@@ -205,7 +244,10 @@ def test_audit_revision_is_repeatable(db_engine, previous):
         migrate(db_engine, previous)
     for _ in range(2):
         assert migrate(db_engine, "0005_audit") == "0005_audit"
-    require_head(db_engine)
+    with db_engine.connect() as db:
+        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
+            "0005_audit"
+        )
 
 
 def test_legacy_upgrade_defers_authority_until_activation(legacy_db):

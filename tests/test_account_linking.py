@@ -22,6 +22,7 @@ from manthana.server.storage import InMemoryObjectStore
 from manthana.server.store import RetiredProjectIdError
 from manthana.server.tables import AuthStateRow, UserRow
 from manthana.server.ui import COOKIE, session_for
+from sqlalchemy import text
 from sqlmodel import Session
 from test_delete_org import _comp
 from test_provider_signin import API, PROJECTS, SECRET, browser, claims, invitation, login
@@ -206,8 +207,11 @@ def test_upgrade_denies_old_founder_after_audited_id_reuse(db_engine, monkeypatc
     store.create_org("one", "Original")
     store.create_org("two", "Survivor")
     token = issue_founder_token(SECRET, org_id="one")
+    revoked = issue_founder_token(SECRET, org_id="one", expires_days=2)
+    expired = issue_founder_token(SECRET, org_id="one", expires_days=-1)
     old_agent = issue_team_token(SECRET, org_id="one", team_id="core", actor="agent")
     survivor_token = issue_founder_token(SECRET, org_id="two")
+    store.revoke_token(revoked)
     delete_org(store, InMemoryObjectStore(), org_id="one", confirm=True)
     delete_org(store, InMemoryObjectStore(), org_id="two", confirm=False)
     store.create_org("one", "Replacement")
@@ -218,6 +222,13 @@ def test_upgrade_denies_old_founder_after_audited_id_reuse(db_engine, monkeypatc
     migrate(db_engine)
 
     client, _ = browser(store, monkeypatch)
+    for credential in (revoked, expired):
+        client.cookies.set(COOKIE, credential)
+        denied = client.post("/ui/api/console/members/promote",
+                             json={"org_id": "one", "identity_id": "target"})
+        assert denied.status_code == 401
+    with store.transaction() as db:
+        assert not db.execute(text("SELECT id FROM project_audit WHERE org_id='one'")).all()
     client.cookies.set(COOKIE, token)
     assert client.get("/ui/api/console/members").status_code == 401
     assert client.get("/v1/founder/topics", params={"org_id": "one"},
@@ -227,6 +238,18 @@ def test_upgrade_denies_old_founder_after_audited_id_reuse(db_engine, monkeypatc
     assert_replacement_sync(client, "one")
     client.cookies.clear()
     token_login(client, survivor_token)
+    assert client.get("/ui/api/console/members").status_code == 200
+
+    # Both offline issuance and a subsequent project selection bind the new generation.
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", SECRET)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "admin")
+    issued = CliRunner().invoke(cli.app, [
+        "user-token", "--org", "one", "--user-id", "new-owner", "--role", "founder",
+    ])
+    assert issued.exit_code == 0, issued.output
+    client.cookies.clear()
+    token_login(client, issued.stdout.strip())
+    assert client.post(f"{PROJECTS}/one/select", json={}).status_code == 200
     assert client.get("/ui/api/console/members").status_code == 200
 
 

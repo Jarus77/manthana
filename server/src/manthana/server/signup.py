@@ -43,7 +43,7 @@ from .auth import (
 from .config import ServerConfig
 from .directory import foundation_phase
 from .store import ServerStore
-from .tables import OrgDomainRow, UserRow
+from .tables import OrgDomainRow, ProjectIdRow, UserRow
 from .ui import COOKIE
 
 _log = logging.getLogger(__name__)
@@ -395,6 +395,7 @@ def named_cookie(
         config.jwt_secret, user_id=session.user_id, org_id=session.org_id,
         role=session.role, expires_days=config.session_days, expires_at=expires_at,
         session_id=session_id, incarnation=db.get_one(UserRow, session.user_id).incarnation,
+        generation=db.get_one(ProjectIdRow, session.org_id).generation,
     ))
 
 

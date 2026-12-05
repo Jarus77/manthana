@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
@@ -16,11 +16,17 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlmodel import Session
 
-from .auth import AuthError, authenticate_credential, credential_org, user_session_claims
+from .auth import (
+    AuthError,
+    ExpiredProjectCredential,
+    authenticate_credential,
+    matches_project_generation,
+    user_session_claims,
+)
 from .config import ServerConfig
 from .directory import foundation_phase
 from .store import ServerStore
-from .tables import OrgRow, ProjectAuditRow, ProjectIdRow, ProjectMembershipRow, UserRow
+from .tables import OrgRow, ProjectAuditRow, ProjectMembershipRow, UserRow
 
 _MEMBER = frozenset({"wiki.read", "wiki.teach", "room.read", "thread.write"})
 _FOUNDER = _MEMBER | {"oversight.read", "members.manage", "mine.start", "room.manage"}
@@ -39,13 +45,14 @@ class Principal:
     _expires_at: int = field(default=0, repr=False)
     _revocation_key: str = field(default="", repr=False)
     _incarnation: str | None = field(default=None, repr=False)
+    _generation: str | None = field(default=None, repr=False)
 
 
-class RevokedCredential(HTTPException):
+class DeniedCredential(HTTPException):
     """Carry the signed identity across rollback for the denial audit."""
 
-    def __init__(self, principal: Principal):
-        super().__init__(401, "Credential revoked")
+    def __init__(self, principal: Principal, reason: str):
+        super().__init__(401, reason)
         self.principal = principal
 
 
@@ -56,37 +63,46 @@ def resolve_principal(
     """Authenticate one raw credential and tag it with the ingress chosen by the handler."""
     try:
         claims = authenticate_credential(config.jwt_secret, config.admin_token, credential)
-        named = user_session_claims(claims) if claims and claims["scope"] == "user" else None
+    except ExpiredProjectCredential as exc:
+        claims = exc.claims
+        expired = True
     except AuthError as exc:
         raise HTTPException(401, "Invalid or ambiguous credential") from exc
+    else:
+        expired = False
     fingerprint = store.token_fingerprint(credential)
     if claims is None:
         return Principal("operator", None, None, None, ingress, fingerprint)
     org = claims["org"]
     scope = claims["scope"]
     key = store.revocation_key(credential)
-    if named is not None:
-        principal = Principal("named", org, named.user_id, None, ingress, fingerprint,
-                              named.expires_at, key, named.incarnation)
-    else:
-        principal = Principal("agent" if scope == "agent" else "legacy", org, None, scope,
-                              ingress, fingerprint, claims["exp"], key, claims.get("generation"))
+    generation = claims.get("generation")
     with nullcontext(db) if db is not None else store.transaction() as session:
         phase = foundation_phase(session)
-        if store.is_grant_revoked(session, key, fingerprint):
-            raise RevokedCredential(principal)
         try:
-            if named is not None:
+            if scope == "user":
+                named = user_session_claims(claims)
                 if phase != "active":
                     raise HTTPException(401, "Named sign-in unavailable")
                 member = named.current_membership(session, lock_account=False)
                 # The account is authenticated even after removal. Retain the UID for
                 # a denial audit, and let the locked membership decide each action.
-                return replace(principal, role=member.role if member is not None else None)
-            credential_org(org, claims.get("generation"), store, session)
-            return principal
+                principal = Principal("named", org, named.user_id, member.role if member else None,
+                                      ingress, fingerprint, named.expires_at, key,
+                                      named.incarnation, generation)
+            else:
+                if not matches_project_generation(session, org, generation):
+                    raise AuthError("Project credential expired")
+                principal = Principal("agent" if scope == "agent" else "legacy", org, None, scope,
+                                      ingress, fingerprint, claims["exp"], key,
+                                      _generation=generation)
         except AuthError:
             raise HTTPException(401, "Credential is no longer valid") from None
+        if expired:
+            raise DeniedCredential(principal, "Credential expired")
+        if store.is_grant_revoked(session, key, fingerprint):
+            raise DeniedCredential(principal, "Credential revoked")
+        return principal
 
 
 def require_project(db: Session, p: Principal, org_id: str, *, action: str) -> None:
@@ -107,6 +123,8 @@ def require_project(db: Session, p: Principal, org_id: str, *, action: str) -> N
     # before either takes a shared lock on the member the other intends to update.
     if db.get(OrgRow, org_id, with_for_update={"read": action != "members.manage"}) is None:
         raise HTTPException(404, "Project unavailable")
+    if not matches_project_generation(db, org_id, p._generation):
+        raise HTTPException(401, "Project credential expired")
     if p.kind == "named":
         if not active:
             raise HTTPException(403, "Named membership unavailable")
@@ -120,15 +138,26 @@ def require_project(db: Session, p: Principal, org_id: str, *, action: str) -> N
                 return
             raise HTTPException(403, "Project role cannot perform this action")
     elif p.kind == "legacy":
-        project = db.get(ProjectIdRow, org_id, populate_existing=True)
-        if project is None or project.live_id is None or project.generation != p._incarnation:
-            raise HTTPException(401, "Project credential expired")
         if action == "wiki.read" or (p.role == "founder" and action == "oversight.read"):
             return
         if not active and (action == "wiki.teach" or
                            (p.role == "founder" and action in {"mine.start", "members.manage"})):
             return
     raise HTTPException(404 if action in _NESTED else 403, "Project action unavailable")
+
+
+def can_attribute_denial(db: Session, p: Principal, org_id: str) -> bool:
+    """Recheck the signed identities after rollback and hold them through audit insertion."""
+    if db.get(OrgRow, org_id, with_for_update={"read": True}) is None:
+        return False
+    if p.kind == "operator":
+        return True
+    if org_id != p.org_id or not matches_project_generation(db, org_id, p._generation):
+        return False
+    if p.kind == "named":
+        user = db.get(UserRow, p.user_id, with_for_update={"read": True})
+        return user is not None and user.incarnation == p._incarnation
+    return True
 
 
 def record_audit(db: Session, p: Principal, *, org_id: str, action: str, resource: str,

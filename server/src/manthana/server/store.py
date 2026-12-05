@@ -667,9 +667,10 @@ class ServerStore:
         actor: str | None = None,
         uses: int = 1,
         expires_at: datetime,
+        db: DBSession | None = None,
     ) -> None:
         """Store an onboarding invite (redeemed at POST /v1/enroll for a team token)."""
-        with self.transaction() as db:
+        with self._write(db) as db:
             if foundation_phase(db) == "active":
                 self._implicit_team(db, org_id, team_id)
             db.merge(
