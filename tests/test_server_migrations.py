@@ -227,6 +227,20 @@ def test_alembic_uses_supplied_connection(legacy_db: Engine, monkeypatch: pytest
         assert snapshot(db) == before
 
 
+def test_programmatic_downgrade_leaves_legacy_unversioned(legacy_db: Engine):
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(CONFIG))
+    with legacy_db.begin() as db:
+        cfg.attributes["connection"] = db
+        with pytest.raises(SchemaMismatch):
+            command.downgrade(cfg, BASELINE)
+    tables = inspect(legacy_db).get_table_names()
+    assert "alembic_version" not in tables
+    assert "foundation_bootstrap" not in tables
+
+
 def test_ignore_other_schemas(db_engine: Engine):
     with db_engine.connect() as db:
         if db.dialect.name == "sqlite":
@@ -550,3 +564,16 @@ def test_verbose_current_omits_connection_url(db_engine: Engine, monkeypatch: py
     for output in (current.stdout, current.stderr):
         assert sentinel not in output
         assert "://" not in output
+
+
+def test_cli_engine_configuration_error_omits_url_secrets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        "MANTHANA_SERVER_DB_URL",
+        "sqlite://private-user:private-password@localhost/db?token=private-query",
+    )
+    result = cli("upgrade", "head")
+    assert result.returncode != 0
+    for output in (result.stdout, result.stderr):
+        for secret in ("private-user", "private-password", "private-query"):
+            assert secret not in output
+    assert "MANTHANA_SERVER_DB_URL" in result.stdout + result.stderr

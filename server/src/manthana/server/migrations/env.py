@@ -26,6 +26,10 @@ def run(conn: Connection) -> None:
     scripts = context.script
     ctx = context.get_context()
     read_only = bool(ctx.opts.get("dont_mutate"))
+    # Programmatic commands have no CLI options. Upgrade and downgrade both
+    # set destination_rev, but Alembic gives their migration callbacks distinct names.
+    if not read_only and getattr(ctx.opts.get("fn"), "__name__", None) != "upgrade":
+        raise SchemaMismatch("Use upgrade or current with the server migration environment")
     if not cfg.attributes.get("migration_lock_held"):
         _lock(conn, read_only=read_only)
     if read_only:
@@ -64,7 +68,11 @@ supplied = cfg.attributes.get("connection")
 if supplied is not None:
     run(supplied)
 else:
-    engine = create_engine(os.environ["MANTHANA_SERVER_DB_URL"], poolclass=NullPool)
+    try:
+        engine = create_engine(os.environ["MANTHANA_SERVER_DB_URL"], poolclass=NullPool)
+    except Exception:
+        # Dialect and driver configuration errors can include the entire URL.
+        raise CommandError("Could not configure the engine from MANTHANA_SERVER_DB_URL") from None
     try:
         with engine.begin() as connection:
             run(connection)
