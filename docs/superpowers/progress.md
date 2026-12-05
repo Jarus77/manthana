@@ -27,6 +27,8 @@ Read this first after any context reset.
 - 2026-12-05 23:45: Team feedback: "UI via Codex looks like AI slop; product unclear; Claude is better at UI" → Claude hand-built a product-first home page (site-v3, merged 3078dbe), LIVE on latentspaces.in. UI work is now Claude's, not Codex's.
 - INCIDENT 2026-12-05: a Codex-built site section shipped a screenshot containing real third-party customer data. Removed from the live site within minutes and from repo HEAD; still in older git history (owner decision on a history rewrite). Rule: product imagery must use fictional data only.
 
+- 2026-12-05 23:50: Soham-joshi04 invited as collaborator (write). README rewritten + CONTRIBUTING.md (5f0a836). v0.10 plan critic-revised (20 tasks). Infra tasks 5–6 prepared; infra lane paused until the v0.8 app candidate image exists (app tasks 25–29). v0.11 plan drafting. App runner on v0.8 task 8.
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
