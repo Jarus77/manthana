@@ -53,9 +53,10 @@ async function parse(resp: Response): Promise<never | unknown> {
 }
 
 /** GET `base + path`. */
-async function getFrom<T>(base: string, path: string): Promise<T> {
+export async function getFrom<T>(base: string, path: string, cache?: RequestCache): Promise<T> {
   const resp = await fetch(`${base}${path}`, {
     credentials: 'same-origin',
+    cache,
     headers: { accept: 'application/json' },
   })
   return parse(resp) as Promise<T>
@@ -66,7 +67,7 @@ async function getFrom<T>(base: string, path: string): Promise<T> {
  * rejects non-JSON writes under /ui/api/ as CSRF-shaped, since only a
  * same-origin script can set it — an HTML form cannot.
  */
-async function postTo<T>(base: string, path: string, body: unknown = {}): Promise<T> {
+export async function postTo<T>(base: string, path: string, body: unknown = {}): Promise<T> {
   const resp = await fetch(`${base}${path}`, {
     method: 'POST',
     credentials: 'same-origin',

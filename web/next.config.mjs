@@ -16,6 +16,7 @@ const API_ORIGIN = process.env.MANTHANA_API_ORIGIN ?? 'http://127.0.0.1:8000'
 const nextConfig = {
   // Traced standalone bundle — see web/Dockerfile.
   output: 'standalone',
+  ...(process.env.NEXT_PUBLIC_MANTHANA_MOCK === '1' && { devIndicators: false }),
   async rewrites() {
     return process.env.NODE_ENV === 'production'
       ? []

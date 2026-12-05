@@ -46,10 +46,17 @@ export function SignupShell({
  * kind of act. The mark keeps its own geometry so the button is still
  * recognisable at a glance.
  */
-export function GoogleButton({ invite }: { invite?: string }) {
-  const href = invite ? `/ui/auth/google?invite=${encodeURIComponent(invite)}` : '/ui/auth/google'
+export function GoogleButton({ invite, returnTo, onClick }: {
+  invite?: string
+  returnTo?: string | null
+  onClick?: React.MouseEventHandler<HTMLAnchorElement>
+}) {
+  const query = new URLSearchParams()
+  if (invite) query.set('invite', invite)
+  if (returnTo) query.set('return_to', returnTo)
+  const href = '/ui/auth/google' + (query.size ? '?' + query : '')
   return (
-    <a href={href} className="button button-progressive button-wide">
+    <a href={href} onClick={onClick} className="button button-progressive button-wide">
       <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden>
         <path
           fill="currentColor"

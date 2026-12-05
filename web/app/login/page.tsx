@@ -18,12 +18,16 @@
  * button.
  */
 
-import { useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { localRoomReturn, markProviderSignIn, rememberRoomReturn } from '@/lib/room-navigation'
 import useSWR from 'swr'
 import { GoogleButton, Muted, SignupShell } from '@/components/signup/Shell'
-import { ApiError, post } from '@/lib/api'
+import { ApiError, getFrom, post } from '@/lib/api'
+import { notifySessionChange } from '@/lib/session-change'
+import type { Me } from '@/lib/types'
 
-type PublicConfig = { signup_enabled: boolean }
+type PublicConfig = { signup_enabled: boolean; providers?: Array<'google' | 'slack'> }
 
 const publicConfigFetcher = async (path: string): Promise<PublicConfig> => {
   const resp = await fetch(path, { headers: { accept: 'application/json' } })
@@ -36,16 +40,96 @@ function landingFor(role: string): string {
   return role === 'engineer' ? '/home' : '/console'
 }
 
-export default function LoginPage() {
+function LoginForm() {
+  const params = useSearchParams()
+  const returnTo = localRoomReturn(params.get('return_to'))
   const [token, setToken] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [authAttempt, setAuthAttempt] = useState<{ popup: Window | null } | null>(null)
   // Failure here is not worth surfacing: it only decides whether one button is
   // drawn, and the token box works regardless.
   const { data: config } = useSWR<PublicConfig>('/ui/api/config', publicConfigFetcher, {
     revalidateOnFocus: false,
     shouldRetryOnError: false,
   })
+
+  const providers = config?.providers ?? (config?.signup_enabled ? ['google'] : [])
+  function startProvider(event: React.MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const popup = window.open('about:blank', '_blank', 'popup,width=600,height=720')
+    if (!popup) {
+      rememberRoomReturn(returnTo)
+      if (returnTo) {
+        // Native link activation can still open a tab when scripted popups are blocked.
+        event.currentTarget.target = '_blank'
+        event.currentTarget.rel = 'noopener'
+        setError('')
+        setAuthAttempt({ popup: null })
+      } else markProviderSignIn()
+      return
+    }
+    event.preventDefault()
+    authAttempt?.popup?.close()
+    // The provider cannot navigate the original tab. It stays on the local room URL handoff.
+    popup.opener = null
+    popup.location.replace(event.currentTarget.href)
+    setError('')
+    setAuthAttempt({ popup })
+  }
+
+  useEffect(() => {
+    if (!authAttempt) return
+    let current = true
+    let reading = false
+    const { popup } = authAttempt
+    const check = async () => {
+      if (!current || reading) return
+      // OAuth redirects away and back. Legacy callbacks can finish at server-rendered /ui.
+      if (popup && !popup.closed) {
+        try {
+          const { origin, pathname } = popup.location
+          if (
+            origin !== location.origin ||
+            !(
+              /^\/(?:home|console|welcome|rooms)(?:\/|$)/.test(pathname) ||
+              /^\/ui(?:\/?|\/home\/?|\/welcome\/?)$/.test(pathname)
+            )
+          )
+            return
+        } catch {
+          return
+        }
+      }
+      reading = true
+      try {
+        const viewer = await getFrom<Me>('/ui/api/wiki', '/me', 'no-store')
+        if (returnTo) await getFrom('/ui/api', '/projects', 'no-store')
+        if (!current) return
+        popup?.close()
+        rememberRoomReturn(null)
+        notifySessionChange()
+        window.location.replace(returnTo ?? landingFor(viewer.role))
+      } catch {
+        // Some providers sever the WindowProxy before the callback completes. Keep checking the cookie.
+      } finally {
+        reading = false
+      }
+    }
+    const interval = setInterval(check, 1500)
+    const timeout = setTimeout(() => {
+      setAuthAttempt(null)
+      setError('Sign-in timed out. Try again.')
+    }, 900_000)
+    window.addEventListener('focus', check)
+    void check()
+    return () => {
+      current = false
+      clearInterval(interval)
+      clearTimeout(timeout)
+      window.removeEventListener('focus', check)
+    }
+  }, [authAttempt, returnTo])
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -55,7 +139,9 @@ export default function LoginPage() {
       const { role } = await post<{ role: string }>('/login', { token })
       // A full navigation, not router.push: the session cookie was just set and
       // every cached SWR key was fetched as a signed-out user.
-      window.location.href = landingFor(role)
+      rememberRoomReturn(null)
+      notifySessionChange()
+      window.location.href = returnTo ?? landingFor(role)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not sign in')
       setBusy(false)
@@ -66,10 +152,36 @@ export default function LoginPage() {
     <SignupShell>
       <h2 className="first">Sign in</h2>
 
-      {config?.signup_enabled && (
+      {authAttempt && (
+        <div role="status">
+          <p>Complete sign-in in the other window.</p>
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              authAttempt.popup?.close()
+              setAuthAttempt(null)
+            }}
+          >
+            Cancel sign-in
+          </button>
+        </div>
+      )}
+      {providers.length > 0 && (
         <>
-          <GoogleButton />
-          <Muted>We only ever read your name and email address.</Muted>
+          {providers.includes('google') && <GoogleButton returnTo={returnTo} onClick={startProvider} />}
+          {providers.includes('slack') && (
+            <a
+              className="button button-progressive button-wide"
+              href={
+                '/ui/auth/slack' + (returnTo ? '?' + new URLSearchParams({ return_to: returnTo }) : '')
+              }
+              onClick={startProvider}
+            >
+              Sign in with Slack
+            </a>
+          )}
+          {returnTo && <Muted>Sign in to open this room.</Muted>}
           <div className="or-rule">or use a token</div>
         </>
       )}
@@ -82,7 +194,7 @@ export default function LoginPage() {
           <input
             id="token"
             type="password"
-            autoFocus={!config?.signup_enabled}
+            autoFocus={!providers.length}
             value={token}
             onChange={(e) => setToken(e.target.value)}
             placeholder="eyJhbGciOi…"
@@ -97,9 +209,19 @@ export default function LoginPage() {
         </button>
       </form>
 
-      <p className="faint">
-        Founders and the operator land on the console; engineers land on the team wiki.
-      </p>
+      {!returnTo && (
+        <p className="faint">
+          Founders and the operator land on the console; engineers land on the team wiki.
+        </p>
+      )}
     </SignupShell>
+  )
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense>
+      <LoginForm />
+    </Suspense>
   )
 }
