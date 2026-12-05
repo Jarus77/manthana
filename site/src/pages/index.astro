@@ -1,0 +1,140 @@
+---
+import Page from "../layouts/Page.astro";
+import Header from "../components/Header.astro";
+import Lockup from "../components/Lockup.astro";
+import HeroScene from "../components/HeroScene.astro";
+import ScrollStory from "../components/ScrollStory.astro";
+import Capabilities from "../components/Capabilities.astro";
+import Character from "../components/Character.astro";
+import Wiki from "../components/Wiki.astro";
+import Ink from "../components/Ink.astro";
+import Seal from "../components/Seal.astro";
+const docs = "https://docs.latentspaces.in",
+  github = "https://github.com/Jarus77/manthana";
+---
+
+<Page title="Manthana | The Churning">
+  <Header />
+  <main id="main">
+    <HeroScene />
+    <ScrollStory />
+    <Capabilities />
+    <Character />
+    <Wiki />
+    <section id="trust" class="trust band" aria-labelledby="trust-title">
+      <div class="wrap">
+        <div class="running">
+          <span>05 / Release &amp; consent</span>
+          <span>v0.7.9</span>
+        </div>
+        <div class="trust-layout">
+          <div>
+            <h2 id="trust-title">
+              <span class="release-time">
+                10 <em>min.</em>
+              </span>
+              <span class="window-note">before auto-release</span>
+            </h2>
+            <p>
+              That’s the default window to hold a session. Mark it personal and
+              it stays on your laptop.
+            </p>
+          </div>
+          <div class="consent">
+            <div class="consent-title">
+              Release record <span>Local copy</span>
+            </div>
+            <dl class="ledger">
+              <div>
+                <dt>Personal sessions</dt>
+                <dd class="circled">
+                  Local only
+                  <Ink kind="circle" />
+                </dd>
+              </div>
+              <div>
+                <dt>Free text</dt>
+                <dd>Redacted before upload</dd>
+              </div>
+              <div>
+                <dt>Raw transcript access</dt>
+                <dd>Founder only, audited</dd>
+              </div>
+            </dl>
+            <a class="ink-link" href={docs + "/reference/privacy/"}>
+              Read the privacy notes ↗
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="open-source" class="open band" aria-labelledby="open-title">
+      <div class="film">
+        <video
+          muted
+          playsinline
+          preload="none"
+          poster="/media/ink-poster.webp"
+          data-src="/media/ink.mp4"
+          aria-hidden="true"
+        ></video>
+      </div>
+      <div class="wrap">
+        <div class="running">
+          <span>06 / Open source</span>
+          <span>Jarus77 / manthana</span>
+        </div>
+        <div class="open-layout">
+          <div>
+            <h2 id="open-title">
+              Run your
+              <br />
+              <em>own copy.</em>
+            </h2>
+            <a class="light-link" href={github}>
+              Browse the repository ↗
+            </a>
+          </div>
+          <div class="colophon">
+            <p>Host the server and wiki on your own infrastructure.</p>
+            <dl class="ledger">
+              <div>
+                <dt>Server</dt>
+                <dd>AGPL-3.0-or-later</dd>
+              </div>
+              <div>
+                <dt>Agent &amp; collectors</dt>
+                <dd>Apache-2.0</dd>
+              </div>
+            </dl>
+            <a class="light-link" href={docs + "/self-hosting/"}>
+              Self-hosting guide ↗
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="closing wrap" id="pilot">
+      <div>
+        <h2>
+          Start with <em>one session.</em>
+        </h2>
+        <a class="stamp" href="https://api.latentspaces.in">
+          Try the hosted pilot <span>↗</span>
+        </a>
+      </div>
+      <Seal id="seal-end" />
+    </section>
+  </main>
+  <footer class="wrap footer">
+    <Lockup />
+    <nav aria-label="Footer">
+      <a href={docs}>Docs</a>
+      <a href={github}>GitHub</a>
+      <a href="https://labs.latentspaces.in">Latent Space Labs</a>
+      <a href="/credits/">Credits</a>
+      <a href="https://api.latentspaces.in">Sign in ↗</a>
+    </nav>
+  </footer>
+  <script src="../scripts/edition.ts"></script>
+</Page>

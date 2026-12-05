@@ -1,0 +1,116 @@
+---
+type State =
+  | "idle"
+  | "listening"
+  | "churning"
+  | "working"
+  | "learn"
+  | "approval"
+  | "done"
+  | "error";
+interface Props {
+  state?: State;
+  size?: number;
+}
+const { state = "idle", size = 24 } = Astro.props;
+---
+
+<svg
+  class="bot-mark"
+  data-state={state}
+  width={size}
+  height={size}
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2.5"
+  stroke-linejoin="round"
+  aria-hidden="true"
+>
+  <g class="pair">
+    <path class="upper" d="M5 13V6h8l3 3" />
+    <path class="lower" d="M19 11v7h-8l-3-3" />
+  </g>
+  <path class="step" d="M8 12h3" stroke-width="1.2" />
+</svg>
+<style>
+  .bot-mark {
+    flex: none;
+    overflow: visible;
+  }
+  .pair,
+  .upper,
+  .lower {
+    transform-origin: 12px 12px;
+  }
+  .step {
+    display: none;
+  }
+  [data-state="listening"] .upper {
+    transform: translate(-1px, -0.5px);
+  }
+  [data-state="listening"] .lower {
+    transform: translate(1px, 0.5px);
+  }
+  [data-state="churning"] .pair {
+    transform: rotate(8deg);
+    animation: churn 1.2s ease-in-out 2;
+  }
+  [data-state="working"] .step {
+    display: block;
+    animation: advance 0.54s steps(3, end) both;
+  }
+  [data-state="learn"] .upper {
+    transform: translate(1.4px, -1px);
+  }
+  [data-state="approval"] .upper {
+    transform: translateY(-1.2px);
+  }
+  [data-state="approval"] .lower {
+    transform: translateY(1.2px);
+  }
+  [data-state="approval"] .step {
+    display: block;
+    transform: translate(2px, 0) rotate(90deg);
+    transform-origin: 10px 12px;
+  }
+  [data-state="done"] .pair {
+    animation: settle 0.32s ease-out;
+  }
+  [data-state="error"] .step {
+    display: block;
+    stroke-dasharray: 1 1;
+  }
+  [data-state="error"] .lower {
+    transform: translate(1px, 1px);
+  }
+  .upper,
+  .lower {
+    transition: transform 0.18s ease-out;
+  }
+  @keyframes churn {
+    0%,
+    100% {
+      transform: rotate(8deg);
+    }
+    50% {
+      transform: rotate(-12deg);
+    }
+  }
+  @keyframes advance {
+    to {
+      transform: translateX(3px);
+    }
+  }
+  @keyframes settle {
+    from {
+      transform: rotate(-8deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bot-mark * {
+      animation: none;
+      transition: none;
+    }
+  }
+</style>
