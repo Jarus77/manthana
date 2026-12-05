@@ -29,6 +29,8 @@ Read this first after any context reset.
 
 - 2026-12-05 23:50: Soham-joshi04 invited as collaborator (write). README rewritten + CONTRIBUTING.md (5f0a836). v0.10 plan critic-revised (20 tasks). Infra tasks 5–6 prepared; infra lane paused until the v0.8 app candidate image exists (app tasks 25–29). v0.11 plan drafting. App runner on v0.8 task 8.
 
+- 2026-12-06 00:00: Coordination via GitHub: labels claimed/blocked/needs-review/handoff/agent/v0.8–v0.11; CONTRIBUTING "Working alongside other people and agents" (21a000d); v0.8 tasks 8–32 opened as issues claimed by the build agent. Runner v4 (~/code/orchestrator/run_tasks4.sh, env ISSUE_PREFIX="v0.8 task" ISSUE_REPO=Jarus77/manthana) closes the task issue after each push — use it for all future batches.
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
