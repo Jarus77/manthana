@@ -294,3 +294,134 @@ def test_sqlite_deferred_transaction_locks_before_inspection(tmp_path: Path):
         assert attempted
     finally:
         engine.dispose()
+
+
+def test_temporary_ledgers_cannot_shadow_persistent_bootstrap(db_engine: Engine):
+    if db_engine.dialect.name != "sqlite":
+        pytest.skip("sqlite-specific schema behavior")
+    with db_engine.begin() as db:
+        db.exec_driver_sql("CREATE TEMP TABLE alembic_version (version_num VARCHAR(32))")
+        db.exec_driver_sql("CREATE TEMP TABLE foundation_bootstrap (id INTEGER, origin VARCHAR)")
+        assert upgrade_connection(db, BASELINE) == BASELINE
+        # Keep the shadows present during a second inspection of the stamped database.
+        assert upgrade_connection(db, BASELINE) == BASELINE
+        for ledger in ("alembic_version", "foundation_bootstrap"):
+            assert db.exec_driver_sql(f"SELECT * FROM temp.{ledger}").all() == []
+    db_engine.dispose()
+    with db_engine.connect() as db:
+        assert db.exec_driver_sql("SELECT * FROM main.alembic_version").all() == [(BASELINE,)]
+        assert db.exec_driver_sql("SELECT * FROM main.foundation_bootstrap").all() == [(1, "empty")]
+
+
+def test_adopt_equivalent_quoted_ddl(legacy_db: Engine):
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("INSERT INTO org_quota VALUES ('legacy-org', 125)")
+        db.exec_driver_sql("ALTER TABLE org_quota RENAME TO old_quota")
+        db.exec_driver_sql("ALTER TABLE old_quota RENAME TO org_quota")
+        db.exec_driver_sql("DROP INDEX ix_identity_role")
+        db.exec_driver_sql('CREATE INDEX "ix_identity_role" ON "identity" ( "role" )')
+    assert migrate(legacy_db, BASELINE) == BASELINE
+    with legacy_db.connect() as db:
+        assert db.exec_driver_sql("SELECT * FROM org_quota").one() == ("legacy-org", 125)
+        assert db.exec_driver_sql("SELECT origin FROM foundation_bootstrap").one() == ("adopted",)
+
+
+def test_adopt_equivalent_inline_primary_key(legacy_db: Engine):
+    if legacy_db.dialect.name != "sqlite":
+        pytest.skip("SQLite stores the inline primary key spelling")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("DROP TABLE org_quota")
+        db.exec_driver_sql(
+            "CREATE TABLE org_quota (org_id VARCHAR NOT NULL PRIMARY KEY, monthly_cap_usd FLOAT)"
+        )
+        db.exec_driver_sql("INSERT INTO org_quota VALUES ('legacy-org', 125)")
+    assert migrate(legacy_db, BASELINE) == BASELINE
+    with legacy_db.connect() as db:
+        assert db.exec_driver_sql("SELECT * FROM org_quota").one() == ("legacy-org", 125)
+
+
+@pytest.mark.parametrize(
+    "index", ["(role COLLATE NOCASE)", "(role) WHERE role <> ''", "(lower(role))"]
+)
+def test_sqlite_index_semantics_must_match(legacy_db: Engine, index: str):
+    if legacy_db.dialect.name != "sqlite":
+        pytest.skip("sqlite-specific schema behavior")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("DROP INDEX ix_identity_role")
+        db.exec_driver_sql(f"CREATE INDEX ix_identity_role ON identity {index}")
+    with pytest.raises(SchemaMismatch):
+        migrate(legacy_db)
+    assert "alembic_version" not in inspect(legacy_db).get_table_names()
+
+
+@pytest.mark.parametrize(
+    "table, definition, row",
+    [
+        (
+            "alembic_version",
+            "version_num VARCHAR(64) NOT NULL, "
+            "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num)",
+            "'0001_v079'",
+        ),
+        (
+            "foundation_bootstrap",
+            "id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), "
+            "origin VARCHAR CHECK (origin IN ('empty', 'adopted'))",
+            "1, 'adopted'",
+        ),
+        (
+            "foundation_bootstrap",
+            "id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), origin VARCHAR NOT NULL",
+            "1, 'adopted'",
+        ),
+        (
+            "foundation_bootstrap",
+            "id INTEGER NOT NULL PRIMARY KEY, origin VARCHAR NOT NULL "
+            "CHECK (origin IN ('empty', 'adopted'))",
+            "1, 'adopted'",
+        ),
+    ],
+)
+def test_refuse_malformed_ledger_with_valid_row(
+    db_engine: Engine, table: str, definition: str, row: str
+):
+    migrate(db_engine, BASELINE)
+    with db_engine.begin() as db:
+        db.exec_driver_sql(f"DROP TABLE {table}")
+        db.exec_driver_sql(f"CREATE TABLE {table} ({definition})")
+        db.exec_driver_sql(f"INSERT INTO {table} VALUES ({row})")
+        before = snapshot(db)
+    with pytest.raises(SchemaMismatch):
+        require_head(db_engine)
+    with pytest.raises(SchemaMismatch):
+        migrate(db_engine)
+    with db_engine.connect() as db:
+        assert snapshot(db) == before
+
+
+@pytest.mark.parametrize(
+    "alter", ["SET UNLOGGED", "ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY"]
+)
+def test_postgres_refuses_table_attribute_drift(legacy_db: Engine, alter: str):
+    if legacy_db.dialect.name != "postgresql":
+        pytest.skip("postgresql-specific schema behavior")
+    with legacy_db.begin() as db:
+        db.exec_driver_sql(f"ALTER TABLE org_quota {alter}")
+        before = snapshot(db)
+    with pytest.raises(SchemaMismatch):
+        migrate(legacy_db)
+    with legacy_db.connect() as db:
+        assert snapshot(db) == before
+
+
+def test_postgres_refuses_schema_containing_only_collation(db_engine: Engine):
+    if db_engine.dialect.name != "postgresql":
+        pytest.skip("postgresql-specific schema behavior")
+    with db_engine.begin() as db:
+        db.exec_driver_sql('CREATE COLLATION unrelated FROM pg_catalog."C"')
+        oid = db.exec_driver_sql("SELECT 'unrelated'::regcollation::oid").scalar_one()
+    with pytest.raises(SchemaMismatch):
+        migrate(db_engine)
+    with db_engine.connect() as db:
+        assert inspect(db).get_table_names() == []
+        assert db.exec_driver_sql("SELECT 'unrelated'::regcollation::oid").scalar_one() == oid

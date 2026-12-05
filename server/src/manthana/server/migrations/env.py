@@ -6,20 +6,21 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 import os
 
 from alembic import context
-from manthana.server.migrations.runner import SchemaMismatch, _lock, inspect_state, prepare_upgrade
+from manthana.server.migrations.runner import (
+    SchemaMismatch,
+    _lock,
+    inspect_state,
+    prepare_upgrade,
+    target_schema,
+)
 from sqlalchemy import Connection, create_engine
 from sqlalchemy.pool import NullPool
 
 
 def run(conn: Connection) -> None:
-    # Explicitly qualify Alembic's ledger. PostgreSQL's search_path may also
-    # expose a different application's ledger in a lower-priority schema.
-    schema = None
-    if conn.dialect.name == "postgresql":
-        schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
-        if schema is None:
-            raise SchemaMismatch("Missing target schema")
-    context.configure(connection=conn, transactional_ddl=True, version_table_schema=schema)
+    context.configure(
+        connection=conn, transactional_ddl=True, version_table_schema=target_schema(conn)
+    )
     scripts = context.script
     ctx = context.get_context()
     if ctx.opts.get("dont_mutate"):
