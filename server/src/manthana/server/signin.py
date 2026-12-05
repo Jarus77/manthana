@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 import jwt
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 from sqlmodel import Session, col
 
 from .auth import AuthError, sign_auth_reference, verify_auth_reference
@@ -216,7 +216,8 @@ def _consume(
 ) -> dict[str, Any]:
     _active(db)
     record_id = verify_auth_reference(config.jwt_secret, purpose, token)
-    details = db.execute(
+    conn = db.connection()
+    result = conn.execute(
         update(AuthStateRow)
         .where(
             col(AuthStateRow.id) == record_id,
@@ -225,11 +226,12 @@ def _consume(
             col(AuthStateRow.expires_at) > int(time.time()),
         )
         .values(consumed=True)
-        .returning(col(AuthStateRow.details))
-    ).scalar_one_or_none()
-    if details is None:
+    )
+    if result.rowcount != 1:
         raise AuthError("Invalid or spent sign-in proof")
-    return details
+    return conn.execute(
+        select(col(AuthStateRow.details)).where(col(AuthStateRow.id) == record_id)
+    ).scalar_one()
 
 
 def issue_state(

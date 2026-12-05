@@ -1,5 +1,6 @@
 """Provider signatures and single-use browser proofs. SPDX-License-Identifier: AGPL-3.0-or-later"""
 
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -48,7 +49,12 @@ def keys():
 
 
 @pytest.fixture
-def exchange(config, keys, monkeypatch):
+def token_responses():
+    return []
+
+
+@pytest.fixture
+def exchange(config, keys, monkeypatch, token_responses):
     def run(
         provider="google",
         *,
@@ -102,6 +108,7 @@ def exchange(config, keys, monkeypatch):
                     "grant_type": ["authorization_code"],
                 }
                 data = {"error": "sensitive-error-body"} if error else {"id_token": token}
+                token_responses.append(data)
                 return httpx.Response(400 if error else 200, json=data, request=request)
             expected = (
                 SLACK + "/openid/connect/keys"
@@ -178,11 +185,16 @@ def test_extra_untrusted_audience_is_rejected_even_with_matching_azp(exchange):
         exchange(changes={"aud": ["google-client", "other"], "azp": "google-client"})
 
 
-def test_provider_errors_are_redacted(exchange, caplog):
+def test_provider_exchange_redacts_secrets(exchange, token_responses, caplog):
+    caplog.set_level(logging.DEBUG)
     with pytest.raises(AuthError) as exc:
         exchange(error=True)
-    for private in ("sensitive-error-body", "private-code", "g-secret", "human@example.org"):
-        assert private not in (str(exc.value) + caplog.text)
+    email = "redaction-check@example.org"
+    assert exchange(changes={"email": email}).email == email
+    failure, success = token_responses
+    output = str(exc.value) + caplog.text
+    for private in (failure["error"], "private-code", "g-secret", email, success["id_token"]):
+        assert private not in output
 
 
 @pytest.mark.parametrize(
