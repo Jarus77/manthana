@@ -24,6 +24,9 @@ Read this first after any context reset.
 
 - 2026-12-05 23:05: Google OAuth staging app published ("In production", External) with branding (home https://latentspaces.in, privacy https://docs.latentspaces.in/reference/privacy/, domain latentspaces.in); client redirect verified. Docs rebrand PUBLISHED to docs.latentspaces.in (backup site-backups/docs-20261205-2304); old marketing paths redirect to latentspaces.in. Lane C (v0.9 thread UI, mock mode) pushed on `v0.9-ui` (df7dabb). v0.10 plan drafted (646c724). npm audit fixed (0 vulns, Astro 7.4.14) — builds need Node 22.23.5 via `nvm exec 22.23.5` (republish with it next time).
 
+- 2026-12-05 23:45: Team feedback: "UI via Codex looks like AI slop; product unclear; Claude is better at UI" → Claude hand-built a product-first home page (site-v3, merged 3078dbe), LIVE on latentspaces.in. UI work is now Claude's, not Codex's.
+- INCIDENT 2026-12-05: a Codex-built site section shipped a screenshot containing real third-party customer data. Removed from the live site within minutes and from repo HEAD; still in older git history (owner decision on a history rewrite). Rule: product imagery must use fictional data only.
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
