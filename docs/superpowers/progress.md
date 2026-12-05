@@ -20,6 +20,8 @@ Read this first after any context reset.
 
 - 2026-12-05 21:25: PUBLIC SITE LIVE at https://docs.latentspaces.in (owner asked to publish). Built from landing-v1 (merged to main), s3 sync --delete to manthana-docs-086561632645 + CloudFront EWIVFW4ZR0KIU invalidation. Backup of the previous site: ~/code/orchestrator/site-backups/docs-20261205-2123 (restore = s3 sync that dir back --delete + invalidate).
 
+- 2026-12-05 22:50: MAIN SITE LIVE — https://latentspaces.in (+www) serves 'The Churning' (site/, merged from site-v1). Company page moved unchanged to https://labs.latentspaces.in. Docs unchanged at docs.latentspaces.in. Infra: site-apex merged to infra main; full terraform plan = no changes. Publish site: cd site && npm run build && aws s3 sync dist/ s3://manthana-site-086561632645 --delete && aws cloudfront create-invalidation --distribution-id E1JQ5Z2S48LSLC --paths '/*'.
+
 ## Orchestration notes
 - ~/code/manthana is the runner's working tree (on feature branches) — don't touch it while a runner is active. Claude edits main via the worktree ~/code/manthana-main.
 - Local Postgres 14 for tests: `pg_ctl -D ~/code/orchestrator/pgdata -o "-p 55432 -k /tmp" start` (user/pass manthana). Docker is not running.
