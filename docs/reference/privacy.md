@@ -1,8 +1,7 @@
 # Privacy & security model
 
-Manthana reads people's work. If the guarantees are vague, the product is worse
-than useless — engineers will quietly turn it off. So the guarantees are narrow,
-specific, and enforced in code rather than in policy.
+Manthana enforces privacy rules on the laptop and the org server. They govern
+which sessions can sync, what gets redacted and who can open a raw transcript.
 
 ## The four hard invariants
 

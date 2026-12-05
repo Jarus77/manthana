@@ -1,12 +1,11 @@
 # Self-hosting the Manthana server
 
-Onboarding a team is just "every laptop points at **one** server URL" — that URL
-is baked into the invite. The only real decision is **where that one server runs**,
-with HTTPS in front of it.
+Each team invite includes the same server URL, so every laptop connects to the
+server you choose. Serve it over HTTPS.
 
-That last part is not optional. The team token is a **bearer credential**:
-whoever holds it can push as that engineer. It must never travel unencrypted.
-`manthana-server serve` prints a warning if you bind a public address without TLS.
+The team token is a bearer credential. Anyone who has it can push as that
+engineer, so it must always travel over an encrypted connection.
+`manthana-server serve` warns you if you bind a public address without TLS.
 
 ## Jargon, once
 

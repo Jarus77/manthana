@@ -7,8 +7,7 @@ runtime**: every page is prerendered HTML and search is a client-side Pagefind
 index built at deploy time.
 
 This is a separate project from `web/` (the org wiki client, a Next.js app that
-talks to a running server). They share a look, nothing else — different purpose,
-different deploy, different lifecycle.
+talks to a running server). The docs build and deploy independently.
 
 ## The content lives in `../docs`, not here
 
@@ -78,17 +77,11 @@ sitemap and canonical tags — change it there if the domain changes.
 
 ## Theme
 
-`src/styles/codex.css` restyles Starlight down to the Wikimedia Codex tokens the
-org wiki uses (`../web/app/globals.css` documents why they were chosen), so the
-docs read as a sibling of the wiki: serif headings with a hairline rule, 14px
-sans body, 960px column, `#36c` links.
+The docs use the light Marginalia palette and font families from
+`../docs/brand/tokens.json`. The paper texture, mark and cover print come from
+the marketing site in `../site/`. Spectral, Source Sans 3 and IBM Plex Mono
+are bundled with the static site.
 
-**The site is light only, deliberately.** Starlight's theme picker and its
-`prefers-color-scheme`-reading ThemeProvider are replaced by
-`src/components/Empty.astro` and `src/components/LightThemeProvider.astro`, and
-every colour token is declared on plain `:root` as well as on both `data-theme`
-values — so there is no state, and no JS-disabled path, in which a dark page can
-appear. Do not add a dark mode or a `prefers-color-scheme` block.
-
-Search is Pagefind, bundled by Starlight at build time. It is deliberately not
-an AI/LLM search: no hosted service, no API key, no network dependency.
+Edit the handbook landing in `src/home/index.mdx`. The redirect map in
+`astro.config.mjs` keeps the old marketing URLs and `/docs/` working on static
+hosts. Starlight builds the Pagefind search index alongside the guides.

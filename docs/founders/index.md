@@ -1,30 +1,23 @@
 # Manthana for founders & admins
 
-Your team already produces an enormous amount of reasoning every week, inside AI
-coding sessions, and then throws almost all of it away. The decisions, the dead
-ends, the "oh, that's why the migration fails on staging" — none of it survives
-the session it happened in. Nobody writes it down, because writing it down is a
-second job.
-
-Manthana keeps it. Automatically, from the sessions your engineers are already
-having, without asking anyone to document anything and without turning you into
-someone who reads their team's chat logs.
+An engineer who figures out why a migration fails on staging may leave the
+explanation in a coding session. When they release that session, Manthana can
+use it to write the project wiki. The next engineer can find the decision
+without anyone having to write it up separately.
 
 ## What you actually get
 
-**A living wiki.** One small article per project that a new engineer absorbs in
-ten seconds — what this thing is, what was decided, what to avoid. Written by the
-server from the sessions underneath it, and every claim links down to the session
-that supports it.
+Each project has a short article about what it does, what the team decided and
+what to avoid. The server writes the article from released sessions. Each claim
+links to the session that supports it.
 
-**Session digests as primary sources.** One typed digest per session: intent,
-what changed, files touched, tests added, dead ends, outcome, cost. This is the
-evidence layer. The wiki is a summary of it, never a substitute for it.
+Each session has a structured digest covering intent, changes, files touched,
+tests added, dead ends, outcome and cost. Those digests remain available as
+primary sources behind the wiki summary.
 
-**A weekly digest.** What the team shipped, what fought back, where money went —
-grounded in citations, with an explicit list of what was withheld for privacy.
-
-**A cost analyzer.** What your sessions would have cost on cheaper model tiers.
+The weekly digest cites what shipped, where the team got stuck and where it
+spent money. It lists what was withheld for privacy. The cost analyzer estimates
+what the same sessions would have cost on cheaper model tiers.
 
 ## What you don't get, on purpose
 
@@ -33,11 +26,8 @@ leave their laptops at all, and nothing else leaves without being released and
 redacted. Raw transcripts exist on your server but sit behind an audited
 drill-down that records every look.
 
-This is not a limitation we're apologising for — it's the reason engineers leave
-Manthana turned on. A tool your team quietly disables produces nothing.
-[Privacy & security model](../reference/privacy.md) has the full contract; it's
-worth reading before you pitch this internally, because the first question you'll
-get is "so you can read my chats?" and the answer is no.
+Before inviting engineers, read the [privacy and security model](../reference/privacy.md).
+It explains what an admin can see when someone asks who can read their chats.
 
 ## The fastest start: use the hosted server (no setup)
 

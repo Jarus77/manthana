@@ -1,14 +1,12 @@
 ---
 import DocsFooter from '@astrojs/starlight/components/Footer.astro';
-const repo = 'https://github.com/Jarus77/manthana';
 ---
-{Astro.locals.starlightRoute.entry.data.template !== 'splash' ? <DocsFooter /> : (
-  <footer class="public-footer" data-pagefind-ignore>
-    <a href="/" class="brandmark">Manthana</a>
-    <nav aria-label="Footer">
-      <a href="/docs/">Docs</a><a href="/sources/">Sources</a><a href="/roadmap/">Roadmap</a>
-      <a href={repo}>GitHub</a><a href={repo + '/blob/main/LICENSE'}>Licenses</a>
-      <a href="https://api.latentspaces.in/login">Sign in</a>
-    </nav>
-  </footer>
-)}
+{Astro.locals.starlightRoute.hasSidebar && <DocsFooter />}
+<nav class="colophon" aria-label="Footer" data-pagefind-ignore>
+  <a class="wordmark" href="https://latentspaces.in">
+    <img src="/favicon.svg" alt="" width="26" height="26" />Manthana
+  </a>
+  <a href="/">Docs</a>
+  <a href="https://github.com/Jarus77/manthana">GitHub</a>
+  <a href="https://labs.latentspaces.in">Latent Space Labs</a>
+</nav>

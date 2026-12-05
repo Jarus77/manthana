@@ -1,8 +1,8 @@
 # CLI reference
 
-Two binaries. `manthana` is the local agent every engineer runs (Apache-2.0).
-`manthana-server` is the org server an admin runs (AGPL-3.0). Everything below is
-current for **0.6.3**; `manthana version` prints yours.
+Engineers run `manthana`, the local agent (Apache-2.0). Admins run
+`manthana-server`, the org server (AGPL-3.0). These commands and flags apply to
+version 0.6.3. Run `manthana version` to check your installed version.
 
 Every command supports `--help`.
 

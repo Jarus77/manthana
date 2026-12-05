@@ -52,17 +52,17 @@ const PAGES = {
   'deploy.md': '/deploy/',
   'onboarding.md': '/onboarding/',
   // The authored docs hub owns the documentation index.
-  'README.md': '/docs/',
+  'README.md': '/',
 };
 
 /** Descriptions that read better than the first paragraph of the page. */
 const DESCRIPTIONS = {
   'founders/index.md':
-    'What a founder or admin gets from Manthana, and the order to set it up in: provision an org, invite engineers, set the privacy posture and AI budget.',
+    'Set up a team wiki, invite engineers and choose privacy settings and an AI budget.',
   'engineers/index.md':
-    'You were sent an invite. What Manthana is, exactly what it does with your data, and the ten minutes of setup.',
+    'Use your invite to connect a laptop and choose which sessions your team can read.',
   'troubleshooting.md':
-    'Symptom to cause to fix, for engineers and for the org server — starting with what `manthana doctor` and `manthana-server doctor` tell you.',
+    'Diagnose problems on a laptop or an org server with manthana doctor and manthana-server doctor.',
   'reference/environment.md':
     'Every MANTHANA_* and MANTHANA_SERVER_* environment variable, its default, and what it does.',
   'reference/cli.md':
@@ -144,7 +144,7 @@ function main() {
   const linkReport = [];
 
   for (const file of Object.keys(PAGES)) {
-    if (file === 'README.md') continue; // authored in src/home/docs.mdx
+    if (file === 'README.md') continue; // authored in src/home/index.mdx
     const src = path.join(DOCS, file);
     const raw = fs.readFileSync(src, 'utf8');
     const { title, body } = deriveTitle(raw, file);
@@ -156,7 +156,7 @@ function main() {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(
       dest,
-      `---\ntitle: ${yaml(title)}\ndescription: ${yaml(description)}\n---\n\n${out.trimStart()}`,
+      `---\ntitle: ${yaml(title)}\ndescription: ${yaml(description)}\neditUrl: ${yaml(`${REPO}/edit/main/docs/${file}`)}\n---\n\n${out.trimStart()}`,
     );
     count += 1;
   }
