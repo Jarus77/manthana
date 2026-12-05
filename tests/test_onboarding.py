@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from manthana.schemas import decode_invite, encode_invite
 from manthana.server import ServerConfig, ServerStore, create_app
-from manthana.server.auth import verify_team_token
+from manthana.server.auth import AuthError, verify_team_token
 from manthana.server.config import persisted_secrets
 from manthana.server.llm import ScriptedProvider
 from manthana.server.storage import InMemoryObjectStore
@@ -94,6 +94,10 @@ def test_admin_invites_endpoint_is_gated_and_enroll_is_open() -> None:
     assert r.status_code == 200
     claims = verify_team_token("x" * 40, r.json()["token"])
     assert claims.actor == "bob@x.com" and claims.org_id == "o1" and claims.team_id == "t1"
+    from manthana.server.auth import verify_user_session
+
+    with pytest.raises(AuthError):
+        verify_user_session("x" * 40, r.json()["token"])
     # single-use → second redeem fails
     assert client.post("/v1/enroll", json={"code": code}).status_code == 400
 
@@ -352,3 +356,13 @@ def test_server_doctor_healthy_on_pilot(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.delenv("MANTHANA_SERVER_DB_URL", raising=False)
     scli.migrate(str(tmp_path))
     scli.doctor(str(tmp_path))  # migrated pilot → all critical checks pass (does not raise)
+
+
+def test_standalone_browser_invite_returns_the_committed_project(head_store) -> None:
+    from manthana.server.signup import redeem_invite_join
+
+    head_store.create_org("one", "One")
+    head_store.create_invite("single", org_id="one", team_id="team",
+                             expires_at=datetime.now(UTC) + timedelta(hours=1))
+    assert redeem_invite_join(head_store, "a@example.org", "google:a", "single", None) == "one"
+    assert head_store.get_invite("single").uses_left == 0

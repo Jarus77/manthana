@@ -23,20 +23,26 @@ from __future__ import annotations
 import logging
 from typing import Annotated, Any
 
-from fastapi import Cookie, FastAPI, HTTPException, Query
+from fastapi import Cookie, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from manthana.schemas import encode_invite
 from pydantic import BaseModel
+from sqlmodel import Session
 
-from .auth import issue_founder_token
+from . import signin
+from .auth import ActiveSession, AuthError, PendingSignup, issue_founder_token
 from .config import ServerConfig
+from .directory import foundation_phase
 from .signup import (
+    BROWSER_COOKIE,
     INVITE_DAYS,
     PENDING_COOKIE,
+    create_project,
     domain_org_for,
     join_domain_org,
     landing_path,
     live_invite,
+    named_cookie,
     provision_org,
     read_pending,
     session_token,
@@ -44,7 +50,8 @@ from .signup import (
     suggested_org_name,
 )
 from .store import ServerStore
-from .ui import session_for
+from .tables import OrgRow, ProjectMembershipRow
+from .ui import COOKIE, session_for
 
 _log = logging.getLogger(__name__)
 
@@ -73,69 +80,102 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
         org = store.get_org(org_id)
         return org.name if org is not None else org_id
 
-    # ── the in-flight signup ──────────────────────────────────────────────
-    @app.get(f"{API}/pending")
-    def pending(manthana_signup_pending: Annotated[str, Cookie()] = "") -> dict[str, Any]:
-        """The verified Google profile behind the pending cookie, plus whether their
-        work domain already belongs to an org.
+    def pending_profile(
+        db: Session, request: Request, *, consume: bool,
+    ) -> PendingSignup | signin.VerifiedIdentity:
+        token = request.cookies.get(PENDING_COOKIE, "")
+        if foundation_phase(db) == "legacy":
+            p = read_pending(config, token)
+            if p is not None:
+                if consume:
+                    store.lock_legacy_signup(db)
+                    if store.get_identity(p.identity_id, db=db) is not None:
+                        raise HTTPException(409, "Signup already completed")
+                return p
+        else:
+            try:
+                return signin.read_pending(
+                    db, config, token, request.cookies.get(BROWSER_COOKIE, ""), consume=consume,
+                )
+            except AuthError:
+                pass
+        raise HTTPException(401, "sign-in expired")
 
-        A 401 here means the cookie expired mid-decision, which is a normal state
-        rather than a failure — the client sends them back to start again.
-        """
-        p = read_pending(config, manthana_signup_pending)
-        if p is None:
-            raise HTTPException(status_code=401, detail="sign-in expired")
-        existing = domain_org_for(store, p.email)
-        return {
-            "email": p.email,
-            "display_name": p.display_name or None,
-            "suggested_org_name": suggested_org_name(p.email),
-            # Present only for a work domain someone already claimed. Personal
-            # addresses never match, so they always create their own org.
-            "join_org_id": existing,
-            "join_org_name": _org_name(existing) if existing else None,
-        }
+    @app.get(f"{API}/pending")
+    def pending(request: Request) -> dict[str, Any]:
+        with store.transaction() as db:
+            p = pending_profile(db, request, consume=False)
+            existing = domain_org_for(store, p.email, db=db)
+            org = db.get(OrgRow, existing) if existing else None
+            name = p.display_name if isinstance(p, PendingSignup) else p.name
+            return {
+                "email": p.email,
+                "display_name": name or None,
+                "suggested_org_name": suggested_org_name(p.email),
+                "join_org_id": existing, "join_org_name": org.name if org else None,
+            }
+
+    def place(request: Request, body: CreateOrgBody | JoinOrgBody) -> Response:
+        with store.transaction() as db:
+            p = pending_profile(db, request, consume=True)
+            if isinstance(body, CreateOrgBody):
+                role, target = "founder", "/welcome"
+                if isinstance(p, PendingSignup):
+                    org_id = provision_org(store, p, body.org_name, db=db)
+                else:
+                    org_id = create_project(store, db, p.email, body.org_name)
+                if org_id is None:
+                    raise HTTPException(409, "Please pick a different organization name.")
+            else:
+                role, target = "engineer", "/home"
+                if isinstance(p, PendingSignup):
+                    org_id = join_domain_org(store, p, body.org_id, db=db)
+                else:
+                    org_id = domain_org_for(store, p.email, db=db)
+                if not org_id or org_id != body.org_id:
+                    raise HTTPException(400, "That organization is not open to your email domain.")
+            resp = JSONResponse({"org_id": org_id, "next": target})
+            resp.delete_cookie(PENDING_COOKIE, path="/ui")
+            resp.delete_cookie(BROWSER_COOKIE, path="/ui")
+            if isinstance(p, PendingSignup):
+                token = session_token(config, org_id=org_id, role=role, actor=p.email)
+                return set_session_cookie(config, resp, token)
+            try:
+                session = signin.grant_pending(db, p, org_id, role)
+            except AuthError as exc:
+                raise HTTPException(409, "Sign in again") from exc
+            return named_cookie(config, resp, session)
 
     @app.post(f"{API}/create")
-    def create(
-        body: CreateOrgBody, manthana_signup_pending: Annotated[str, Cookie()] = ""
-    ) -> Response:
-        p = read_pending(config, manthana_signup_pending)
-        if p is None:
-            raise HTTPException(status_code=401, detail="sign-in expired")
-        org_id = provision_org(store, p, body.org_name)
-        if org_id is None:
-            raise HTTPException(
-                status_code=409, detail="Please pick a different organization name."
-            )
-        resp = JSONResponse({"org_id": org_id, "next": "/welcome"})
-        resp.delete_cookie(PENDING_COOKIE, path="/ui")
-        return set_session_cookie(
-            config, resp, session_token(config, org_id=org_id, role="founder", actor=p.email)
-        )
+    def create(body: CreateOrgBody, request: Request) -> Response:
+        return place(request, body)
 
     @app.post(f"{API}/join")
-    def join(
-        body: JoinOrgBody, manthana_signup_pending: Annotated[str, Cookie()] = ""
-    ) -> Response:
-        """Join the org that owns your email domain, as an ENGINEER.
+    def join(body: JoinOrgBody, request: Request) -> Response:
+        return place(request, body)
 
-        Never a founder: controlling a domain is not authorisation to read the
-        company's costs and every engineer's activity. A founder promotes them.
-        """
-        p = read_pending(config, manthana_signup_pending)
-        if p is None:
-            raise HTTPException(status_code=401, detail="sign-in expired")
-        org_id = join_domain_org(store, p, body.org_id)
-        if org_id is None:
-            raise HTTPException(
-                status_code=400, detail="That organization is not open to your email domain."
-            )
-        resp = JSONResponse({"org_id": org_id, "next": "/home"})
-        resp.delete_cookie(PENDING_COOKIE, path="/ui")
-        return set_session_cookie(
-            config, resp, session_token(config, org_id=org_id, role="engineer", actor=p.email)
-        )
+    def named_credentials(request: Request, db: Session) -> tuple[str, int]:
+        session = session_for(config, request.cookies.get(COOKIE, ""), store, db=db)
+        if session is None or session.user_id is None or session.expires_at is None:
+            raise HTTPException(401, "Named sign-in required")
+        return session.user_id, session.expires_at
+
+    @app.get("/ui/api/projects")
+    def projects(request: Request) -> dict[str, Any]:
+        with store.transaction() as db:
+            uid, _ = named_credentials(request, db)
+            return {"items": signin.project_choices(db, uid)}
+
+    @app.post("/ui/api/projects/{org_id}/select")
+    def select_project(org_id: str, request: Request) -> Response:
+        with store.transaction() as db:
+            uid, expires_at = named_credentials(request, db)
+            member = db.get(ProjectMembershipRow, (org_id, uid), with_for_update=True)
+            if member is None:
+                raise HTTPException(403, "Project membership required")
+            resp = JSONResponse({"org_id": org_id, "role": member.role})
+            return named_cookie(config, resp, ActiveSession(uid, org_id, member.role),
+                                expires_at=expires_at)
 
     # ── invite links ──────────────────────────────────────────────────────
     @app.get(f"{API}/invite")

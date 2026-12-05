@@ -21,6 +21,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import hmac
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -51,6 +52,45 @@ class EngineerClaims:
 
 class AuthError(Exception):
     """Raised on invalid/expired tokens."""
+
+
+@dataclass(frozen=True)
+class ActiveSession:
+    user_id: str
+    org_id: str
+    role: str
+
+
+@dataclass(frozen=True)
+class UserSessionClaims(ActiveSession):
+    expires_at: int
+
+
+def issue_user_session(
+    secret: str, *, user_id: str, org_id: str, role: str, expires_days: int,
+    expires_at: int | None = None,
+) -> str:
+    if not user_id or not org_id or role not in ("founder", "engineer"):
+        raise ValueError("Invalid project membership")
+    deadline = int((datetime.now(UTC) + timedelta(days=expires_days)).timestamp())
+    return jwt.encode({
+        "scope": "user", "sub": user_id, "uid": user_id, "org": org_id, "role": role,
+        "exp": deadline if expires_at is None else min(deadline, expires_at),
+        "jti": secrets.token_urlsafe(24),
+    }, secret, algorithm=ALGORITHM)
+
+
+def verify_user_session(secret: str, token: str) -> UserSessionClaims:
+    try:
+        claims = jwt.decode(token, secret, algorithms=[ALGORITHM], options={
+            "require": ["exp", "uid", "org", "role", "jti", "scope", "sub"],
+        })
+    except jwt.PyJWTError:
+        raise AuthError("Invalid user session") from None
+    if (claims["scope"] != "user" or claims["role"] not in ("founder", "engineer")
+            or claims["uid"] != claims["sub"] or not isinstance(claims["org"], str)):
+        raise AuthError("Invalid user session")
+    return UserSessionClaims(claims["uid"], claims["org"], claims["role"], claims["exp"])
 
 
 def issue_team_token(
@@ -268,6 +308,9 @@ def verify_auth_reference(secret: str, purpose: str, token: str) -> str:
 
 
 __all__ = [
+    "ActiveSession",
+    "issue_user_session",
+    "verify_user_session",
     "TeamClaims",
     "FounderClaims",
     "EngineerClaims",

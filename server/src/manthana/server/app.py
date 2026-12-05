@@ -41,6 +41,7 @@ from .auth import (
     verify_engineer_token,
     verify_founder_token,
     verify_team_token,
+    verify_user_session,
 )
 from .config import ServerConfig
 from .console_api import mount_console_api, mount_console_write_api
@@ -1371,6 +1372,7 @@ def _create_app(
             (verify_team_token, "agent"),
             (verify_founder_token, "founder"),
             (verify_engineer_token, "engineer"),
+            (verify_user_session, "user"),
         ):
             try:
                 claims = verify(config.jwt_secret, token)
@@ -1378,7 +1380,7 @@ def _create_app(
                 continue
             scope = sc
             org = getattr(claims, "org_id", None)
-            actor = getattr(claims, "actor", None)
+            actor = getattr(claims, "user_id", None) or getattr(claims, "actor", None)
             break
         # exp is informational; pull it without failing on a bad token.
         try:

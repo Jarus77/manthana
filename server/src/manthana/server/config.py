@@ -112,24 +112,19 @@ class ServerConfig:
     # mount has lifespan/session-manager wiring that must be verified with a live MCP
     # client before enabling, so it never risks the main app until proven.
     enable_founder_mcp: bool = False
-    # ── self-serve signup (Google sign-in) ────────────────────────────────
-    # OFF by default because it is only meaningful on the hosted deployment: a
-    # self-hosted server has no Google OAuth client and does not want strangers
-    # provisioning orgs in it. With it off, `/ui/signup` and the OAuth routes are
-    # not mounted at all and onboarding stays exactly as it was (onboard-org +
-    # a pasted token).
     # Retire the server-rendered founder console: when ON, every `/ui/...` console
     # page 303s to the equivalent route in the client instead of rendering HTML.
     # Same shape, and the same reasoning, as retire_html_wiki above — including the
     # default. OFF means the old console is still there, which is what makes this
     # revertable: flip it back and the previous surface returns intact.
     retire_html_console: bool = False
+    # Public signup is opt-in. Only providers with both credentials register routes.
     enable_self_serve_signup: bool = False
     google_client_id: str = ""
     google_client_secret: str = ""
     slack_client_id: str = ""
     slack_client_secret: str = ""
-    # Lifetime of a BROWSER session minted by signing in with Google. Short on
+    # Lifetime of a browser session minted by provider sign-in. Short on
     # purpose: re-authenticating is one click, so a stolen cookie should not be
     # usable for a year the way the long-lived founder token is. Founders who
     # need a durable credential (MCP, curl) generate one explicitly from the

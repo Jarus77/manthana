@@ -19,6 +19,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 from __future__ import annotations
 
+from urllib.parse import parse_qs, urlsplit
+
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -29,7 +32,9 @@ from manthana.server.auth import (
     verify_founder_token,
     verify_pending_signup,
 )
+from manthana.server.identity import GOOGLE_ISSUER, IdentityKey
 from manthana.server.llm import ScriptedProvider
+from manthana.server.signin import VerifiedIdentity
 from manthana.server.signup import PENDING_COOKIE, STATE_COOKIE
 from manthana.server.storage import InMemoryObjectStore
 from manthana.server.tables import OrgQuotaRow
@@ -39,7 +44,7 @@ _SECRET = "x" * 40
 API = "/ui/api/signup"
 
 
-def _make(*, signup: bool = True):
+def _make(*, signup: bool = True, store: ServerStore | None = None):
     config = ServerConfig(
         jwt_secret=_SECRET,
         admin_token="adm",
@@ -48,7 +53,7 @@ def _make(*, signup: bool = True):
         google_client_secret="sec" if signup else "",
         public_url="https://api.example.com",
     )
-    store = ServerStore.open("sqlite://")
+    store = store or ServerStore.open("sqlite://")
     client = TestClient(
         create_app(config, store, InMemoryObjectStore(), ScriptedProvider([])),
         follow_redirects=False,
@@ -64,30 +69,30 @@ def _role(store: ServerStore, identity_id: str) -> str:
     return row.role
 
 
-def _google(monkeypatch, sub: str, email: str, name: str = "", verified: bool = True) -> None:
-    """Stand in for the Google token endpoint. Everything downstream of the
-    exchange is the code under test; the exchange itself is Google's."""
-    from manthana.server import signup
+def _named_founder_org(token: str) -> str:
+    claims = jwt.decode(token, _SECRET, algorithms=["HS256"])
+    assert claims["scope"] == "user" and claims["role"] == "founder"
+    assert claims["uid"] and claims["jti"]
+    return claims["org"]
 
-    monkeypatch.setattr(
-        signup,
-        "exchange_code_for_profile",
-        lambda config, code, redirect_uri: {
-            "sub": sub,
-            "email": email,
-            "email_verified": verified,
-            "name": name,
-        },
-    )
+
+def _profile(monkeypatch, sub: str, email: str, name: str = "", verified: bool = True):
+    from manthana.server import signin
+
+    def exchange(config, provider, code, redirect_uri, nonce):
+        if not verified:
+            raise AuthError("Verified email required")
+        assert provider == "google" and nonce
+        return VerifiedIdentity(IdentityKey("google", GOOGLE_ISSUER, sub), email, name)
+
+    monkeypatch.setattr(signin, "exchange_profile", exchange)
 
 
 def _sign_in(client, monkeypatch, sub: str, email: str, name: str = "", invite: str = ""):
-    """Drive the full round trip: start → Google → callback. Returns the callback
-    response with the client's cookie jar updated exactly as a browser's would be."""
-    _google(monkeypatch, sub, email, name)
-    start = client.get("/ui/auth/google", params={"invite": invite} if invite else None)
+    _profile(monkeypatch, sub, email, name)
+    start = client.get("/ui/auth/google", params={"invite": invite})
     assert start.status_code == 303
-    state = client.cookies[STATE_COOKIE]
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
     return client.get("/ui/auth/google/callback", params={"code": "authcode", "state": state})
 
 
@@ -118,7 +123,7 @@ def test_new_founder_creates_org_and_gets_engineer_install_line(monkeypatch) -> 
     assert created.json()["next"] == "/welcome"
 
     # The org exists, the founder holds a founder session, and it is THEIR org.
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     assert store.get_org(org_id) is not None
     assert store.get_org_by_domain("acmeco.com") == org_id
 
@@ -139,7 +144,7 @@ def test_self_serve_org_has_no_quota_row_so_it_is_uncapped(monkeypatch) -> None:
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
 
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     assert store.get_org_quota(org_id) is None
     with Session(store._engine) as db:  # noqa: SLF001 - asserting a row's absence
         assert db.exec(select(OrgQuotaRow)).all() == []
@@ -187,11 +192,11 @@ def test_same_org_name_does_not_land_in_the_first_tenant(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "a@alpha.com")
     _create(client, "Acme")
-    first = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    first = _named_founder_org(client.cookies[COOKIE])
     client.cookies.clear()
     _sign_in(client, monkeypatch, "sub-2", "b@other.com")
     _create(client, "Acme")
-    second = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    second = _named_founder_org(client.cookies[COOKIE])
     assert first != second
 
 
@@ -200,7 +205,7 @@ def test_second_person_from_work_domain_joins_as_engineer(monkeypatch) -> None:
     client, config, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     client.cookies.clear()
 
     _sign_in(client, monkeypatch, "sub-2", "dev@acmeco.com", "Dev")
@@ -224,7 +229,7 @@ def test_join_cannot_reach_an_org_the_domain_does_not_own(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    victim = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    victim = _named_founder_org(client.cookies[COOKIE])
     client.cookies.clear()
 
     # An unrelated domain posts the victim's org id straight at the join route.
@@ -249,7 +254,7 @@ def test_invite_link_joins_any_address_as_engineer(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     client.get(f"{API}/welcome")  # mints the org's shared invite
     code = next(i.code for i in store.list_invites(org_id) if i.actor is None)
     client.cookies.clear()
@@ -270,9 +275,7 @@ def test_unknown_invite_link_is_rejected() -> None:
     assert client.get(f"{API}/invite", params={"code": "nope"}).status_code == 404
 
 
-def test_existing_member_following_another_orgs_invite_is_told_why(monkeypatch) -> None:
-    """Silently bouncing them back to their own org looks like a broken link. One
-    account belongs to one org — say so, and leave the invite unconsumed."""
+def test_existing_member_following_another_orgs_invite_joins_as_engineer(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
@@ -281,7 +284,7 @@ def test_existing_member_following_another_orgs_invite_is_told_why(monkeypatch) 
     # A second, unrelated org mints an invite.
     _sign_in(client, monkeypatch, "sub-2", "boss@betaco.com")
     _create(client, "Beta Co")
-    beta = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    beta = _named_founder_org(client.cookies[COOKIE])
     client.get(f"{API}/welcome")
     code = next(i.code for i in store.list_invites(beta) if i.actor is None)
     uses_before = next(i.uses_left for i in store.list_invites(beta) if i.code == code)
@@ -289,18 +292,45 @@ def test_existing_member_following_another_orgs_invite_is_told_why(monkeypatch) 
 
     resp = _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com", invite=code)
     assert resp.status_code == 303
-    assert resp.headers["location"] == f"/signup/conflict?code={code}"
-
-    # Still their own org, and Beta's invite is untouched.
-    assert verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id == "acme-co"
-    assert next(i.uses_left for i in store.list_invites(beta) if i.code == code) == uses_before
-    assert store.get_identity("google:sub-1").org_id == "acme-co"  # type: ignore[union-attr]
-
-    # And the page can name both sides — resolved server-side, not from the URL.
+    assert resp.headers["location"] == "/ui/home"
+    assert next(i.uses_left for i in store.list_invites(beta) if i.code == code) == uses_before - 1
+    assert client.get("/ui/api/projects").json() == {"items": [
+        {"org_id": "acme-co", "name": "Acme Co", "role": "founder"},
+        {"org_id": beta, "name": "Beta Co", "role": "engineer"},
+    ]}
+    assert client.post("/ui/api/projects/acme-co/select", json={}).status_code == 200
     detail = client.get(f"{API}/conflict", params={"code": code}).json()
     assert detail["your_org_name"] == "Acme Co"
     assert detail["invited_org_name"] == "Beta Co"
     assert detail["continue_to"] == "/ui"
+
+
+def test_existing_member_following_another_orgs_invite_is_told_why(legacy_db, monkeypatch):
+    """During overlap the old console still explains the single-project conflict."""
+    from datetime import UTC, datetime, timedelta
+
+    from manthana.server import signup
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    client, _, store = _make(store=ServerStore(legacy_db))
+    store.create_org("second", "Second")
+    store.create_invite("foreign", org_id="second", team_id="other",
+                        expires_at=datetime.now(UTC) + timedelta(days=1))
+    monkeypatch.setattr(signup, "exchange_code_for_profile", lambda *args: {
+        "sub": "legacy-founder", "email": "renamed@work.org", "email_verified": True,
+    })
+    start = client.get("/ui/auth/google", params={"invite": "foreign"})
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    assert state == client.cookies[STATE_COOKIE]
+    r = client.get("/ui/auth/google/callback", params={"state": state, "code": "c"})
+    assert r.headers["location"] == "/signup/conflict?code=foreign"
+    assert verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id == "legacy-org"
+    invite = store.get_invite("foreign")
+    assert invite and invite.uses_left == 1
+    assert client.get(f"{API}/conflict", params={"code": "foreign"}).json() == {
+        "your_org_name": "Legacy Org", "invited_org_name": "Second", "continue_to": "/ui",
+    }
 
 
 def test_conflict_detail_needs_a_session(monkeypatch) -> None:
@@ -309,7 +339,7 @@ def test_conflict_detail_needs_a_session(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     client.get(f"{API}/welcome")
     code = next(i.code for i in store.list_invites(org_id) if i.actor is None)
     client.cookies.clear()
@@ -334,12 +364,12 @@ def test_returning_user_goes_straight_back_in(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     client.cookies.clear()
 
     resp = _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     assert resp.status_code == 303 and resp.headers["location"] == "/ui"
-    assert verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id == org_id
+    assert _named_founder_org(client.cookies[COOKIE]) == org_id
     assert len(store.list_identities(org_id)) == 1  # not duplicated
 
 
@@ -349,7 +379,7 @@ def test_founder_promotes_an_engineer_and_cannot_reach_another_org(monkeypatch) 
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
     founder_cookie = client.cookies[COOKIE]
-    org_id = verify_founder_token(_SECRET, founder_cookie).org_id
+    org_id = _named_founder_org(founder_cookie)
     client.cookies.clear()
     _sign_in(client, monkeypatch, "sub-2", "dev@acmeco.com")
     _join(client, org_id)
@@ -377,7 +407,7 @@ def test_promotion_survives_the_promoted_person_signing_in_again(monkeypatch) ->
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
     founder_cookie = client.cookies[COOKIE]
-    org_id = verify_founder_token(_SECRET, founder_cookie).org_id
+    org_id = _named_founder_org(founder_cookie)
     client.cookies.clear()
     _sign_in(client, monkeypatch, "sub-2", "dev@acmeco.com")
     _join(client, org_id)
@@ -388,7 +418,7 @@ def test_promotion_survives_the_promoted_person_signing_in_again(monkeypatch) ->
 
     resp = _sign_in(client, monkeypatch, "sub-2", "dev@acmeco.com")
     assert resp.headers["location"] == "/ui"  # a founder's landing, not the wiki
-    assert verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id == org_id
+    assert _named_founder_org(client.cookies[COOKIE]) == org_id
 
 
 # ── the sign-in itself ─────────────────────────────────────────────────────
@@ -397,7 +427,7 @@ def test_callback_requires_the_state_it_set(monkeypatch) -> None:
     holds a validly signed state, and could otherwise replay it into someone
     else's browser."""
     client, _, _ = _make()
-    _google(monkeypatch, "sub-1", "priya@acmeco.com")
+    _profile(monkeypatch, "sub-1", "priya@acmeco.com")
     foreign = issue_oauth_state(_SECRET, nonce="attacker")
     resp = client.get("/ui/auth/google/callback", params={"code": "c", "state": foreign})
     assert resp.status_code == 303
@@ -407,7 +437,7 @@ def test_callback_requires_the_state_it_set(monkeypatch) -> None:
 
 def test_callback_rejects_a_garbage_state(monkeypatch) -> None:
     client, _, _ = _make()
-    _google(monkeypatch, "sub-1", "priya@acmeco.com")
+    _profile(monkeypatch, "sub-1", "priya@acmeco.com")
     client.cookies.set(STATE_COOKIE, "not-a-jwt")
     resp = client.get("/ui/auth/google/callback", params={"code": "c", "state": "not-a-jwt"})
     assert resp.status_code == 303
@@ -417,14 +447,15 @@ def test_callback_rejects_a_garbage_state(monkeypatch) -> None:
 
 def test_unverified_google_email_is_refused(monkeypatch) -> None:
     client, _, store = _make()
-    _google(monkeypatch, "sub-1", "priya@acmeco.com", verified=False)
-    client.get("/ui/auth/google")
+    _profile(monkeypatch, "sub-1", "priya@acmeco.com", verified=False)
+    start = client.get("/ui/auth/google")
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
     resp = client.get(
         "/ui/auth/google/callback",
-        params={"code": "c", "state": client.cookies[STATE_COOKIE]},
+        params={"code": "c", "state": state},
     )
     assert resp.status_code == 303
-    assert resp.headers["location"] == "/signup?error=unverified"
+    assert resp.headers["location"] == "/signup?error=google"
     assert store.list_orgs() == []
 
 
@@ -445,10 +476,13 @@ def test_forged_pending_cookie_cannot_create_an_org() -> None:
     assert store.list_orgs() == []
 
 
-def test_a_correctly_signed_pending_cookie_is_honoured() -> None:
+def test_a_correctly_signed_pending_cookie_is_honoured(legacy_db) -> None:
     """The other half of the check above: the scope test rejects foreign tokens,
     not everything."""
-    client, _, store = _make()
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    client, _, store = _make(store=ServerStore(legacy_db))
     client.cookies.set(
         PENDING_COOKIE,
         issue_pending_signup(_SECRET, identity_id="google:sub-1", email="a@acmeco.com"),
@@ -515,7 +549,7 @@ def test_engineer_cannot_mint_an_api_token(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     client.cookies.clear()
     _sign_in(client, monkeypatch, "sub-2", "dev@acmeco.com")
     _join(client, org_id)
@@ -529,7 +563,7 @@ def test_engineer_cannot_read_the_welcome_payload(monkeypatch) -> None:
     client, _, store = _make()
     _sign_in(client, monkeypatch, "sub-1", "priya@acmeco.com")
     _create(client, "Acme Co")
-    org_id = verify_founder_token(_SECRET, client.cookies[COOKIE]).org_id
+    org_id = _named_founder_org(client.cookies[COOKIE])
     client.cookies.clear()
     _sign_in(client, monkeypatch, "sub-2", "dev@acmeco.com")
     _join(client, org_id)
@@ -545,7 +579,13 @@ def test_revoked_session_stops_working(monkeypatch) -> None:
     _create(client, "Acme Co")
     assert client.get(f"{API}/welcome").status_code == 200
 
-    store.revoke_token(client.cookies[COOKIE], reason="test", revoked_by="admin")
+    token = client.cookies[COOKIE]
+    uid = jwt.decode(token, _SECRET, algorithms=["HS256"])["uid"]
+    r = client.post("/v1/admin/revoke-token", json={"token": token, "reason": "test"},
+                    headers={"X-Admin-Token": "adm"})
+    assert r.status_code == 200
+    assert (r.json()["scope"], r.json()["org_id"]) == ("user", "acme-co")
+    assert store.list_revoked_tokens()[0].actor == uid
     assert client.get(f"{API}/welcome").status_code == 401
 
 

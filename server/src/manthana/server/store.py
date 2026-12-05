@@ -524,9 +524,10 @@ class ServerStore:
 
     def refresh_identity(
         self, identity_id: str, *, email: str, display_name: str | None,
+        db: DBSession | None = None,
     ) -> IdentityRow | None:
         """Refresh a returning login without recreating any deleted membership."""
-        with self.transaction() as db:
+        with self._write(db) as db:
             phase = foundation_phase(db)
             if phase == "active":
                 uid = self._user_id(db, identity_id)
@@ -568,6 +569,13 @@ class ServerStore:
             return result.rowcount == 1
 
     # ── work-domain → org claims ─────────────────────────────────────────
+    @staticmethod
+    def lock_legacy_signup(db: DBSession) -> None:
+        # A new subject has no row to lock. Old replicas insert into identity
+        # without taking advisory locks, so serialize against their table writes.
+        if db.connection().dialect.name == "postgresql":
+            db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
+
     @staticmethod
     def _lock_legacy_identity_for_join(db: DBSession, phase: str) -> None:
         # Purge locks the legacy identity table before the parent org and its join proof.
@@ -631,9 +639,26 @@ class ServerStore:
                 )
             )
 
-    def get_invite(self, code: str) -> InviteRow | None:
-        with DBSession(self._engine) as db:
+    def get_invite(self, code: str, *, db: DBSession | None = None) -> InviteRow | None:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as db:
             return db.get(InviteRow, code)
+
+    @staticmethod
+    def locked_invite(session: DBSession, code: str, *, for_join: bool) -> InviteRow | None:
+        phase = foundation_phase(session)
+        stmt = select(InviteRow).where(InviteRow.code == code).with_for_update()
+        if for_join:
+            # Match delete_org's lock order through the membership write.
+            ServerStore._lock_legacy_identity_for_join(session, phase)
+            owner = session.exec(
+                select(OrgRow.id).join(InviteRow, col(InviteRow.org_id) == col(OrgRow.id))
+                .where(InviteRow.code == code)
+                .with_for_update(of=OrgRow, read=True, key_share=True)
+            ).first()
+            if owner is None:
+                return None
+            stmt = stmt.where(InviteRow.org_id == owner)
+        return session.exec(stmt.execution_options(populate_existing=True)).first()
 
     def redeem_invite(
         self, code: str, *, now: datetime | None = None, db: DBSession | None = None,
@@ -641,28 +666,24 @@ class ServerStore:
     ) -> InviteRow | None:
         """Consume one use, holding the invite lock until the enclosing operation commits."""
         with self._write(db) as session:
-            phase = foundation_phase(session)
-            stmt = select(InviteRow).where(InviteRow.code == code).with_for_update()
-            if for_join:
-                # Match delete_org's lock order through the membership write.
-                self._lock_legacy_identity_for_join(session, phase)
-                owner = session.exec(
-                    select(OrgRow.id).join(InviteRow, col(InviteRow.org_id) == col(OrgRow.id))
-                    .where(InviteRow.code == code)
-                    .with_for_update(of=OrgRow, read=True, key_share=True)
-                ).first()
-                if owner is None:
-                    return None
-                stmt = stmt.where(InviteRow.org_id == owner)
-            row = session.exec(stmt.execution_options(populate_existing=True)).first()
+            row = self.locked_invite(session, code, for_join=for_join)
             now = now or datetime.now(UTC)
-            if row is None or row.uses_left <= 0 or _parse_iso(row.expires_at) <= now:
+            if row is None or not self.invite_available(row, now):
                 return None
-            row.uses_left -= 1
-            if row.uses_left == 0:
-                row.redeemed_at = _utc_iso(now)
+            self.consume_invite_use(row, now)
             session.flush()
             return row.model_copy()
+
+    @staticmethod
+    def invite_available(row: InviteRow, now: datetime) -> bool:
+        return row.uses_left > 0 and _parse_iso(row.expires_at) > now
+
+    @staticmethod
+    def consume_invite_use(row: InviteRow, now: datetime) -> None:
+        """Called with the invite row locked and its expiry and use count checked."""
+        row.uses_left -= 1
+        if row.uses_left == 0:
+            row.redeemed_at = _utc_iso(now)
 
     def list_invites(self, org_id: str) -> list[InviteRow]:
         with DBSession(self._engine) as db:
@@ -707,10 +728,10 @@ class ServerStore:
             db.commit()
         return fp
 
-    def is_token_revoked(self, token: str) -> bool:
+    def is_token_revoked(self, token: str, *, db: DBSession | None = None) -> bool:
         """True if this exact token has been revoked. Checked on every auth path,
         so it must stay a single indexed primary-key lookup."""
-        with DBSession(self._engine) as db:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as db:
             return db.get(RevokedTokenRow, self.token_fingerprint(token)) is not None
 
     def list_revoked_tokens(self, *, limit: int = 200) -> list[RevokedTokenRow]:

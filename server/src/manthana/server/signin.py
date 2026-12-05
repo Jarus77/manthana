@@ -10,18 +10,21 @@ import json
 import secrets
 import time
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import jwt
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlmodel import Session, col
 
-from .auth import AuthError, sign_auth_reference, verify_auth_reference
+from .auth import ActiveSession, AuthError, sign_auth_reference, verify_auth_reference
 from .config import ServerConfig
 from .directory import foundation_phase
-from .identity import GOOGLE_ISSUER, ROLES, IdentityKey
-from .tables import AuthStateRow
+from .identity import GOOGLE_ISSUER, ROLES, IdentityKey, attach_identity, find_user, set_membership
+from .store import ServerStore
+from .tables import AuthStateRow, OrgRow, ProjectMembershipRow, UserRow
 
 _SLACK = "https://slack.com"
 
@@ -295,16 +298,106 @@ def issue_pending(
     )
 
 
-def consume_pending(
-    db: Session,
-    config: ServerConfig,
-    token: str,
-    browser_cookie: str,
+def read_pending(
+    db: Session, config: ServerConfig, token: str, browser_cookie: str, *, consume: bool = False,
 ) -> VerifiedIdentity:
-    details = _consume(
-        db, config, "signin_pending", token, _binding(_required_text(browser_cookie))
-    )
+    binding = _binding(_required_text(browser_cookie))
+    if consume:
+        details = _consume(db, config, "signin_pending", token, binding)
+    else:
+        _active(db)
+        record_id = verify_auth_reference(config.jwt_secret, "signin_pending", token)
+        record = db.get(AuthStateRow, record_id)
+        if (record is None or record.consumed or record.expires_at <= time.time()
+                or record.binding != binding):
+            raise AuthError("Invalid or spent sign-in proof")
+        details = record.details
     return VerifiedIdentity(IdentityKey(**details["key"]), details["email"], details["name"])
+
+
+def consume_pending(
+    db: Session, config: ServerConfig, token: str, browser_cookie: str,
+) -> VerifiedIdentity:
+    return read_pending(db, config, token, browser_cookie, consume=True)
+
+
+@dataclass(frozen=True)
+class PendingSignup:
+    profile: VerifiedIdentity
+
+
+def project_choices(db: Session, user_id: str) -> list[dict[str, str]]:
+    stmt = (select(col(OrgRow.id), col(OrgRow.name), col(ProjectMembershipRow.role))
+            .join(ProjectMembershipRow, col(ProjectMembershipRow.org_id) == col(OrgRow.id))
+            .where(col(ProjectMembershipRow.user_id) == user_id).order_by(col(OrgRow.id)))
+    return [{"org_id": org, "name": name, "role": role} for org, name, role in db.execute(stmt)]
+
+
+def _profile_user(db: Session, profile: VerifiedIdentity, *, create: bool) -> UserRow | None:
+    """Serialize first registrations even when there is no user row yet to lock."""
+    if db.connection().dialect.name == "postgresql":
+        key = profile.key
+        # Share the lock with register_google, including standalone store callers.
+        subject = key.subject if key.provider == "google" else json.dumps(asdict(key))
+        db.execute(text("SELECT pg_catalog.pg_advisory_xact_lock(5133, hashtext(:key))"),
+                   {"key": subject})
+    uid = find_user(db, profile.key, for_update=True)
+    user = db.get(UserRow, uid) if uid else None
+    if user is None:
+        if not create:
+            return None
+        user = UserRow(
+            id=str(uuid4()), email=profile.email, created_at=datetime.now(UTC).isoformat(),
+        )
+        db.add(user)
+        db.flush()
+        attach_identity(db, user.id, profile.key)
+    user.email = profile.email.strip().lower()
+    user.display_name = profile.name
+    return user
+
+
+def grant_pending(db: Session, profile: VerifiedIdentity, org_id: str, role: str) -> ActiveSession:
+    """Two independent chooser flows for the same newcomer cannot provision two orgs."""
+    _active(db)
+    user = _profile_user(db, profile, create=True)
+    assert user is not None
+    if project_choices(db, user.id):
+        raise AuthError("Signup already completed")
+    set_membership(db, org_id, user.id, role)
+    return ActiveSession(user.id, org_id, role)
+
+
+def finish_signin(
+    db: Session, profile: VerifiedIdentity, *, invite: str | None,
+    selection: ActiveSession | None = None,
+) -> PendingSignup | ActiveSession:
+    _active(db)
+    if invite:
+        # Purge locks the parent org before its users. Hold the invite until commit.
+        row = ServerStore.locked_invite(db, invite, for_join=True)
+        if row is None or (row.actor is not None and
+                           row.actor.strip().lower() != profile.email.strip().lower()):
+            raise AuthError("Invalid invitation")
+        user = _profile_user(db, profile, create=True)
+        assert user is not None
+        member = db.get(ProjectMembershipRow, (row.org_id, user.id), with_for_update=True)
+        if member:
+            return ActiveSession(user.id, row.org_id, member.role)
+        now = datetime.now(UTC)
+        if not ServerStore.invite_available(row, now):
+            raise AuthError("Invalid invitation")
+        ServerStore.consume_invite_use(row, now)
+        set_membership(db, row.org_id, user.id, "engineer")
+        return ActiveSession(user.id, row.org_id, "engineer")
+
+    user = _profile_user(db, profile, create=False)
+    if user is None or not (choices := project_choices(db, user.id)):
+        return PendingSignup(profile)
+    choice = choices[0]
+    if selection and selection.user_id == user.id:
+        choice = next((p for p in choices if p["org_id"] == selection.org_id), choice)
+    return ActiveSession(user.id, choice["org_id"], choice["role"])
 
 
 def issue_legacy_claim(

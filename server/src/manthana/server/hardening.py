@@ -41,6 +41,8 @@ RATE_LIMITS: dict[tuple[str, str], int] = {
     # the operator's LLM bill — keep them tight.
     ("GET", "/ui/auth/google"): 20,
     ("GET", "/ui/auth/google/callback"): 20,
+    ("GET", "/ui/auth/slack"): 20,
+    ("GET", "/ui/auth/slack/callback"): 20,
     # These keys are matched against the EXACT path, so they had to follow the
     # signup pages when they moved into React. They previously read
     # /ui/signup/create, which no longer exists — a rename that leaves a limit

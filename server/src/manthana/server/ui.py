@@ -22,6 +22,7 @@ import html
 import logging
 import secrets
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -29,6 +30,7 @@ from typing import Annotated
 from fastapi import BackgroundTasks, Cookie, FastAPI, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from manthana.schemas import encode_invite
+from sqlmodel import Session
 
 from .analyzer import analyze_counterfactual_costs
 from .auth import (
@@ -36,9 +38,11 @@ from .auth import (
     issue_engineer_token,
     verify_engineer_token,
     verify_founder_token,
+    verify_user_session,
 )
 from .config import ServerConfig
 from .digest import build_weekly_digest
+from .directory import foundation_phase
 from .founder import run_query, team_topics
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
@@ -53,6 +57,7 @@ from .mining import (
 )
 from .storage import ObjectStore
 from .store import ServerStore
+from .tables import ProjectMembershipRow
 
 _log = logging.getLogger(__name__)
 
@@ -152,7 +157,9 @@ class ConsoleSession:
 
     role: str
     org_id: str | None  # None = admin (not locked to any one org)
-    actor: str | None = None  # set for engineers; the note author identity
+    actor: str | None = None  # Verified project capture actor, when bound.
+    user_id: str | None = None
+    expires_at: int | None = None
 
     @property
     def is_engineer(self) -> bool:
@@ -161,11 +168,12 @@ class ConsoleSession:
     @property
     def author(self) -> str:
         """Attribution for anything this session writes."""
-        return self.actor or self.role
+        return self.user_id or self.actor or self.role
 
 
 def session_for(
-    config: ServerConfig, cookie: str, store: ServerStore | None = None
+    config: ServerConfig, cookie: str, store: ServerStore | None = None, *,
+    db: Session | None = None,
 ) -> ConsoleSession | None:
     """Resolve the console cookie to a session, or None when not signed in.
 
@@ -185,8 +193,24 @@ def session_for(
         return ConsoleSession(role="admin", org_id=None)
     # A revoked JWT is dead on every path; the admin token above is a raw secret,
     # not a JWT, and is rotated differently, so it is not blocklist-checked.
-    if store is not None and store.is_token_revoked(cookie):
-        return None
+    if store is not None:
+        with nullcontext(db) if db is not None else Session(store.engine) as session:
+            if store.is_token_revoked(cookie, db=session):
+                return None
+            try:
+                claims = verify_user_session(config.jwt_secret, cookie)
+            except AuthError:
+                pass
+            else:
+                if foundation_phase(session, read_only=True) != "active":
+                    return None
+                member = session.get(ProjectMembershipRow, (claims.org_id, claims.user_id))
+                if member is None:
+                    return None
+                return ConsoleSession(
+                    role=member.role, org_id=member.org_id, actor=member.capture_actor_id,
+                    user_id=member.user_id, expires_at=claims.expires_at,
+                )
     try:
         founder = verify_founder_token(config.jwt_secret, cookie)
     except AuthError:

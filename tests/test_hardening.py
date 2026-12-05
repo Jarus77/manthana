@@ -38,6 +38,8 @@ def test_every_rate_limited_path_actually_exists() -> None:
         enable_self_serve_signup=True,
         google_client_id="cid",
         google_client_secret="sec",
+        slack_client_id="slack",
+        slack_client_secret="secret",
     )
     app = create_app(
         config, ServerStore.open("sqlite://"), InMemoryObjectStore(), ScriptedProvider([])
@@ -47,6 +49,9 @@ def test_every_rate_limited_path_actually_exists() -> None:
         for route in app.routes
         for method in getattr(route, "methods", set())
     }
+    for provider in ("google", "slack"):
+        for suffix in ("", "/callback"):
+            assert RATE_LIMITS["GET", f"/ui/auth/{provider}{suffix}"] == 20
     missing = sorted(k for k in RATE_LIMITS if k not in mounted)
     assert not missing, f"rate limits point at routes that do not exist: {missing}"
 
