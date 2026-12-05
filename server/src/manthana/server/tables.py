@@ -37,6 +37,40 @@ class ActorRow(SQLModel, table=True):
     display_name: str | None = Field(default=None)
 
 
+class ProjectTeamRow(SQLModel, table=True):
+    __tablename__ = "project_team"  # type: ignore[assignment]
+    org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE")
+    id: str = Field(primary_key=True)
+    name: str
+
+
+class ProjectActorRow(SQLModel, table=True):
+    __tablename__ = "project_actor"  # type: ignore[assignment]
+    org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE")
+    id: str = Field(primary_key=True)
+    team_id: str
+    display_name: str | None = None
+
+
+class DirectoryJournalRow(SQLModel, table=True):
+    """Last observed legacy tuple, including a tombstone for a real DELETE."""
+
+    __tablename__ = "directory_journal"  # type: ignore[assignment]
+    org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE")
+    kind: str = Field(primary_key=True)
+    id: str = Field(primary_key=True)
+    team_id: str | None = None
+    label: str | None = None
+    deleted: bool
+
+
+class FoundationStateRow(SQLModel, table=True):
+    __tablename__ = "foundation_state"  # type: ignore[assignment]
+    id: int = Field(primary_key=True)
+    phase: str
+    orphan_count: int
+
+
 class ReleasedCompactionRow(SQLModel, table=True):
     __tablename__ = "released_compaction"  # type: ignore[assignment]
     id: str = Field(primary_key=True)
@@ -440,6 +474,10 @@ SERVER_TABLES = [
     OrgRow,
     TeamRow,
     ActorRow,
+    ProjectTeamRow,
+    ProjectActorRow,
+    DirectoryJournalRow,
+    FoundationStateRow,
     IdentityRow,
     OrgDomainRow,
     ReleasedCompactionRow,
@@ -467,6 +505,10 @@ __all__ = [
     "OrgRow",
     "TeamRow",
     "ActorRow",
+    "ProjectTeamRow",
+    "ProjectActorRow",
+    "DirectoryJournalRow",
+    "FoundationStateRow",
     "IdentityRow",
     "OrgDomainRow",
     "ReleasedCompactionRow",

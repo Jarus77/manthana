@@ -456,6 +456,9 @@ def test_sqlite_temp_identity_cannot_capture_baseline_indexes(tmp_path: Path):
                     "AND tbl_name = 'identity' AND sql IS NOT NULL"
                 ).scalars()
             ) == {"ix_identity_email", "ix_identity_org_id", "ix_identity_role"}
+        with pytest.raises(SchemaMismatch):
+            require_head(engine)
+        migrate(engine)
         require_head(engine)
     finally:
         engine.dispose()

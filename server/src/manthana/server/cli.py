@@ -15,6 +15,7 @@ from typing import Annotated
 import typer
 from manthana.schemas import encode_invite
 from sqlalchemy.engine import make_url
+from sqlmodel import Session
 
 from .auth import issue_team_token
 from .config import (
@@ -24,7 +25,9 @@ from .config import (
     persisted_secrets,
 )
 from .db import create_db_engine
-from .migrations.runner import SchemaMismatch
+from .directory import activate_foundation as activate_store
+from .directory import foundation_phase
+from .migrations.runner import SchemaMismatch, require_head_connection
 from .migrations.runner import migrate as migrate_engine
 from .store import ServerStore
 
@@ -36,6 +39,15 @@ KAnonOption = Annotated[
 ]
 
 
+def _configured_db_url(data_dir: Path) -> str:
+    env = os.environ.get
+    if url := env("MANTHANA_SERVER_DB_URL"):
+        return url
+    if env("MANTHANA_SERVER_JWT_SECRET") and env("MANTHANA_SERVER_ADMIN_TOKEN"):
+        return ServerConfig.db_url
+    return f"sqlite:///{data_dir / 'manthana-server.db'}"
+
+
 def _resolve_config(data: str = "") -> ServerConfig:
     """Config for the admin CLI. Prod (env secrets set) → ``from_env``. Otherwise the
     zero-infra quickstart path: persisted secrets + a data-dir SQLite DB, so `quickstart`,
@@ -45,7 +57,7 @@ def _resolve_config(data: str = "") -> ServerConfig:
     if env("MANTHANA_SERVER_JWT_SECRET") and env("MANTHANA_SERVER_ADMIN_TOKEN"):
         return ServerConfig.from_env()
     jwt, admin = persisted_secrets(data_dir)
-    db_url = env("MANTHANA_SERVER_DB_URL") or f"sqlite:///{data_dir / 'manthana-server.db'}"
+    db_url = _configured_db_url(data_dir)
     return ServerConfig(jwt_secret=jwt, admin_token=admin, db_url=db_url, object_store="memory")
 
 
@@ -70,6 +82,39 @@ def migrate(data: str = "") -> None:
         typer.echo("Migration failed. Check the database configuration and connectivity.", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Database revision: {revision}")
+
+
+def _foundation_command(data: str, *, activate: bool) -> None:
+    # Reading status or refusing an unmigrated DB must not generate pilot secrets.
+    data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
+    try:
+        engine = create_db_engine(_configured_db_url(data_dir), existing_only=True)
+        try:
+            if activate:
+                activate_store(ServerStore(engine))
+                phase = "active"
+            else:
+                with Session(engine) as db:
+                    require_head_connection(db.connection())
+                    phase = foundation_phase(db, read_only=True)
+        finally:
+            engine.dispose()
+    except Exception:
+        typer.echo("Foundation command failed. Check connectivity and migrate to head.", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"Foundation phase: {phase}")
+
+
+@app.command()
+def foundation_status(data: str = "") -> None:
+    """Show the current database phase."""
+    _foundation_command(data, activate=False)
+
+
+@app.command()
+def activate_foundation(data: str = "") -> None:
+    """Reconcile and activate the foundation after legacy writers have drained."""
+    _foundation_command(data, activate=True)
 
 
 def _open_server_store(config: ServerConfig) -> ServerStore:

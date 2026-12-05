@@ -19,7 +19,7 @@ import hashlib
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -32,6 +32,7 @@ from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, col, select
 
 from .db import MEMORY_URLS, create_db_engine
+from .directory import foundation_phase
 from .migrations.runner import migrate, require_head
 from .tables import (
     SERVER_TABLES,
@@ -52,7 +53,9 @@ from .tables import (
     OrgPrivacyRow,
     OrgQuotaRow,
     OrgRow,
+    ProjectActorRow,
     ProjectOverviewStateRow,
+    ProjectTeamRow,
     PurgeAuditRow,
     RawTranscriptRow,
     ReleasedCompactionRow,
@@ -240,16 +243,38 @@ class ServerStore:
         self, team_id: str, org_id: str, name: str, *, db: DBSession | None = None
     ) -> None:
         with self._write(db) as db:
-            db.merge(TeamRow(id=team_id, org_id=org_id, name=name))
+            if foundation_phase(db) == "legacy":
+                db.merge(TeamRow(id=team_id, org_id=org_id, name=name))
+                return
+            db.execute(text(
+                "INSERT INTO project_team (org_id,id,name) VALUES (:org,:id,:name) "
+                "ON CONFLICT (org_id,id) DO UPDATE SET name=excluded.name"
+            ), {"org": org_id, "id": team_id, "name": name})
+
+    @staticmethod
+    def _implicit_team(db: DBSession, org_id: str, team_id: str) -> None:
+        db.execute(text(
+            "INSERT INTO project_team (org_id,id,name) VALUES (:org,:team,:team) "
+            "ON CONFLICT (org_id,id) DO NOTHING"
+        ), {"org": org_id, "team": team_id})
 
     def upsert_actor(
         self, actor_id: str, org_id: str, team_id: str, display_name: str | None = None,
         *, db: DBSession | None = None,
     ) -> None:
         with self._write(db) as db:
-            db.merge(
-                ActorRow(id=actor_id, org_id=org_id, team_id=team_id, display_name=display_name)
-            )
+            if foundation_phase(db) == "legacy":
+                db.merge(ActorRow(
+                    id=actor_id, org_id=org_id, team_id=team_id, display_name=display_name
+                ))
+                return
+            self._implicit_team(db, org_id, team_id)
+            db.execute(text(
+                "INSERT INTO project_actor (org_id,id,team_id,display_name) "
+                "VALUES (:org,:actor,:team,:label) "
+                "ON CONFLICT (org_id,id) DO UPDATE SET team_id=excluded.team_id, "
+                "display_name=coalesce(excluded.display_name,project_actor.display_name)"
+            ), {"org": org_id, "actor": actor_id, "team": team_id, "label": display_name})
 
     def get_org(self, org_id: str) -> OrgRow | None:
         with DBSession(self._engine) as db:
@@ -259,13 +284,23 @@ class ServerStore:
         with DBSession(self._engine) as db:
             return list(db.exec(select(OrgRow)))
 
-    def list_teams(self, org_id: str) -> list[TeamRow]:
-        with DBSession(self._engine) as db:
-            return list(db.exec(select(TeamRow).where(TeamRow.org_id == org_id)))
+    def list_teams(
+        self, org_id: str, *, db: DBSession | None = None
+    ) -> list[TeamRow | ProjectTeamRow]:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            phase = foundation_phase(session, read_only=True)
+            model = TeamRow if phase == "legacy" else ProjectTeamRow
+            stmt = select(model).where(model.org_id == org_id)
+            return list(session.exec(stmt.execution_options(populate_existing=True)))
 
-    def list_actors(self, org_id: str) -> list[ActorRow]:
-        with DBSession(self._engine) as db:
-            return list(db.exec(select(ActorRow).where(ActorRow.org_id == org_id)))
+    def list_actors(
+        self, org_id: str, *, db: DBSession | None = None
+    ) -> list[ActorRow | ProjectActorRow]:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            phase = foundation_phase(session, read_only=True)
+            model = ActorRow if phase == "legacy" else ProjectActorRow
+            stmt = select(model).where(model.org_id == org_id)
+            return list(session.exec(stmt.execution_options(populate_existing=True)))
 
     # ── tenant deletion ──────────────────────────────────────────────────
     def org_scoped_tables(self) -> list[type[SQLModel]]:
@@ -291,6 +326,7 @@ class ServerStore:
         """
         counts: dict[str, int] = {}
         with DBSession(self._engine) as db:
+            foundation_phase(db, read_only=True)
             if db.get(OrgRow, org_id) is not None:
                 counts["org"] = 1
             for table in self.org_scoped_tables():
@@ -339,7 +375,8 @@ class ServerStore:
             return int(getattr(result, "rowcount", 0) or 0)
 
         deleted: dict[str, int] = {}
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
+            foundation_phase(db)
             for table in self.org_scoped_tables():
                 n = rows_affected(
                     db.execute(
@@ -351,7 +388,6 @@ class ServerStore:
             n = rows_affected(db.execute(sa_delete(OrgRow).where(col(OrgRow.id) == org_id)))
             if n:
                 deleted["org"] = n
-            db.commit()
         return deleted
 
     # ── identities (browser sign-in) ─────────────────────────────────────
@@ -434,14 +470,15 @@ class ServerStore:
         expires_at: datetime,
     ) -> None:
         """Store an onboarding invite (redeemed at POST /v1/enroll for a team token)."""
-        with DBSession(self._engine) as db:
+        with self.transaction() as db:
+            if foundation_phase(db) == "active":
+                self._implicit_team(db, org_id, team_id)
             db.merge(
                 InviteRow(
                     code=code, org_id=org_id, team_id=team_id, actor=actor,
                     uses_left=uses, expires_at=_utc_iso(expires_at), created_at=_now_iso(),
                 )
             )
-            db.commit()
 
     def get_invite(self, code: str) -> InviteRow | None:
         with DBSession(self._engine) as db:

@@ -94,8 +94,8 @@ def record_origin(conn: Connection, origin: Literal["empty", "adopted"]) -> None
     )
 
 
-def _business_tables(conn: Connection) -> set[str]:
-    """Inventory only the target schema, excluding backend and extension objects."""
+def _business_tables(conn: Connection) -> tuple[set[str], set[tuple[str, str]]]:
+    """Inventory target tables and journal objects, excluding backend and extension objects."""
     if conn.dialect.name == "sqlite":
         objects = conn.exec_driver_sql(
             "SELECT type, name FROM main.sqlite_schema "
@@ -140,11 +140,15 @@ def _business_tables(conn: Connection) -> set[str]:
                 WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
         """)
     tables = set()
+    journal_objects = set()
     for kind, name in objects:
+        if kind in ("trigger", "function"):
+            journal_objects.add((kind, name))
+            continue
         if kind != "table":
             raise SchemaMismatch(f"Unexpected {kind}: {name}")
         tables.add(name)
-    return tables
+    return tables, journal_objects
 
 
 # Ignore SQLite's formatting and identifier delimiters, retaining literal values,
@@ -286,7 +290,9 @@ def _ledger_definitions(dialect: str) -> dict[str, TableDDL]:
 
 def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | None, bool]:
     """Return current revision and whether this is an exact unversioned legacy DB."""
-    tables = _business_tables(conn)
+    tables, journal_objects = _business_tables(conn)
+    if journal_objects and not _METADATA <= tables:
+        raise SchemaMismatch("Unexpected trigger or function on an unversioned schema")
     if not tables:
         return None, False
     expected = manifest(conn.dialect.name)
@@ -311,6 +317,23 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
     ).all()
     if len(origins) != 1 or origins[0] not in ((1, "empty"), (1, "adopted")):
         raise SchemaMismatch("Invalid bootstrap origin")
+    expected_objects: set[tuple[str, str]] = set()
+    if revisions[0] != _BASE:
+        for table in ("team", "actor"):
+            if conn.dialect.name == "sqlite":
+                expected_objects.update(
+                    ("trigger", f"journal_{table}_{op}") for op in ("insert", "update", "delete")
+                )
+            else:
+                expected_objects.update(
+                    (kind, f"journal_{table}") for kind in ("trigger", "function")
+                )
+    if journal_objects != expected_objects:
+        raise SchemaMismatch("Unexpected trigger or function inventory at current revision")
+    if revisions[0] == "0002_directory":
+        directories = {"foundation_state", "project_team", "project_actor", "directory_journal"}
+        if tables != expected.keys() | _METADATA | directories:
+            raise SchemaMismatch("Unexpected table set at directory revision")
     if revisions[0] == _BASE:
         if tables != expected.keys() | _METADATA:
             raise SchemaMismatch("Unexpected table set at baseline revision")
@@ -352,10 +375,14 @@ def migrate(engine: Engine, target: str = "head") -> str:
         return upgrade_connection(conn, target)
 
 
-def require_head(engine: Engine) -> None:
+def require_head_connection(conn: Connection) -> None:
     scripts = ScriptDirectory.from_config(_config())
+    _lock(conn, read_only=True)
+    current, _ = inspect_state(conn, scripts)
+    if current is None or current != scripts.get_current_head():
+        raise SchemaMismatch("Database must be migrated to the packaged head")
+
+
+def require_head(engine: Engine) -> None:
     with engine.begin() as conn:
-        _lock(conn, read_only=True)
-        current, _ = inspect_state(conn, scripts)
-        if current is None or current != scripts.get_current_head():
-            raise SchemaMismatch("Database must be migrated to the packaged head")
+        require_head_connection(conn)

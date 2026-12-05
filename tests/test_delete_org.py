@@ -165,10 +165,10 @@ def test_a_blob_failure_deletes_nothing_at_all() -> None:
 
 # ── the guard that keeps this correct as the schema grows ──────────────────
 #: Tables that carry no ``org_id`` column and so cannot be swept by matching on
-#: one. Only the org row itself, which ``delete_org`` removes by primary key.
+#: one. The org row is removed by primary key. The phase belongs to the installation.
 #: Anything landing here in future needs a deliberate decision, which is what the
 #: test below forces.
-_NOT_ORG_SCOPED = frozenset({"org"})
+_NOT_ORG_SCOPED = frozenset({"org", "foundation_state"})
 
 
 def test_every_table_is_swept_excused_or_known_unscoped() -> None:
@@ -308,3 +308,19 @@ def test_cli_requires_an_explicit_confirm_flag() -> None:
     assert "--confirm" in opts
     confirm = next(p for p in cmd.params if "--confirm" in p.opts)
     assert confirm.default is False  # dry run unless asked otherwise
+
+
+def test_old_writer_can_purge_and_recreate_tenant_after_migration(legacy_db):
+    from manthana.server.directory import activate_foundation
+    from manthana.server.migrations.runner import migrate
+
+    migrate(legacy_db)
+    with legacy_db.begin() as db:
+        db.exec_driver_sql("UPDATE team SET name='Late label'")
+        for table in ("team", "actor", "identity", "invite", "released_compaction"):
+            db.exec_driver_sql(f"DELETE FROM {table} WHERE org_id='legacy-org'")
+        db.exec_driver_sql("DELETE FROM org WHERE id='legacy-org'")
+        db.exec_driver_sql("INSERT INTO org VALUES ('legacy-org', 'Recreated', 'now')")
+    store = ServerStore(legacy_db)
+    activate_foundation(store)
+    assert store.org_footprint("legacy-org") == {"org": 1}
