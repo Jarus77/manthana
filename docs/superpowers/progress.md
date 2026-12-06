@@ -51,6 +51,8 @@ Read this first after any context reset.
 - NO RELIGIOUS IMAGERY (owner, hard rule): no deities, Samudra Manthan art, myth references or storytelling anywhere in brand/site/app. Churning stays secular (ink in water, whirlpool, sorting notes).
 - Ask the owner only for genuinely critical decisions. They will re-run `aws login` periodically.
 
+- 2026-12-06: Owner chose "Claude builds it" while Codex is rate-limited. Claude finished tasks 16 (fixes), 17, 18, 19, 20, 21 on `v0.8-worker` and merged it into `v0.8-foundation` (5edf00d, full suite 1591 passed). Remaining v0.8: task 13 (web sign-in UI), then 22–32. Shared fencing module: server/src/manthana/server/fencing.py.
+
 ## Blockers needing the owner
 - **CODEX USAGE LIMIT HIT 2026-12-06 03:39** (resets 2026-12-10 13:08 per Codex). State at the stop: v0.8 tasks 1–12 done on `v0.8-foundation` (afb9dd8; task 12's 3rd review didn't run). Lane B `v0.8-worker`: tasks 14–15 done, task 16 implemented (0171dbb) but its review findings were not fixed; 17–21 not started (issues #55–#60 were wrongly auto-closed and have been reopened). Task 13 not started. Runner v4 now stops on Codex failures (exit 4).
 - **Live AWS changes (terraform apply, secrets, prod DB ACL) are NOT done autonomously** — Claude Code's safety classifier blocked delegating them. Codex prepares Terraform + saved plans in prepare-only mode; every pending apply with its exact commands and plan summary is in manthana-infra/docs/plans/v0.8-pending-applies.md for the owner to run/approve.
