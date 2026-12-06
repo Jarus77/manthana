@@ -513,3 +513,31 @@ def test_queue_rows_and_receipts_are_counted_and_purged(head_store):
     assert head_store.delete_org("org") == counts
     assert queue.get(lease.id) is None and queue.get(system) is not None
     assert not queue.finish(lease, {})
+
+
+def test_rooms_threads_and_grants_are_counted_and_purged(head_store):
+    from auth_helpers import named_member_token
+    from manthana.server.collaboration import create_thread, set_room_member
+    from manthana.server.permissions import resolve_principal
+    from sqlalchemy import text
+
+    config = ServerConfig(jwt_secret="x" * 40, admin_token="adm")
+    for org in ("first", "second"):
+        head_store.create_org(org, org)
+        head_store.create_team("core", org, "Core")
+        founder = resolve_principal(head_store, config, ingress="console", credential=(
+            named_member_token(head_store, config.jwt_secret, org, f"owner-{org}", "founder")))
+        named_member_token(head_store, config.jwt_secret, org, "shared-person", "engineer")
+        with head_store.transaction() as db:
+            for uid in (f"owner-{org}", "shared-person"):
+                set_room_member(db, founder, org, "core", uid, True)
+        with head_store.transaction() as db:
+            create_thread(db, founder, org, "core", title="Plan", visibility="shared")
+    before = head_store.org_footprint("first")
+    assert before["room_memberships"] == 2 and before["threads"] == 1
+    assert head_store.delete_org("first") == before
+    assert head_store.org_footprint("first") == {}
+    after = head_store.org_footprint("second")
+    assert after["room_memberships"] == 2 and after["threads"] == 1
+    with head_store.transaction() as db:
+        assert db.execute(text("SELECT count(*) FROM users WHERE id='shared-person'")).scalar() == 1

@@ -125,6 +125,7 @@ def reconcile_directory(db: Session) -> None:
 
 
 def activate_foundation(store: ServerStore) -> None:
+    from .collaboration import reconcile_rooms
     from .identity import reconcile_identities
 
     with store.transaction() as db:
@@ -146,5 +147,6 @@ def activate_foundation(store: ServerStore) -> None:
             )
         reconcile_directory(db)
         reconcile_identities(db)
+        reconcile_rooms(db)
         db.execute(text("DELETE FROM directory_journal"))
         db.execute(text("UPDATE foundation_state SET phase='active' WHERE id=1"))

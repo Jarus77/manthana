@@ -35,6 +35,7 @@ from .auth import (
     verify_auth_reference,
     verify_project_token,
 )
+from .collaboration import grant_invite_room, in_room
 from .config import ServerConfig
 from .directory import foundation_phase
 from .identity import (
@@ -502,13 +503,19 @@ def finish_signin(
         user = _profile_user(db, profile, create=True)
         assert user is not None
         member = db.get(ProjectMembershipRow, (row.org_id, user.id), with_for_update=True)
-        if member:
-            return ActiveSession(user.id, row.org_id, member.role)
         now = datetime.now(UTC)
+        if member:
+            # A live invite still seats an existing member in its own room. Holding the
+            # link already entitles anyone to that room; a returning member uses no seat.
+            if (ServerStore.invite_available(row, now)
+                    and not in_room(db, row.org_id, row.team_id, user.id)):
+                grant_invite_room(db, row, user.id)
+            return ActiveSession(user.id, row.org_id, member.role)
         if not ServerStore.invite_available(row, now):
             raise AuthError("Invalid invitation")
         ServerStore.consume_invite_use(row, now)
         set_membership(db, row.org_id, user.id, "engineer")
+        grant_invite_room(db, row, user.id)
         return ActiveSession(user.id, row.org_id, "engineer")
 
     user = _profile_user(db, profile, create=False)

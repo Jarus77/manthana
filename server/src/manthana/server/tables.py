@@ -522,6 +522,42 @@ class ProjectMembershipRow(SQLModel, table=True):
     capture_actor_id: str | None = None
 
 
+class RoomMembershipRow(SQLModel, table=True):
+    __tablename__ = "room_memberships"  # type: ignore[assignment]
+    __table_args__ = (
+        ForeignKeyConstraint(["org_id", "room_id"], ["project_team.org_id", "project_team.id"],
+                             ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["org_id", "user_id"],
+            ["project_memberships.org_id", "project_memberships.user_id"], ondelete="CASCADE",
+        ),
+        Index("ix_room_memberships_member", "org_id", "user_id"),
+    )
+    org_id: str = Field(primary_key=True)
+    room_id: str = Field(primary_key=True)
+    user_id: str = Field(primary_key=True)
+    created_at: str
+
+
+class ThreadRow(SQLModel, table=True):
+    """``owner_user_id`` is immutable provenance, not an entitlement or a user FK."""
+
+    __tablename__ = "threads"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint("visibility IN ('private','shared')"),
+        ForeignKeyConstraint(["org_id", "room_id"], ["project_team.org_id", "project_team.id"],
+                             ondelete="CASCADE"),
+    )
+    org_id: str = Field(primary_key=True)
+    room_id: str = Field(primary_key=True)
+    id: str = Field(primary_key=True)
+    owner_user_id: str
+    visibility: str
+    title: str
+    next_seq: int = 1
+    created_at: str
+
+
 class ProjectAuditRow(SQLModel, table=True):
     __tablename__ = "project_audit"  # type: ignore[assignment]
     id: str = Field(primary_key=True)
@@ -621,6 +657,8 @@ SERVER_TABLES = [
     ProjectIdRow,
     TeamRow,
     ActorRow,
+    RoomMembershipRow,  # children of rooms and memberships
+    ThreadRow,
     ProjectTeamRow,
     ProjectMembershipRow,
     AuthStateRow,
@@ -663,6 +701,8 @@ __all__ = [
     "TeamRow",
     "ActorRow",
     "ProjectTeamRow",
+    "RoomMembershipRow",
+    "ThreadRow",
     "UserRow",
     "LinkedIdentityRow",
     "ProjectMembershipRow",

@@ -21,6 +21,7 @@ from sqlmodel import Session
 
 from . import signin
 from .auth import AuthError, issue_team_token, issue_user_session
+from .collaboration import grant_operator_room
 from .config import (
     HOSTED_MONTHLY_CAP_USD,
     OPENAI_COMPATIBLE,
@@ -193,10 +194,13 @@ def user_token(
     user_id: Annotated[str, typer.Option("--user-id")],
     role: Annotated[str, typer.Option("--role")],
     data: Annotated[str, typer.Option("--data")] = "",
+    room: Annotated[list[str] | None, typer.Option("--room", help="existing room to join")] = None,
 ) -> None:
     """Provision a named project seat and print its login credential."""
     with _operator_database(data) as (config, db):
         user = provision_named_seat(db, org, user_id, role)
+        for room_id in room or []:
+            grant_operator_room(db, org, room_id, user_id)
         token = issue_user_session(config.jwt_secret, user_id=user_id, org_id=org, role=role,
                                    expires_days=config.session_days, incarnation=user.incarnation,
                                    generation=db.get_one(ProjectIdRow, org).generation)

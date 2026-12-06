@@ -72,6 +72,7 @@ from .tables import (
     ReleasedCompactionRow,
     ReleasedCompactionVectorRow,
     RevokedTokenRow,
+    RoomMembershipRow,
     TeamRow,
 )
 
@@ -581,8 +582,14 @@ class ServerStore:
         deleted: dict[str, int] = {}
         with self._write(db) as db:
             legacy = self._lock_org_for_delete(db, org_id)
+            scoped = self.org_scoped_tables(db=db)
+            if RoomMembershipRow in scoped:
+                # Removing final accounts cascades to their room grants. Count them first.
+                stmt = sa_delete(RoomMembershipRow).where(col(RoomMembershipRow.org_id) == org_id)
+                if n := rows_affected(db.execute(stmt)):
+                    deleted["room_memberships"] = n
             deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
-            for table in self.org_scoped_tables(db=db):
+            for table in scoped:
                 target, belongs_to_org = self._tenant_target(db, table, org_id)
                 n = rows_affected(db.execute(sa_delete(target).where(belongs_to_org)))
                 if n and table is not DirectoryJournalRow:

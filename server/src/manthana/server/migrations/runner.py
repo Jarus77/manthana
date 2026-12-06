@@ -347,6 +347,8 @@ def inspect_state(conn: Connection, scripts: ScriptDirectory) -> tuple[str | Non
         if has_project_ids:
             additions.add("project_id_registry")
         applied = {r.revision for r in scripts.iterate_revisions(revisions[0], "base")}
+        if "0008_rooms_threads" in applied:
+            additions.update({"room_memberships", "threads"})
         if "0007_raw_intents" in applied:
             additions.add("raw_upload_intent")
         if "0006_jobs" in applied:

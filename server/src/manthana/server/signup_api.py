@@ -39,6 +39,7 @@ from .auth import (
     issue_user_session,
     verify_user_session,
 )
+from .collaboration import grant_creator_room
 from .config import ServerConfig
 from .directory import foundation_phase
 from .hardening import same_origin
@@ -49,6 +50,7 @@ from .signup import (
     MAILBOX_COOKIE,
     PENDING_COOKIE,
     create_project,
+    default_team_id,
     domain_org_for,
     is_public_domain,
     join_domain_org,
@@ -213,6 +215,8 @@ def mount_signup_api(app: FastAPI, config: ServerConfig, store: ServerStore) -> 
                 session = signin.grant_pending(db, p, org_id, role)
             except AuthError as exc:
                 raise HTTPException(409, "Sign in again") from exc
+            if isinstance(body, CreateOrgBody):
+                grant_creator_room(db, org_id, default_team_id(org_id), session.user_id)
             return named_cookie(db, config, resp, session, verified_at=p.verified_at)
 
     @app.post(f"{API}/create")
