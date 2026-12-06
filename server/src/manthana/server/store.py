@@ -1210,7 +1210,14 @@ class ServerStore:
             org.id for org in self.list_orgs() if self.count_pending_for_enrichment(org.id) > 0
         )
 
-    def save_enriched(self, compaction: BaseCompaction, *, org_id: str) -> bool:
+    def save_enriched(
+        self,
+        compaction: BaseCompaction,
+        *,
+        org_id: str,
+        db: DBSession | None = None,
+        expected: BaseCompaction | None = None,
+    ) -> bool:
         """Persist an enriched digest over its existing row.
 
         Deliberately NOT ``ingest_compaction``: the row's tenancy (team_id) and
@@ -1218,9 +1225,13 @@ class ServerStore:
         must never re-home a compaction or change who owns it. Returns False when
         the row vanished (purged mid-pass), so the caller writes nothing.
         """
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ReleasedCompactionRow, _pk(org_id, compaction.id))
             if row is None or not row.released:
+                return False
+            # The digest the model read must still be the one stored: a re-ingest or
+            # purge during inference wins, and this result is dropped.
+            if expected is not None and CompactionAdapter.validate_python(row.data) != expected:
                 return False
             # Refresh only the index columns that enrichment can legitimately move
             # (outcome), plus the authoritative payload. actor/project/team/started_at
@@ -1237,6 +1248,7 @@ class ServerStore:
     def record_enrichment_attempt(
         self, org_id: str, compaction_id: str, *, state: str, detail: str = "",
         count_attempt: bool = True,
+        db: DBSession | None = None,
     ) -> int:
         """Record why a digest could not be enriched. Returns the attempt count.
 
@@ -1249,7 +1261,7 @@ class ServerStore:
         age-out clock on first sight.
         """
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = EnrichmentStateRow(
@@ -1312,11 +1324,13 @@ class ServerStore:
                 reset.append(row.compaction_id)
         return reset
 
-    def mark_enrichment_abandoned(self, org_id: str, compaction_id: str, *, detail: str) -> None:
+    def mark_enrichment_abandoned(
+        self, org_id: str, compaction_id: str, *, detail: str, db: DBSession | None = None
+    ) -> None:
         """Terminal state: never picked up again. Set when attempts or age are
         exhausted (raw never arrived / permanently failed)."""
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = EnrichmentStateRow(
@@ -1332,10 +1346,12 @@ class ServerStore:
             row.updated_at = now
             db.add(row)
 
-    def clear_enrichment_state(self, org_id: str, compaction_id: str) -> None:
+    def clear_enrichment_state(
+        self, org_id: str, compaction_id: str, *, db: DBSession | None = None
+    ) -> None:
         """Drop the bookkeeping row once the digest enriched successfully — the
         digest's own ``source`` is the record from then on."""
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is not None:
                 db.delete(row)
@@ -1380,8 +1396,8 @@ class ServerStore:
             data=note.model_dump(mode="json"),
         )
 
-    def upsert_note(self, note: KnowledgeNote) -> None:
-        with self.transaction() as db:
+    def upsert_note(self, note: KnowledgeNote, *, db: DBSession | None = None) -> None:
+        with self._write(db) as db:
             db.merge(self._note_row(note))
 
     def get_note(self, note_id: str, org_id: str) -> KnowledgeNote | None:

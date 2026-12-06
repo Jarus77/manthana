@@ -63,12 +63,44 @@ from .prompt import PROMPT_VERSION, build_prompt
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlmodel import Session as DBSession
+
     from ..config import ServerConfig
+    from ..jobs import JobLease, JobQueue
     from ..llm import LLMProvider
     from ..storage import ObjectStore
     from ..store import ServerStore
 
+    # fence(org_id, item_key, effect) runs effect(db) in one transaction and returns
+    # its result, or ALREADY_PUBLISHED when this job published that item before.
+    Fence = Callable[[str, str, Callable[[DBSession], object]], object]
+
 _log = logging.getLogger(__name__)
+
+ALREADY_PUBLISHED = object()
+
+
+def plain_fence(store: ServerStore) -> Fence:
+    """Direct Python callers: one transaction per item, no lease."""
+
+    def fence(org_id: str, item_key: str, effect: Callable[[DBSession], object]) -> object:
+        with store.transaction() as db:
+            return effect(db)
+
+    return fence
+
+
+def lease_fence(store: ServerStore, queue: JobQueue, lease: JobLease) -> Fence:
+    """Worker callers: publish only while this worker owns the lease, at most once
+    per item. A redelivered job skips items it already published."""
+
+    def fence(org_id: str, item_key: str, effect: Callable[[DBSession], object]) -> object:
+        with store.transaction() as db:
+            if not queue.record_receipt(db, lease, item_key, org_id=org_id):
+                return ALREADY_PUBLISHED
+            return effect(db)
+
+    return fence
 
 # Enrichment preserves the digest's concrete subclass (it merges fields onto a
 # copy), so callers keep their EngineeringCompaction rather than widening to the
@@ -278,9 +310,15 @@ def enrich_org(
     org_id: str,
     limit: int,
     now: datetime | None = None,
+    fence: Fence | None = None,
 ) -> EnrichStats:
-    """Enrich up to ``limit`` pending digests for one org. Never raises."""
+    """Enrich up to ``limit`` pending digests for one org.
+
+    Provider and parse failures never raise. ``LeaseLost`` from a worker fence does:
+    the job no longer belongs to this worker, so nothing more may be published.
+    """
     now = now or datetime.now(UTC)
+    publish = fence or plain_fence(store)
     stats = EnrichStats(orgs=[org_id])
     max_age = timedelta(days=max(1, config.enrich_max_age_days))
 
@@ -311,7 +349,12 @@ def enrich_org(
                     if too_many
                     else f"no input within {config.enrich_max_age_days}d"
                 )
-                store.mark_enrichment_abandoned(org_id, compaction.id, detail=reason)
+                publish(
+                    org_id, f"enrich:{compaction.id}:abandon",
+                    lambda db, cid=compaction.id, why=reason: store.mark_enrichment_abandoned(
+                        org_id, cid, detail=why, db=db
+                    ),
+                )
                 stats.abandoned += 1
                 continue
 
@@ -324,9 +367,12 @@ def enrich_org(
 
         if not summary and not turns:
             # Neither input has arrived. WAIT — do not burn a call on nothing.
-            store.record_enrichment_attempt(
-                org_id, compaction.id, state="waiting",
-                detail="no native_summary and no raw yet", count_attempt=False,
+            publish(
+                org_id, f"enrich:{compaction.id}:waiting",
+                lambda db, cid=compaction.id: store.record_enrichment_attempt(
+                    org_id, cid, state="waiting",
+                    detail="no native_summary and no raw yet", count_attempt=False, db=db,
+                ),
             )
             stats.waiting += 1
             continue
@@ -344,41 +390,62 @@ def enrich_org(
             stats.quota_blocked += 1
             return stats
         except Exception as exc:  # noqa: BLE001 - provider failure must not kill the batch
-            store.record_enrichment_attempt(
-                org_id, compaction.id, state="failed", detail=f"{type(exc).__name__}: {exc}"
+            # Keyed per item: a redelivered job does not count the same failure twice.
+            failure = f"{type(exc).__name__}: {exc}"
+            publish(
+                org_id, f"enrich:{compaction.id}:failed",
+                lambda db, cid=compaction.id, why=failure: store.record_enrichment_attempt(
+                    org_id, cid, state="failed", detail=why, db=db
+                ),
             )
             stats.failed += 1
             continue
 
         data = extract_json(raw)
         if not data:
-            store.record_enrichment_attempt(
-                org_id, compaction.id, state="failed", detail="model returned no JSON object"
+            publish(
+                org_id, f"enrich:{compaction.id}:failed",
+                lambda db, cid=compaction.id: store.record_enrichment_attempt(
+                    org_id, cid, state="failed", detail="model returned no JSON object", db=db
+                ),
             )
             stats.failed += 1
             continue
 
         enriched = apply_enrichment(compaction, data, used_summary=bool(summary))
-        if store.save_enriched(enriched, org_id=org_id):
-            store.clear_enrichment_state(org_id, compaction.id)
-            # Only after the digest lands: a rationale note whose session never
-            # got written would cite evidence that does not exist.
-            #
-            # NEVER ON THE SUMMARY PATH. When a native summary exists the prompt
-            # carries no turns at all (`turns` stays empty above), so the model is
-            # being asked for a VERBATIM quote from text it was never shown — it
-            # can only invent one, and "quote is present" is not a check that
-            # catches an invention. Publishing fabricated words in a named
-            # engineer's voice is worse than publishing nothing, so this field is
-            # simply not honoured there.
-            if config.enable_rationale_notes and not summary:
-                for note in build_rationale_notes(
-                    compaction, data, limit=config.rationale_max_per_session
-                ):
-                    store.upsert_note(note.model_copy(update={"org_id": org_id}))
-                    stats.rationale += 1
+        notes = (
+            build_rationale_notes(compaction, data, limit=config.rationale_max_per_session)
+            if config.enable_rationale_notes and not summary
+            else []
+        )
+        # Rationale notes ride in the same transaction as the digest: a note whose
+        # session never got written would cite evidence that does not exist.
+        #
+        # NEVER ON THE SUMMARY PATH. When a native summary exists the prompt
+        # carries no turns at all (`turns` stays empty above), so the model is
+        # being asked for a VERBATIM quote from text it was never shown — it
+        # can only invent one, and "quote is present" is not a check that
+        # catches an invention. Publishing fabricated words in a named
+        # engineer's voice is worse than publishing nothing, so this field is
+        # simply not honoured there.
+
+        def land(db: DBSession, digest=enriched, source=compaction, minted=notes) -> int | None:
+            if not store.save_enriched(digest, org_id=org_id, db=db, expected=source):
+                return None
+            store.clear_enrichment_state(org_id, source.id, db=db)
+            for note in minted:
+                store.upsert_note(note.model_copy(update={"org_id": org_id}), db=db)
+            return len(minted)
+
+        outcome = publish(org_id, f"enrich:{compaction.id}:done", land)
+        if isinstance(outcome, int):
+            stats.rationale += outcome
             stats.enriched += 1
-        else:  # row disappeared mid-pass (purged) — nothing to write
+        elif outcome is ALREADY_PUBLISHED:
+            # A redelivered job: this item landed on an earlier delivery.
+            stats.enriched += 1
+        else:
+            # Purged or re-ingested during inference: nothing written.
             stats.failed += 1
 
     return stats
@@ -391,6 +458,7 @@ def run_enrichment_pass(
     provider_for: Callable[[str], LLMProvider],
     *,
     now: datetime | None = None,
+    fence: Fence | None = None,
 ) -> EnrichStats:
     """One batched pass across every org with pending digests.
 
@@ -413,6 +481,7 @@ def run_enrichment_pass(
             org_id=org_id,
             limit=min(per_org, budget),
             now=now,
+            fence=fence,
         )
         total.enriched += stats.enriched
         total.waiting += stats.waiting
@@ -442,8 +511,31 @@ def enrich_provider_for(
     return _for
 
 
+def run_enrich_job(
+    lease: JobLease, store: ServerStore, config: ServerConfig, blobs: ObjectStore
+) -> dict[str, int]:
+    """Worker handler for ``enrich``: the periodic pass (no org) or one org's one-shot."""
+    from ..jobs import open_queue
+    from ..llm import make_enrich_provider
+
+    provider_for = enrich_provider_for(store, config, make_enrich_provider(config))
+    fence = lease_fence(store, open_queue(store.engine), lease)
+    if lease.org_id is None:
+        stats = run_enrichment_pass(store, blobs, config, provider_for, fence=fence)
+    else:
+        stats = enrich_org(
+            store, blobs, provider_for(lease.org_id), config,
+            org_id=lease.org_id, limit=max(1, config.enrich_batch_per_org), fence=fence,
+        )
+    return {key: value for key, value in stats.as_dict().items() if isinstance(value, int)}
+
+
 __all__ = [
+    "ALREADY_PUBLISHED",
     "EnrichStats",
+    "lease_fence",
+    "plain_fence",
+    "run_enrich_job",
     "apply_enrichment",
     "enrich_org",
     "enrich_provider_for",

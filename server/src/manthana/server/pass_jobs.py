@@ -13,6 +13,15 @@ Handler = Callable[[JobLease, ServerStore, ServerConfig, ObjectStore], dict[str,
 HANDLERS: dict[str, Handler] = {}
 
 
+def _register_builtin_handlers() -> None:
+    from .enrich.enricher import run_enrich_job
+
+    HANDLERS.setdefault("enrich", run_enrich_job)
+
+
+_register_builtin_handlers()
+
+
 def _system_pass_enabled(kind: str, config: ServerConfig) -> bool:
     flags = {
         "enrich": config.enable_enrichment,
