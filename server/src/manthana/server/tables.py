@@ -558,6 +558,54 @@ class ThreadRow(SQLModel, table=True):
     created_at: str
 
 
+_FALSE = text("FALSE")  # the ``text`` column below shadows the function in the class body
+
+
+class ThreadEventRow(SQLModel, table=True):
+    """``text`` is cleared, and ``purged`` set, when a derived copy loses its source."""
+
+    __tablename__ = "thread_events"  # type: ignore[assignment]
+    __table_args__ = (
+        ForeignKeyConstraint(["org_id", "room_id", "thread_id"],
+                             ["threads.org_id", "threads.room_id", "threads.id"],
+                             ondelete="CASCADE"),
+        UniqueConstraint("org_id", "room_id", "thread_id", "seq"),
+        UniqueConstraint("org_id", "room_id", "thread_id", "actor_user_id", "request_id"),
+    )
+    org_id: str = Field(primary_key=True)
+    room_id: str = Field(primary_key=True)
+    thread_id: str = Field(primary_key=True)
+    id: str = Field(primary_key=True)
+    seq: int
+    actor_user_id: str
+    source: str
+    grant_used: str
+    request_id: str
+    text_hash: str
+    text: str | None = None
+    purged: bool = Field(default=False, sa_column_kwargs={"server_default": _FALSE})
+    created_at: str
+
+
+class EventSourceRow(SQLModel, table=True):
+    """Which compactions a derived event was built from, inside one project."""
+
+    __tablename__ = "event_sources"  # type: ignore[assignment]
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["org_id", "room_id", "thread_id", "event_id"],
+            ["thread_events.org_id", "thread_events.room_id", "thread_events.thread_id",
+             "thread_events.id"], ondelete="CASCADE",
+        ),
+        Index("ix_event_sources_compaction", "org_id", "compaction_id"),
+    )
+    org_id: str = Field(primary_key=True)
+    room_id: str = Field(primary_key=True)
+    thread_id: str = Field(primary_key=True)
+    event_id: str = Field(primary_key=True)
+    compaction_id: str = Field(primary_key=True)
+
+
 class ProjectAuditRow(SQLModel, table=True):
     __tablename__ = "project_audit"  # type: ignore[assignment]
     id: str = Field(primary_key=True)
@@ -657,7 +705,9 @@ SERVER_TABLES = [
     ProjectIdRow,
     TeamRow,
     ActorRow,
-    RoomMembershipRow,  # children of rooms and memberships
+    EventSourceRow,  # children of events, threads, rooms and memberships
+    ThreadEventRow,
+    RoomMembershipRow,
     ThreadRow,
     ProjectTeamRow,
     ProjectMembershipRow,
@@ -703,6 +753,8 @@ __all__ = [
     "ProjectTeamRow",
     "RoomMembershipRow",
     "ThreadRow",
+    "ThreadEventRow",
+    "EventSourceRow",
     "UserRow",
     "LinkedIdentityRow",
     "ProjectMembershipRow",

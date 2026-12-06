@@ -38,6 +38,7 @@ from manthana.skills import mine_org
 from manthana.skills.embed import Embedder, default_embedder
 
 from .config import ServerConfig
+from .evidence import DONE_DETAIL, live_evidence
 from .jobs import JobLease, LeaseLost, latest_mine, lookup_active_mine, open_queue
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
@@ -197,7 +198,7 @@ def run_mining(
             run.proposals.append(summary)
         run.queued = len(proposals)
         run.state = DONE
-        run.detail = f"{run.queued} skill proposal(s) queued for approval"
+        run.detail = DONE_DETAIL.format(n=run.queued)
         run.finished_at = datetime.now(UTC).isoformat()
         if publish is not None:
             publish(run, drafts)  # proposals and the final record land together
@@ -292,6 +293,13 @@ def run_mine_job(
         with store.transaction() as db:
             if not queue.record_receipt(db, lease, "mine:proposals"):
                 return
+            # A purge during mining wins: drop any draft built on a session now gone.
+            cited = {e for d in drafts for e in d["evidence"]}
+            live = live_evidence(db, org_id, cited)
+            drafts = [d for d in drafts if live.issuperset(d["evidence"])]
+            run.proposals = [p for p in run.proposals if live.issuperset(p["evidence"])]
+            run.queued = len(drafts)
+            run.detail = DONE_DETAIL.format(n=run.queued)
             for draft in drafts:
                 store.enqueue_action(
                     action_id="auto_draft_org_skill", org_id=org_id, payload=draft, db=db

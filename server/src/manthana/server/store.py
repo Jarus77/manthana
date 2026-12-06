@@ -36,6 +36,7 @@ from sqlmodel import SQLModel, col, select
 
 from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
+from .evidence import sweep_purged
 from .identity import GOOGLE_ISSUER, ROLES, find_user, google_key, register_google
 from .migrations.runner import migrate, require_head, target_schema
 from .raw_lock import raw_scope
@@ -2025,6 +2026,9 @@ class ServerStore:
                 note_row.updated_at = now
                 note_row.data = note.model_dump(mode="json")
                 db.add(note_row)
+            # Thread copies, pending proposals and mining results built on these
+            # sessions go in the same transaction.
+            sweep_purged(db, org_id, ids)
         return removed, vectors
 
     def record_purge_audit(

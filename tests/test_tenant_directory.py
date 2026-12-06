@@ -231,7 +231,8 @@ def test_head_rejects_incomplete_directory(head_store):
     from manthana.server.migrations.runner import SchemaMismatch
 
     with head_store.engine.begin() as conn:
-        for table in ("threads", "room_memberships", "project_team"):  # rooms depend on teams
+        for table in ("event_sources", "thread_events", "threads", "room_memberships",
+                      "project_team"):  # rooms and threads depend on teams
             conn.exec_driver_sql(f"DROP TABLE {table}")
     with pytest.raises(SchemaMismatch):
         require_head(head_store.engine)

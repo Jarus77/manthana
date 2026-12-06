@@ -136,12 +136,14 @@ def create_thread(
 
 
 def _visible_thread(
-    db: Session, org_id: str, room_id: str, thread_id: str, user_id: str | None,
+    db: Session, org_id: str, room_id: str, thread_id: str, user_id: str | None, *,
+    exclusive: bool = False,
 ) -> ThreadRow | None:
     if not _in_room(db, org_id, room_id, user_id):
         return None
+    # An appender takes the exclusive lock directly; upgrading a shared one deadlocks.
     thread = db.get(ThreadRow, (org_id, room_id, thread_id),
-                    with_for_update={"read": True}, populate_existing=True)
+                    with_for_update={"read": not exclusive}, populate_existing=True)
     if thread is None or (thread.visibility != "shared" and thread.owner_user_id != user_id):
         return None
     return thread
@@ -167,6 +169,17 @@ def can_deliver_to_thread(
     except HTTPException:
         return False
     return _visible_thread(db, org_id, room_id, thread_id, p.user_id) is not None
+
+
+def lock_thread_for_append(
+    db: Session, p: Principal, org_id: str, room_id: str, thread_id: str,
+) -> ThreadRow:
+    """Serialize appends on the thread after checking the poster can still write there."""
+    require_project(db, p, org_id, action="thread.write")
+    thread = _visible_thread(db, org_id, room_id, thread_id, p.user_id, exclusive=True)
+    if thread is None:
+        raise _hidden()
+    return thread
 
 
 def grant_creator_room(db: Session, org_id: str, room_id: str, user_id: str) -> None:

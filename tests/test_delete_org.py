@@ -518,6 +518,7 @@ def test_queue_rows_and_receipts_are_counted_and_purged(head_store):
 def test_rooms_threads_and_grants_are_counted_and_purged(head_store):
     from auth_helpers import named_member_token
     from manthana.server.collaboration import create_thread, set_room_member
+    from manthana.server.events import append_derived_event, append_event
     from manthana.server.permissions import resolve_principal
     from sqlalchemy import text
 
@@ -531,13 +532,19 @@ def test_rooms_threads_and_grants_are_counted_and_purged(head_store):
         with head_store.transaction() as db:
             for uid in (f"owner-{org}", "shared-person"):
                 set_room_member(db, founder, org, "core", uid, True)
+        head_store.ingest_compaction(_comp(f"{org}-c"), org_id=org, team_id="core")
         with head_store.transaction() as db:
-            create_thread(db, founder, org, "core", title="Plan", visibility="shared")
+            thread = create_thread(db, founder, org, "core", title="Plan", visibility="shared")
+            append_event(db, founder, org, "core", thread, request_id="q", text="what?")
+            append_derived_event(db, founder, org, "core", thread, request_id="a", text="this",
+                                 evidence=[f"{org}-c"])
     before = head_store.org_footprint("first")
     assert before["room_memberships"] == 2 and before["threads"] == 1
+    assert before["thread_events"] == 2 and before["event_sources"] == 1
     assert head_store.delete_org("first") == before
     assert head_store.org_footprint("first") == {}
     after = head_store.org_footprint("second")
     assert after["room_memberships"] == 2 and after["threads"] == 1
+    assert after["thread_events"] == 2 and after["event_sources"] == 1
     with head_store.transaction() as db:
         assert db.execute(text("SELECT count(*) FROM users WHERE id='shared-person'")).scalar() == 1
