@@ -581,9 +581,13 @@ def run_overview_job(
 ) -> dict[str, int]:
     """Worker handler for ``overview``: the periodic sweep or one org's one-shot."""
     from .jobs import open_queue
-    from .llm import make_consolidate_provider
+    from .llm import make_consolidate_provider, make_provider
 
-    provider_for = overview_provider_for(store, config, make_consolidate_provider(config))
+    inner = (
+        make_consolidate_provider(config) if config.enable_project_overview
+        else make_provider(config)
+    )
+    provider_for = overview_provider_for(store, config, inner)
     fence = lease_fence(store, open_queue(store.engine), lease)
     if lease.org_id is None:
         stats = run_overview_pass(store, config, provider_for, fence=fence)

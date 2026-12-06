@@ -491,9 +491,12 @@ def run_enrich_job(
 ) -> dict[str, int]:
     """Worker handler for ``enrich``: the periodic pass (no org) or one org's one-shot."""
     from ..jobs import open_queue
-    from ..llm import make_enrich_provider
+    from ..llm import make_enrich_provider, make_provider
 
-    provider_for = enrich_provider_for(store, config, make_enrich_provider(config))
+    # The dedicated cheap model when the pass is enabled; otherwise an operator's
+    # one-shot uses the general provider, exactly as the old endpoint did.
+    inner = make_enrich_provider(config) if config.enable_enrichment else make_provider(config)
+    provider_for = enrich_provider_for(store, config, inner)
     fence = lease_fence(store, open_queue(store.engine), lease)
     if lease.org_id is None:
         stats = run_enrichment_pass(store, blobs, config, provider_for, fence=fence)
