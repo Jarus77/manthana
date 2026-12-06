@@ -63,7 +63,7 @@ from .jobs import FoundationInactive, JobQueue, open_queue
 from .llm import LLMProvider, make_consolidate_provider, make_enrich_provider, make_provider
 from .metering import MeteredProvider, QuotaExceededError, month_key
 from .migrations.runner import SchemaMismatch, require_head
-from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
+from .mining import FAILED, QUOTA, latest_mining, run_mining, start_mining
 from .overview import refresh_org_overviews
 from .permissions import OperatorAction, authorize_operator
 from .purge import PurgeSelector, purge
@@ -308,6 +308,8 @@ def _create_app(
         lifespan = _lifespan
 
     app = FastAPI(title="Manthana Server", lifespan=lifespan)
+    app.state.config = config  # the worker process (and test pumps) use the same settings
+    app.state.store = store
     install_hardening(app, config)
 
     def org_provider(org_id: str, usage_store: ServerStore = store) -> LLMProvider:
@@ -1485,29 +1487,46 @@ def _create_app(
     @app.post("/v1/admin/mine-skills")
     def mine_skills(
         body: MineSkillsBody, op: Annotated[OperatorAction, Depends(mine)]
-    ) -> dict[str, Any]:
+    ) -> Any:
         """Cross-engineer org mining over released compactions. k-anonymized
         (>=K_ANON_FLOOR distinct contributors; names dropped). Proposals are enqueued
         for human approval (the action-queue seam) rather than applied.
 
         BOUNDED: one run covers the last ``mine_window_days`` of released sessions,
         newest first, capped at ``mine_max_items`` — and the response reports that
-        coverage so a capped run is never mistaken for a complete one. This endpoint
-        stays synchronous (scripted callers want the result, and quota exhaustion must
-        still surface as 429); the console's button runs the same work in the
-        background, since a browser sits behind a gateway timeout."""
+        coverage so a capped run is never mistaken for a complete one. Scripted
+        callers get the result when the worker finishes within 20 s (429 on quota,
+        500 on failure); otherwise 202 with a status URL."""
         work = op.start_maintenance(body.org_id)
-        run = run_mining(work, config, body.org_id, provider=org_provider(body.org_id, work))
-        if run.state == QUOTA:
-            raise HTTPException(status_code=429, detail=run.detail)
-        if run.state == FAILED:
-            raise HTTPException(status_code=500, detail=run.detail)
-        return {"proposals": run.proposals, "queued": run.queued, "coverage": run.as_dict()}
 
-    # One mining registry for BOTH consoles. Two would mean a run started in one is
-    # invisible to the other, so the don't-stack-runs guard would not span them and
-    # a founder with both open could pay twice for the same corpus.
-    mine_runs = MineRunRegistry()
+        def finished(run: Any) -> dict[str, Any]:
+            if run.state == QUOTA:
+                raise HTTPException(status_code=429, detail=run.detail)
+            if run.state == FAILED:
+                raise HTTPException(status_code=500, detail=run.detail)
+            return {"proposals": run.proposals, "queued": run.queued, "coverage": run.as_dict()}
+
+        try:
+            job_id, _started = start_mining(work, config, body.org_id, requester="operator")
+        except FoundationInactive:
+            # No worker before the upgrade: mine here, as before.
+            return finished(
+                run_mining(work, config, body.org_id, provider=org_provider(body.org_id, work))
+            )
+        deadline = time.monotonic() + RUN_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            row = job_queue().get(job_id)
+            if row is not None and row.state in ("done", "dead"):
+                run = latest_mining(store, config, body.org_id)
+                if run is not None:
+                    return finished(run)
+            time.sleep(RUN_POLL_SECONDS)
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id,
+                     "status_url": f"/v1/admin/jobs/{job_id}?org_id={body.org_id}"},
+        )
+
     # Registered BEFORE mount_ui, deliberately: Starlette matches routes in order,
     # so these win for the paths they claim while everything else mount_ui provides
     # — the login redirect, logout, and the old write POSTs — keeps working. The
@@ -1518,7 +1537,7 @@ def _create_app(
         mount_retired_console(app)
     mount_ui(
         app, config, store, provider, object_store,
-        provider_for=org_provider, mine_runs=mine_runs,
+        provider_for=org_provider,
     )
     # The wiki console shares mount_ui's cookie session (path='/ui'), so it must
     # be mounted on the same app and under the same path prefix. Exactly one of
@@ -1539,7 +1558,7 @@ def _create_app(
     # The writes and the three paths that spend money. Separate mount, same
     # module: the cost boundary is real, and it is what let the reads ship first.
     mount_console_write_api(
-        app, config, store, provider, provider_for=org_provider, mine_runs=mine_runs
+        app, config, store, provider, provider_for=org_provider
     )
     mount_project_api(app, config, store)
     # Self-serve onboarding. Mounted last and only when enabled, so a self-hosted

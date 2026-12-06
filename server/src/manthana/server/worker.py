@@ -67,6 +67,8 @@ def _handle(
         return False
     try:
         counts = result.result()
+        if counts.get("_finished") is True:
+            return True  # the handler settled the job in its own fenced transaction
         return queue.finish(lease, counts)
     except Exception:
         queue.fail(lease, "failed")

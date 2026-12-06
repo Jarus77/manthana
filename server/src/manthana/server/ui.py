@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import BackgroundTasks, Cookie, FastAPI, Form, HTTPException
+from fastapi import Cookie, FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from manthana.schemas import encode_invite
 from sqlmodel import Session
@@ -43,17 +43,10 @@ from .config import ServerConfig
 from .digest import build_weekly_digest
 from .directory import foundation_phase
 from .founder import run_query, team_topics
+from .jobs import FoundationInactive
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
-from .mining import (
-    FAILED,
-    QUOTA,
-    RUNNING,
-    MineRun,
-    MineRunRegistry,
-    check_quota,
-    run_mining,
-)
+from .mining import FAILED, QUOTA, RUNNING, latest_mining, start_mining
 from .permissions import (
     DeniedCredential,
     Principal,
@@ -290,14 +283,12 @@ def mount_ui(
     provider: LLMProvider,
     object_store: ObjectStore | None = None,
     provider_for: Callable[[str], LLMProvider] | None = None,
-    mine_runs: MineRunRegistry | None = None,
 ) -> None:
     # Last mining run per org (in-process; see MineRunRegistry on why it isn't
     # stored). SHARED with the client console when the caller passes one: two
     # registries would mean the don't-stack-runs guard did not span the two
     # consoles, so a founder with both open could start the same corpus twice and
     # pay for it twice.
-    mine_runs = mine_runs if mine_runs is not None else MineRunRegistry()
 
     def _privacy_open(org_id: str) -> bool:
         """Org waived anonymization → named, per-individual results in the console."""
@@ -870,39 +861,26 @@ def mount_ui(
     @app.post("/ui/mine")
     def ui_mine(
         org_id: Annotated[str, Form()],
-        background: BackgroundTasks,
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> Response:
-        """Start a bounded mining run in the background and redirect to its status.
-
-        This handler used to do the whole job inline — load every compaction,
-        re-embed it, cluster it, then make one model call per cluster — which took
-        long enough that the gateway returned 504 before the founder saw anything.
-        It now returns immediately; the run reports itself on /ui/mine-status.
-        """
+        """Queue a bounded mining run for the worker and redirect to its status."""
         sess = _founder_session(manthana_admin)
         if isinstance(sess, Response):
             return sess
         sess.require_write()
         org_id = _scope_org(sess, org_id)
-        # Pre-check the budget so an exhausted org still gets its 429 on THIS click
-        # rather than a silent no-op in the background.
         try:
-            check_quota(store, config, org_id)
+            start_mining(store, config, org_id, requester=sess.user_id or sess.actor or sess.role)
         except QuotaExceededError as exc:
             return HTMLResponse(_quota_page(exc), status_code=429)
-        status_url = f"/ui/mine-status?org_id={org_id}"
-        if mine_runs.is_running(org_id):
-            # Don't stack runs: a second click would double the model spend for the
-            # same corpus. Send the founder to the run already in flight.
-            return RedirectResponse(url=status_url, status_code=303)
-        mine_runs.start(org_id, MineRun(org_id=org_id, window_days=config.mine_window_days,
-                                        max_items=config.mine_max_items))
-        background.add_task(
-            run_mining, store, config, org_id,
-            provider=_provider(org_id), registry=mine_runs,
-        )
-        return RedirectResponse(url=status_url, status_code=303)
+        except FoundationInactive:
+            body = (
+                "<p>Mining is available once the server upgrade finishes.</p>"
+                "<p><a href='/ui'>← console</a></p>"
+            )
+            return HTMLResponse(_page("Mining", body), status_code=409)
+        # Already running or just queued: either way the status page shows it.
+        return RedirectResponse(url=f"/ui/mine-status?org_id={org_id}", status_code=303)
 
     @app.get("/ui/mine-status", response_class=HTMLResponse)
     def ui_mine_status(org_id: str, manthana_admin: Annotated[str, Cookie()] = "") -> Response:
@@ -910,11 +888,11 @@ def mount_ui(
         if isinstance(sess, Response):
             return sess
         org_id = _scope_org(sess, org_id)
-        run = mine_runs.get(org_id)
+        run = latest_mining(store, config, org_id)
         if run is None:
             body = (
                 f"<p class='muted'>org: {_e(org_id)}</p>"
-                "<p>No mining run yet in this server process.</p>"
+                "<p>No mining run yet.</p>"
                 "<p><a href='/ui'>← console</a></p>"
             )
             return HTMLResponse(_page("Mining", body))

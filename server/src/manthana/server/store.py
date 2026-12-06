@@ -1996,10 +1996,11 @@ class ServerStore:
         org_id: str,
         payload: dict[str, Any],
         team_id: str | None = None,
+        db: DBSession | None = None,
     ) -> str:
         """Enqueue a pending org action (e.g. an auto-drafted skill) for approval."""
         queue_id = f"queue-{uuid.uuid4().hex[:12]}"
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 ActionQueueRow(
                     id=queue_id,

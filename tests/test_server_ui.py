@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from conftest import app_state, run_pending_jobs
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -138,6 +139,7 @@ def test_mine_enqueues_skill_proposal() -> None:
     _login(client)
     resp = client.post("/ui/mine", data={"org_id": "o1"})
     assert resp.status_code == 303
+    run_pending_jobs(store, app_state(client).config)  # the worker process
     assert len(store.list_queue("o1")) >= 1  # a proposal was queued for approval
 
 

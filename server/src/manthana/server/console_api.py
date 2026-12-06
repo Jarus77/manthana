@@ -32,7 +32,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import BackgroundTasks, Cookie, FastAPI, HTTPException, Query
+from fastapi import Cookie, FastAPI, HTTPException, Query
 from manthana.schemas import encode_invite
 from pydantic import BaseModel
 
@@ -41,9 +41,10 @@ from .auth import issue_engineer_token
 from .config import ServerConfig
 from .digest import build_weekly_digest
 from .founder import run_query, team_topics
+from .jobs import FoundationInactive
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
-from .mining import MineRun, MineRunRegistry, check_quota, run_mining
+from .mining import latest_mining, start_mining
 from .signup import INVITE_DAYS, INVITE_USES, default_team_id
 from .store import ServerStore
 from .ui import ConsoleSession, promote_console_member, scope_org, session_for
@@ -421,20 +422,14 @@ def mount_console_write_api(
     store: ServerStore,
     provider: LLMProvider,
     provider_for: Callable[[str], LLMProvider] | None = None,
-    mine_runs: MineRunRegistry | None = None,
 ) -> None:
     """Mount the console's writes and the three paths that spend money.
 
     Separate from the reads because the cost boundary is real: everything in
     ``mount_console_api`` is free, and everything here either changes state or
     calls a model. Keeping them apart is what let the read half ship first.
-
-    ``mine_runs`` is shared with ``mount_ui`` rather than created here: while both
-    consoles are reachable, two registries would mean a run started in one is
-    invisible to the other, and the don't-stack-runs guard would not span them.
     """
 
-    mine_runs = mine_runs if mine_runs is not None else MineRunRegistry()
 
     def _session(cookie: str) -> ConsoleSession:
         sess = session_for(config, cookie, store)
@@ -556,48 +551,36 @@ def mount_console_write_api(
     @app.post(f"{API}/mine")
     def mine(
         body: OrgBody,
-        background: BackgroundTasks,
         manthana_admin: Annotated[str, Cookie()] = "",
     ) -> dict[str, Any]:
-        """Start a skill-mining run. Returns immediately; the run reports itself on
-        ``mine-status``. Mining a real corpus took long enough that the gateway
-        returned 504 before the founder saw anything."""
+        """Queue a skill-mining run for the worker. Returns immediately; the run
+        reports itself on ``mine-status``."""
         sess = _session(manthana_admin)
         sess.require_write()
         org_id = _org(sess, body.org_id)
-        # Pre-check the budget so an exhausted org gets its 429 on THIS click,
-        # rather than a silent no-op in the background.
         try:
-            check_quota(store, config, org_id)
+            requester = sess.user_id or sess.actor or sess.role
+            _job_id, started = start_mining(store, config, org_id, requester=requester)
         except QuotaExceededError as exc:
+            # An exhausted org gets its 429 on THIS click, not a silent no-op later.
             raise _quota(exc) from exc
-        if mine_runs.is_running(org_id):
-            # Don't stack runs: a second click doubles the model spend for the same
-            # corpus. Report the run already in flight instead.
-            return {"org_id": org_id, "started": False, "already_running": True}
-        mine_runs.start(
-            org_id,
-            MineRun(
-                org_id=org_id,
-                window_days=config.mine_window_days,
-                max_items=config.mine_max_items,
-            ),
-        )
-        background.add_task(
-            run_mining, store, config, org_id,
-            provider=_provider(org_id), registry=mine_runs,
-        )
-        return {"org_id": org_id, "started": True, "already_running": False}
+        except FoundationInactive as exc:
+            raise HTTPException(
+                status_code=409, detail="Mining is available once the server upgrade finishes."
+            ) from exc
+        # A second click while a run is in flight reports that run instead of
+        # doubling the model spend for the same corpus.
+        return {"org_id": org_id, "started": started, "already_running": not started}
 
     @app.get(f"{API}/mine-status")
     def mine_status(
         org_id: str = Query(default=""), manthana_admin: Annotated[str, Cookie()] = ""
     ) -> dict[str, Any]:
-        """How the last run went. State is in-process and deliberately not
-        persisted, so "no run yet" after a restart is normal rather than an error."""
+        """How the last run went. Runs are durable jobs, so this survives restarts
+        and is the same on every replica."""
         sess = _session(manthana_admin)
         scoped = _org(sess, org_id)
-        run = mine_runs.get(scoped)
+        run = latest_mining(store, config, scoped)
         pending = len(store.list_queue(scoped))
         if run is None:
             return {"org_id": scoped, "run": None, "pending_proposals": pending}

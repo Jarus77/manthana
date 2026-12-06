@@ -15,6 +15,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+from conftest import app_state, background_worker
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -68,9 +69,11 @@ def _push(client: TestClient, actor: str, cid: str) -> None:
 
 
 def _mine(client: TestClient) -> dict[str, Any]:
-    resp = client.post(
-        "/v1/admin/mine-skills", json={"org_id": "acme"}, headers={"X-Admin-Token": "adm"}
-    )
+    store = app_state(client).store
+    with background_worker(store, app_state(client).config):
+        resp = client.post(
+            "/v1/admin/mine-skills", json={"org_id": "acme"}, headers={"X-Admin-Token": "adm"}
+        )
     assert resp.status_code == 200, resp.text
     return resp.json()
 
