@@ -14,11 +14,20 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.util import asbool
 
 MEMORY_URLS = {"sqlite://", "sqlite:///:memory:"}
+_PSYCOPG = "postgresql+psycopg"
+
+
+def normalize_postgres_url(db_url: str) -> URL:
+    """A PostgreSQL URL on psycopg 3, the only Postgres driver Manthana ships with."""
+    url = make_url(db_url)
+    if url.drivername in ("postgresql", "postgres", _PSYCOPG):
+        return url.set(drivername=_PSYCOPG)
+    raise ValueError("Use a postgresql:// URL; Manthana connects through psycopg 3")
 
 
 def _sqlite_fk(dbapi_conn: Any, _record: Any) -> None:
@@ -59,6 +68,8 @@ def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
         engine = create_engine(url, hide_parameters=True, connect_args={"check_same_thread": False})
         if existing_only and not native_uri:
             event.listen(engine, "do_connect", _existing_sqlite_file)
+    elif db_url.startswith(("postgresql://", "postgres://")):
+        engine = create_engine(normalize_postgres_url(db_url), hide_parameters=True)
     else:
         engine = create_engine(db_url, hide_parameters=True)
     if db_url.startswith("sqlite"):
@@ -66,4 +77,4 @@ def create_db_engine(db_url: str, *, existing_only: bool = False) -> Engine:
     return engine
 
 
-__all__ = ["MEMORY_URLS", "create_db_engine"]
+__all__ = ["MEMORY_URLS", "create_db_engine", "normalize_postgres_url"]

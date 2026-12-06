@@ -30,6 +30,7 @@ from .config import (
     persisted_secrets,
 )
 from .db import MEMORY_URLS, create_db_engine
+from .db_transfer import TransferError, copy_sqlite_to_postgres
 from .directory import activate_foundation as activate_store
 from .directory import foundation_phase
 from .identity import IdentityKey, InvalidLegacyIdentities, provision_named_seat
@@ -145,6 +146,31 @@ def foundation_status(data: str = "") -> None:
 def activate_foundation(data: str = "") -> None:
     """Reconcile and activate the foundation after legacy writers have drained."""
     _foundation_command(data, activate=True)
+
+
+@app.command()
+def migrate_db(
+    source: Annotated[str, typer.Option("--from", help="the stopped server's sqlite:/// URL")],
+    to_env: Annotated[str, typer.Option(
+        "--to-env", help="name of the environment variable holding the Postgres URL")] = "",
+    to: Annotated[str, typer.Option(
+        "--to", help="a Postgres URL without a password, e.g. a local socket")] = "",
+) -> None:
+    """Copy a stopped SQLite installation into an empty PostgreSQL database."""
+    if bool(to_env) == bool(to):
+        raise typer.BadParameter("Pass exactly one of --to-env or --to")
+    if to and make_url(to).password:
+        raise typer.BadParameter("Keep passwords off the command line; use --to-env")
+    destination = os.environ.get(to_env, "") if to_env else to
+    if not destination:
+        raise typer.BadParameter(f"Set {to_env} to the destination URL")
+    try:
+        copied = copy_sqlite_to_postgres(source, destination)
+    except TransferError as exc:
+        typer.echo(f"Transfer stopped: {exc}. The destination was left unchanged.", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"Copied {sum(copied.values())} rows across {len(copied)} tables and verified "
+               "every one. Point the API and worker at the new database.")
 
 
 def _open_server_store(config: ServerConfig) -> ServerStore:

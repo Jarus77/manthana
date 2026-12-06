@@ -55,6 +55,43 @@ manthana sync
 That clears the watermarks and re-uploads. It deletes nothing locally, and it
 does not widen the sync gate — personal and unreleased work stays on the laptop.
 
+## Moving from SQLite to Postgres
+
+A quickstart install keeps everything in one SQLite file. When you outgrow it,
+`migrate-db` copies that file into an empty Postgres database and checks every
+row before it commits. If anything goes wrong, Postgres is left empty and the
+SQLite file is never touched, so you can fix the problem and run it again.
+
+1. **Install the Postgres driver** where you run the command:
+   `uv tool install 'manthana-server[postgres]'`.
+2. **Stop everything that writes**: the API, the worker, and any scripts. The
+   command refuses to start while a worker holds the SQLite worker lock or a job
+   lease, but it can't see a running API, so stop that yourself.
+3. **Create an empty database** (or an empty schema on the role's
+   `search_path`). The command refuses to start if anything is already in it.
+4. **Run the copy.** Put the URL in an environment variable so the password
+   stays out of your shell history:
+
+   ```bash
+   export MANTHANA_DEST_DB_URL='postgresql://manthana:...@db.internal/manthana'
+   manthana-server migrate-db \
+     --from sqlite:////data/manthana-server.db --to-env MANTHANA_DEST_DB_URL
+   ```
+
+   For a local socket with no password, `--to postgresql:///manthana` works too.
+   An older, unversioned file is upgraded and activated in a private copy on the
+   way, so you don't need to migrate the source first.
+5. **Start the API and worker on Postgres** with `MANTHANA_SERVER_DB_URL` set to
+   the same URL. Keep the **same `jwt_secret`**, or every token and login you
+   issued stops working. Keep the **same raw store** (`MANTHANA_SERVER_RAW_DIR`
+   or your bucket): transcripts live there, not in the database.
+6. **Check it works**: sign in, open a wiki page's history, and let one laptop
+   run `manthana sync`.
+
+**Going back.** Until the Postgres install takes its first write, you can still
+switch back to SQLite by pointing the API at the old file. After that, the two
+have diverged and nothing copies new writes back to SQLite.
+
 ## Upgrading
 
 Agent and server versions move in **lockstep**; all packages ship at the same
