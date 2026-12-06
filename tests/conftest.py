@@ -129,3 +129,48 @@ def legacy_db(db_engine: Engine) -> Engine:
             {**digest, "data": digest},
         )
     return db_engine
+
+
+def run_pending_jobs(store, config=None) -> int:
+    """Stand-in for the worker process: run every queued job now, in this thread."""
+    from manthana.server import ServerConfig
+    from manthana.server import worker as worker_mod
+    from manthana.server.jobs import open_queue
+    from manthana.server.storage import make_object_store
+
+    config = config or ServerConfig(jwt_secret="x" * 40, admin_token="adm")
+    queue = open_queue(store.engine)
+    ran = 0
+    while (lease := queue.claim("test-worker")) is not None:
+        worker_mod._handle(queue, lease, store, config, make_object_store(config),
+                           lambda: False)
+        ran += 1
+    return ran
+
+
+@contextmanager
+def background_worker(store, config=None, *, seconds: float = 10.0):
+    """Run queued jobs on a thread while a test makes a request that waits for them."""
+    import threading
+    import time
+
+    stop = threading.Event()
+
+    def loop() -> None:
+        deadline = time.monotonic() + seconds
+        while not stop.is_set() and time.monotonic() < deadline:
+            if not run_pending_jobs(store, config):
+                time.sleep(0.05)
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=seconds)
+
+
+def app_state(client):
+    """The app's settings and store, so a test worker uses exactly what the API does."""
+    return getattr(client.app, "state")  # noqa: B009 - TestClient types .app loosely

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,10 +24,11 @@ from .auth import AuthError, issue_team_token, issue_user_session
 from .config import (
     HOSTED_MONTHLY_CAP_USD,
     OPENAI_COMPATIBLE,
+    ProcessRoleError,
     ServerConfig,
     persisted_secrets,
 )
-from .db import create_db_engine
+from .db import MEMORY_URLS, create_db_engine
 from .directory import activate_foundation as activate_store
 from .directory import foundation_phase
 from .identity import IdentityKey, InvalidLegacyIdentities, provision_named_seat
@@ -45,26 +45,46 @@ KAnonOption = Annotated[
 ]
 
 
+def _has_env_secrets() -> bool:
+    return bool(os.environ.get("MANTHANA_SERVER_JWT_SECRET")
+                and os.environ.get("MANTHANA_SERVER_ADMIN_TOKEN"))
+
+
 def _configured_db_url(data_dir: Path) -> str:
-    env = os.environ.get
-    if url := env("MANTHANA_SERVER_DB_URL"):
+    if url := os.environ.get("MANTHANA_SERVER_DB_URL"):
         return url
-    if env("MANTHANA_SERVER_JWT_SECRET") and env("MANTHANA_SERVER_ADMIN_TOKEN"):
+    if _has_env_secrets():
         return ServerConfig.db_url
     return f"sqlite:///{data_dir / 'manthana-server.db'}"
 
 
-def _resolve_config(data: str = "") -> ServerConfig:
+def _resolve_config(data: str = "", *, existing_secrets_only: bool = False) -> ServerConfig:
     """Config for the admin CLI. Prod (env secrets set) → ``from_env``. Otherwise the
     zero-infra quickstart path: persisted secrets + a data-dir SQLite DB, so `quickstart`,
     `enroll`, and `invites` all share one server + DB with no env wiring."""
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
-    env = os.environ.get
-    if env("MANTHANA_SERVER_JWT_SECRET") and env("MANTHANA_SERVER_ADMIN_TOKEN"):
+    if _has_env_secrets():
         return ServerConfig.from_env()
-    jwt, admin = persisted_secrets(data_dir)
+    if existing_secrets_only and (os.getenv("MANTHANA_SERVER_JWT_SECRET")
+                                  or os.getenv("MANTHANA_SERVER_ADMIN_TOKEN")):
+        raise typer.BadParameter("Set both server secrets or use the server's data directory")
+    try:
+        jwt, admin = persisted_secrets(data_dir, existing_only=existing_secrets_only)
+    except (OSError, ValueError, TypeError):
+        if existing_secrets_only:
+            raise typer.BadParameter("Existing server secrets required in --data") from None
+        raise
     db_url = _configured_db_url(data_dir)
-    return ServerConfig(jwt_secret=jwt, admin_token=admin, db_url=db_url, object_store="memory")
+    settings = dict(os.environ)
+    settings.update(
+        MANTHANA_SERVER_JWT_SECRET=jwt,
+        MANTHANA_SERVER_ADMIN_TOKEN=admin,
+        MANTHANA_SERVER_DB_URL=db_url,
+    )
+    if db_url.startswith("sqlite") and db_url not in MEMORY_URLS:
+        settings.setdefault("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
+    settings.setdefault("MANTHANA_SERVER_RAW_DIR", str(data_dir.resolve() / "raw"))
+    return ServerConfig.from_env(settings)
 
 
 def _migrate_database(config: ServerConfig) -> str:
@@ -140,22 +160,7 @@ def _open_server_store(config: ServerConfig) -> ServerStore:
 
 @contextmanager
 def _operator_database(data: str) -> Iterator[tuple[ServerConfig, Session]]:
-    directory = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
-    configured = (os.environ.get("MANTHANA_SERVER_JWT_SECRET"),
-                  os.environ.get("MANTHANA_SERVER_ADMIN_TOKEN"))
-    if all(configured):
-        config = ServerConfig.from_env()
-    elif any(configured):
-        raise typer.BadParameter("Set both server secrets or use the server's data directory")
-    else:
-        try:
-            with (directory / "server-secrets.toml").open("rb") as f:
-                secrets_config = tomllib.load(f)["secrets"]
-            config = ServerConfig(jwt_secret=secrets_config["jwt_secret"],
-                                  admin_token=secrets_config["admin_token"],
-                                  db_url=_configured_db_url(directory), object_store="memory")
-        except (OSError, KeyError, ValueError, TypeError):
-            raise typer.BadParameter("Existing server secrets required in --data") from None
+    config = _resolve_config(data, existing_secrets_only=True)
     store = _open_server_store(config)
     try:
         with store.transaction() as db:
@@ -234,6 +239,10 @@ def _run_server(
         raise typer.Exit(code=1)
 
     config = _resolve_config(data)
+    try:
+        config.require_process_role("api")
+    except ProcessRoleError as exc:
+        raise typer.BadParameter(str(exc)) from None
     if k_anon is not None and k_anon >= 1:
         config = replace(config, k_anon_floor=k_anon)
     data_dir = Path(data).expanduser() if data else _DEFAULT_DATA_DIR
@@ -264,13 +273,16 @@ def _run_server(
     if tailscale:
         subprocess.run(["tailscale", "serve", "--bg", f"http://127.0.0.1:{port}"], check=False)
     loopback = host in {"127.0.0.1", "localhost", "::1"}
-    typer.echo(f"Manthana server (SQLite + in-memory unless env-set) → binding {host}:{port}")
+    typer.echo(f"Manthana server (raw storage: {config.object_store}) → binding {host}:{port}")
     if not loopback and not url.startswith("https"):
         typer.echo("  ⚠ WARNING: binding to a NON-loopback address without HTTPS in front.")
         typer.echo("    Team tokens are bearer credentials — they would travel in PLAINTEXT.")
         typer.echo("    Put TLS ahead of it (Caddy or --tailscale) — see docs/deploy.md.")
     typer.echo(f"  data dir:    {data_dir}")
-    typer.echo(f"  admin token: {config.admin_token}")
+    if _has_env_secrets():
+        typer.echo("  admin token: configured via MANTHANA_SERVER_ADMIN_TOKEN")
+    else:
+        typer.echo(f"  admin token: see {data_dir / 'server-secrets.toml'}")
     typer.echo(f"  console:     {url}/ui   (sign in with the admin token)")
     if config.k_anon_floor < 4:
         typer.echo(
@@ -297,6 +309,22 @@ def serve(
         host=host, port=port, public_url=public_url,
         k_anon=k_anon, data=data, tailscale=tailscale,
     )
+
+
+@app.command()
+def worker(data: str = "", once: bool = typer.Option(False, "--once")) -> None:
+    """Schedule and dispatch durable jobs. With --once, handle at most one job."""
+    from .worker import run_worker
+
+    config = _resolve_config(data, existing_secrets_only=True)
+    try:
+        status = run_worker(config, once=once)
+    except ProcessRoleError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    except Exception:
+        typer.echo("Worker failed. Check the database, storage and worker ownership.", err=True)
+        raise typer.Exit(code=1) from None
+    raise typer.Exit(code=status)
 
 
 @app.command()
@@ -393,7 +421,12 @@ def quickstart(
         False, "--tailscale", help="expose over Tailscale (automatic HTTPS)"
     ),
 ) -> None:
-    """Run a local pilot, migrating its SQLite database on first creation."""
+    """Run a local pilot, migrating its SQLite database on first creation.
+
+    Pilots with generated credentials store new raw uploads under DATA/raw by default.
+    After a restart, uploads held only in memory by older versions are unrecoverable.
+    Their database references are retained.
+    """
     _run_server(
         host=host, port=port, public_url=public_url, k_anon=k_anon, data=data, tailscale=tailscale,
         initialize_pilot=True,
@@ -885,7 +918,7 @@ def doctor(data: str = "") -> None:
     """Health check for the org server — exits non-zero if a critical check fails."""
     import os as _os
 
-    from .storage import make_object_store
+    from .storage import FileObjectStore, make_object_store
 
     failed = False
 
@@ -907,11 +940,14 @@ def doctor(data: str = "") -> None:
     store = _open_server_store(config)
     check(store.ping(), "database reachable")
     try:
-        make_object_store(config)
+        objects = make_object_store(config)
         os_ok = True
-    except Exception:  # noqa: BLE001 - object-store init failure is a (non-fatal) health signal
+        if isinstance(objects, FileObjectStore):
+            probe = objects.put(f"doctor/{secrets.token_hex(32)}", b"doctor")
+            os_ok = objects.delete(probe)
+    except Exception:  # noqa: BLE001 - report initialization failure without exposing credentials
         os_ok = False
-    check(os_ok, "object store", config.object_store, critical=False)
+    check(os_ok, "object store", config.object_store)
     if config.llm_provider == "anthropic":
         check(
             bool(_os.environ.get("ANTHROPIC_API_KEY")),
@@ -980,9 +1016,8 @@ def doctor(data: str = "") -> None:
     # Hosted-deploy sanity: a Postgres DB with the in-memory object store loses
     # every raw transcript on restart — almost certainly a misconfiguration.
     if config.db_url.startswith("postgres"):
-        check(config.object_store == "s3", "object store persistent",
-              f"db is Postgres but object store is '{config.object_store}' — "
-              "raw transcripts would vanish on restart (set MANTHANA_SERVER_OBJECT_STORE=s3)",
+        check(config.object_store in ("filesystem", "s3"), "object store persistent",
+              f"backend: {config.object_store}",
               critical=False)
         check(config.cookie_secure, "secure cookies",
               "set MANTHANA_SERVER_COOKIE_SECURE=1 behind TLS", critical=False)

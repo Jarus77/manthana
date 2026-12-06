@@ -29,7 +29,7 @@ import jwt
 from manthana.schemas import BaseCompaction, CompactionAdapter, KnowledgeNote, NoteStatus
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, col, select
@@ -38,6 +38,8 @@ from .db import MEMORY_URLS, create_db_engine
 from .directory import foundation_phase
 from .identity import GOOGLE_ISSUER, ROLES, find_user, google_key, register_google
 from .migrations.runner import migrate, require_head, target_schema
+from .raw_lock import raw_scope
+from .storage import ObjectStore
 from .tables import (
     SERVER_TABLES,
     ActionQueueRow,
@@ -48,6 +50,8 @@ from .tables import (
     FounderQueryAuditRow,
     IdentityRow,
     InviteRow,
+    JobReceiptRow,
+    JobRow,
     KnowledgeEdgeRow,
     KnowledgeNoteRow,
     KnowledgeNoteVectorRow,
@@ -64,6 +68,7 @@ from .tables import (
     ProjectTeamRow,
     PurgeAuditRow,
     RawTranscriptRow,
+    RawUploadIntentRow,
     ReleasedCompactionRow,
     ReleasedCompactionVectorRow,
     RevokedTokenRow,
@@ -223,9 +228,9 @@ class ServerStore:
         return self._engine
 
     @contextmanager
-    def transaction(self) -> Iterator[DBSession]:
+    def transaction(self, bind: Connection | Engine | None = None) -> Iterator[DBSession]:
         """Commit the unit of work once, or roll it back on error."""
-        with DBSession(self.engine) as session, session.begin():
+        with DBSession(bind if bind is not None else self.engine) as session, session.begin():
             if self.engine.dialect.name == "sqlite":
                 conn = session.connection()
                 driver = conn.connection.driver_connection
@@ -236,6 +241,15 @@ class ServerStore:
             if self._audit_write is not None:
                 self._audit_write(session)
             yield session
+
+    @contextmanager
+    def _read(self, db: DBSession | None) -> Iterator[DBSession]:
+        """Read in the caller's transaction when given one, else in a short session."""
+        if db is None:
+            with self._read_session() as session:
+                yield session
+        else:
+            yield db
 
     @contextmanager
     def _write(self, db: DBSession | None) -> Iterator[DBSession]:
@@ -418,6 +432,19 @@ class ServerStore:
         ]
 
     @staticmethod
+    def _tenant_target(db: DBSession, table: type[SQLModel], org_id: str):
+        mapped_table = table.__table__  # type: ignore[attr-defined]
+        if table is JobReceiptRow:
+            conn = db.connection()
+            columns = inspect(conn).get_columns("job_receipts", schema=target_schema(conn))
+            if not any(c["name"] == "org_id" for c in columns):
+                # At 0006_jobs every receipt belonged to its parent job's org.
+                jobs = select(JobRow.id).where(JobRow.org_id == org_id)
+                # Core DELETE avoids ORM synchronization against the newer composite key.
+                return mapped_table, mapped_table.c.job_id.in_(jobs)
+        return table, mapped_table.c.org_id == org_id
+
+    @staticmethod
     def _final_accounts(
         db: DBSession, org_id: str, *, legacy: bool, delete: bool = False
     ) -> dict[str, int]:
@@ -478,27 +505,55 @@ class ServerStore:
             for table in self.org_scoped_tables(db=db):
                 if table is DirectoryJournalRow:
                     continue
-                # Reach for the mapped Column rather than the model attribute: the
-                # table is only known at runtime, so `table.org_id` is an untyped
-                # attribute lookup, while `__table__.c.org_id` is the real column.
+                target, belongs_to_org = self._tenant_target(db, table, org_id)
                 n = db.execute(
-                    select(func.count())
-                    .select_from(table)
-                    .where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
+                    select(func.count()).select_from(target).where(belongs_to_org)
                 ).scalar_one()
                 if n:
                     name = str(table.__tablename__)
                     counts[name] = counts.get(name, 0) + int(n)
         return counts
 
-    def raw_object_keys(self, org_id: str) -> list[str]:
-        """Every object-store key belonging to an org, so the caller can delete the
-        blobs BEFORE the rows that point at them (see ``purge.delete_org``)."""
-        with DBSession(self._engine) as db:
-            rows = db.exec(
-                select(RawTranscriptRow).where(RawTranscriptRow.org_id == org_id)
-            )
-            return [r.object_key for r in rows if r.object_key]
+    @staticmethod
+    def _lock_org_for_delete(db: DBSession, org_id: str) -> bool:
+        legacy = foundation_phase(db) == "legacy"
+        if legacy and db.connection().dialect.name == "postgresql":
+            # Stabilize v0.7.9 login moves before locking the org.
+            db.execute(text("SET LOCAL lock_timeout = '5s'"))
+            db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
+        db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
+        return legacy
+
+    def raw_scope(self, org_id: str):
+        """Exclude competing raw writers across the snapshot, blob sweep and final commit."""
+        return raw_scope(self.engine, org_id)
+
+    @staticmethod
+    def _raw_tables(db: DBSession):
+        # Upgrade rehearsals run purges on earlier revisions with only published keys.
+        conn = db.connection()
+        if inspect(conn).has_table("raw_upload_intent", schema=target_schema(conn)):
+            return (RawTranscriptRow, RawUploadIntentRow)
+        return (RawTranscriptRow,)
+
+    def raw_object_keys(
+        self, org_id: str, *, compaction_ids: list[str] | None = None, db: DBSession | None = None
+    ) -> list[str]:
+        """Keys to erase, including uploads interrupted on either side of publication."""
+        keys: set[str] = set()
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            for model in self._raw_tables(session):
+                query = select(model.object_key).where(
+                    model.org_id == org_id, model.object_key != ""
+                )
+                if compaction_ids is None:
+                    keys.update(session.exec(query))
+                    continue
+                # Stay below SQLite's bind limit for bulk purges.
+                for offset in range(0, len(compaction_ids), 500):
+                    batch = compaction_ids[offset:offset + 500]
+                    keys.update(session.exec(query.where(col(model.compaction_id).in_(batch))))
+        return sorted(keys)
 
     def delete_org(self, org_id: str, *, db: DBSession | None = None) -> dict[str, int]:
         """Delete every row belonging to an org, in ONE transaction.
@@ -525,19 +580,11 @@ class ServerStore:
 
         deleted: dict[str, int] = {}
         with self._write(db) as db:
-            legacy = foundation_phase(db) == "legacy"
-            if legacy and db.connection().dialect.name == "postgresql":
-                # Stabilize v0.7.9 login moves while testing final ownership and deleting.
-                db.execute(text("SET LOCAL lock_timeout = '5s'"))
-                db.execute(text("LOCK TABLE identity IN SHARE ROW EXCLUSIVE MODE"))
-            db.exec(select(OrgRow.id).where(OrgRow.id == org_id).with_for_update()).first()
+            legacy = self._lock_org_for_delete(db, org_id)
             deleted.update(self._final_accounts(db, org_id, legacy=legacy, delete=True))
             for table in self.org_scoped_tables(db=db):
-                n = rows_affected(
-                    db.execute(
-                        sa_delete(table).where(table.__table__.c.org_id == org_id)  # type: ignore[attr-defined]
-                    )
-                )
+                target, belongs_to_org = self._tenant_target(db, table, org_id)
+                n = rows_affected(db.execute(sa_delete(target).where(belongs_to_org)))
                 if n and table is not DirectoryJournalRow:
                     name = str(table.__tablename__)
                     deleted[name] = deleted.get(name, 0) + n
@@ -984,12 +1031,13 @@ class ServerStore:
             return CompactionAdapter.validate_python(row.data)
 
     def get_owned_compaction(
-        self, compaction_id: str, org_id: str, team_id: str
+        self, compaction_id: str, org_id: str, team_id: str, *, db: DBSession | None = None
     ) -> BaseCompaction | None:
         """Fetch a released compaction only if it belongs to this org AND team."""
-        with DBSession(self._engine) as db:
-            row = db.get(ReleasedCompactionRow, _pk(org_id, compaction_id))
-            if row is None or not row.released or row.team_id != team_id:
+        with nullcontext(db) if db is not None else DBSession(self.engine) as session:
+            row = session.get(ReleasedCompactionRow, _pk(org_id, compaction_id),
+                              with_for_update=db is not None)
+            if row is None or row.org_id != org_id or not row.released or row.team_id != team_id:
                 return None
             return CompactionAdapter.validate_python(row.data)
 
@@ -1005,8 +1053,9 @@ class ServerStore:
         since: str | None = None,
         until: str | None = None,
         limit: int | None = None,
+        db: DBSession | None = None,
     ) -> list[BaseCompaction]:
-        with self._read_session() as db:
+        with self._read(db) as db:
             stmt = (
                 select(ReleasedCompactionRow)
                 .where(ReleasedCompactionRow.org_id == org_id)
@@ -1041,17 +1090,74 @@ class ServerStore:
             return [CompactionAdapter.validate_python(row.data) for row in db.exec(stmt)]
 
     # ── raw transcript release (org-namespaced; ownership enforced by caller) ─
+    @staticmethod
+    def _raw_pointer(db: DBSession, compaction_id: str, org_id: str) -> RawTranscriptRow | None:
+        return db.exec(select(RawTranscriptRow).where(
+            RawTranscriptRow.compaction_id == compaction_id, RawTranscriptRow.org_id == org_id
+        )).first()
+
     def get_raw_key(self, compaction_id: str, org_id: str) -> str | None:
         """Object-store key for a compaction's released raw transcript (org-scoped)."""
         with self._read_session() as db:
-            row = db.exec(
-                select(RawTranscriptRow)
-                .where(RawTranscriptRow.compaction_id == compaction_id)
-                .where(RawTranscriptRow.org_id == org_id)
-            ).first()
+            row = self._raw_pointer(db, compaction_id, org_id)
             return row.object_key if row else None
 
-    def record_raw(self, compaction_id: str, org_id: str, object_key: str) -> None:
+    def publish_raw(
+        self, compaction_id: str, org_id: str, team_id: str, key: str, data: bytes,
+        objects: ObjectStore,
+    ) -> str | None:
+        raw_id = f"raw::{org_id}::{compaction_id}"
+        intent_id = uuid.uuid4().hex
+        with self.raw_scope(org_id) as bind:
+            with self.transaction(bind) as db:
+                legacy = foundation_phase(db) == "legacy"
+                if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
+                    return None
+                if legacy:
+                    # v0.7.9 selective purge reads exactly one pointer. Reserve it
+                    # before the first put and keep using it if the team changes.
+                    pointer = self._raw_pointer(db, compaction_id, org_id)
+                    if pointer is None:
+                        db.add(RawTranscriptRow(id=raw_id, org_id=org_id,
+                                                compaction_id=compaction_id, object_key=key,
+                                                uploaded_at=_now_iso()))
+                    else:
+                        key = pointer.object_key
+                else:
+                    db.add(RawUploadIntentRow(id=intent_id, org_id=org_id,
+                                              compaction_id=compaction_id, object_key=key))
+
+            if legacy:
+                with self.transaction(bind) as db:
+                    # A v0.7.9 purge can remove the reserved pointer between commits.
+                    pointer = self._raw_pointer(db, compaction_id, org_id)
+                    if pointer is None or pointer.object_key != key:
+                        return None
+                    return self._put_owned_raw(db, compaction_id, org_id, team_id, key,
+                                               data, objects)
+
+        # A purge followed by re-ingest cannot revive this upload's reservation.
+        with self.raw_scope(org_id) as bind, self.transaction(bind) as db:
+            intent = db.get(RawUploadIntentRow, intent_id)
+            if intent is None:
+                return None
+            published = self._put_owned_raw(db, compaction_id, org_id, team_id, key, data, objects)
+            db.delete(intent)
+            return published
+
+    def _put_owned_raw(
+        self, db: DBSession, compaction_id: str, org_id: str, team_id: str, key: str,
+        data: bytes, objects: ObjectStore,
+    ) -> str | None:
+        if self.get_owned_compaction(compaction_id, org_id, team_id, db=db) is None:
+            return None
+        objects.put(key, data)
+        self.record_raw(compaction_id, org_id, key, db=db)
+        return key
+
+    def record_raw(
+        self, compaction_id: str, org_id: str, object_key: str, *, db: DBSession | None = None
+    ) -> None:
         """Record a raw transcript upload — and UN-STICK its digest.
 
         Raw arriving is the event a waiting digest was waiting FOR, and the
@@ -1061,10 +1167,17 @@ class ServerStore:
         pass. ``failed`` rows are left alone — their attempts describe real
         model failures, not missing input.
         """
-        with self.transaction() as db:
+        with self._write(db) as db:
+            previous = self._raw_pointer(db, compaction_id, org_id)
+            if previous is not None and previous.object_key != object_key:
+                # A team change can change the upload key. Keep the superseded
+                # key purge-visible when replacing its published pointer.
+                db.add(RawUploadIntentRow(id=uuid.uuid4().hex, org_id=org_id,
+                                          compaction_id=compaction_id,
+                                          object_key=previous.object_key))
             db.merge(
                 RawTranscriptRow(
-                    id=f"raw::{org_id}::{compaction_id}",
+                    id=previous.id if previous else f"raw::{org_id}::{compaction_id}",
                     compaction_id=compaction_id,
                     org_id=org_id,
                     object_key=object_key,
@@ -1130,7 +1243,14 @@ class ServerStore:
             org.id for org in self.list_orgs() if self.count_pending_for_enrichment(org.id) > 0
         )
 
-    def save_enriched(self, compaction: BaseCompaction, *, org_id: str) -> bool:
+    def save_enriched(
+        self,
+        compaction: BaseCompaction,
+        *,
+        org_id: str,
+        db: DBSession | None = None,
+        expected: BaseCompaction | None = None,
+    ) -> bool:
         """Persist an enriched digest over its existing row.
 
         Deliberately NOT ``ingest_compaction``: the row's tenancy (team_id) and
@@ -1138,9 +1258,13 @@ class ServerStore:
         must never re-home a compaction or change who owns it. Returns False when
         the row vanished (purged mid-pass), so the caller writes nothing.
         """
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ReleasedCompactionRow, _pk(org_id, compaction.id))
             if row is None or not row.released:
+                return False
+            # The digest the model read must still be the one stored: a re-ingest or
+            # purge during inference wins, and this result is dropped.
+            if expected is not None and CompactionAdapter.validate_python(row.data) != expected:
                 return False
             # Refresh only the index columns that enrichment can legitimately move
             # (outcome), plus the authoritative payload. actor/project/team/started_at
@@ -1157,6 +1281,7 @@ class ServerStore:
     def record_enrichment_attempt(
         self, org_id: str, compaction_id: str, *, state: str, detail: str = "",
         count_attempt: bool = True,
+        db: DBSession | None = None,
     ) -> int:
         """Record why a digest could not be enriched. Returns the attempt count.
 
@@ -1169,7 +1294,7 @@ class ServerStore:
         age-out clock on first sight.
         """
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = EnrichmentStateRow(
@@ -1232,11 +1357,13 @@ class ServerStore:
                 reset.append(row.compaction_id)
         return reset
 
-    def mark_enrichment_abandoned(self, org_id: str, compaction_id: str, *, detail: str) -> None:
+    def mark_enrichment_abandoned(
+        self, org_id: str, compaction_id: str, *, detail: str, db: DBSession | None = None
+    ) -> None:
         """Terminal state: never picked up again. Set when attempts or age are
         exhausted (raw never arrived / permanently failed)."""
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = EnrichmentStateRow(
@@ -1252,10 +1379,12 @@ class ServerStore:
             row.updated_at = now
             db.add(row)
 
-    def clear_enrichment_state(self, org_id: str, compaction_id: str) -> None:
+    def clear_enrichment_state(
+        self, org_id: str, compaction_id: str, *, db: DBSession | None = None
+    ) -> None:
         """Drop the bookkeeping row once the digest enriched successfully — the
         digest's own ``source`` is the record from then on."""
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(EnrichmentStateRow, _pk(org_id, compaction_id))
             if row is not None:
                 db.delete(row)
@@ -1393,7 +1522,7 @@ class ServerStore:
         ``query_compactions``: it is what makes all-time cursor pagination work
         on the wiki's browse-by-kind pages, where ``since``-windowing would hide
         everything older than the feed window."""
-        with nullcontext(db) if db is not None else self._read_session() as db:
+        with self._read(db) as db:
             stmt = select(KnowledgeNoteRow).where(KnowledgeNoteRow.org_id == org_id)
             if kind is not None:
                 stmt = stmt.where(KnowledgeNoteRow.kind == kind)
@@ -1474,6 +1603,15 @@ class ServerStore:
             db.delete(row)
             return True
 
+    def lock_overview_project(self, db: DBSession, org_id: str, project: str) -> None:
+        """Serialize overview publication for one project, even before it has any
+        state row. SQLite writers are already serialized by BEGIN IMMEDIATE."""
+        if self.engine.dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"overview:{_pk(org_id, project)}"},
+            )
+
     def mark_overview_done(
         self,
         org_id: str,
@@ -1499,10 +1637,12 @@ class ServerStore:
                 )
             )
 
-    def record_overview_failure(self, org_id: str, project: str, *, detail: str) -> int:
+    def record_overview_failure(
+        self, org_id: str, project: str, *, detail: str, db: DBSession | None = None
+    ) -> int:
         """Bump the attempt counter. Returns the new count so the caller can
         decide to abandon — bounded retries, same posture as enrichment."""
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             attempts = (row.attempts if row else 0) + 1
             db.merge(
@@ -1520,8 +1660,10 @@ class ServerStore:
             )
             return attempts
 
-    def mark_overview_abandoned(self, org_id: str, project: str, *, detail: str) -> None:
-        with self.transaction() as db:
+    def mark_overview_abandoned(
+        self, org_id: str, project: str, *, detail: str, db: DBSession | None = None
+    ) -> None:
+        with self._write(db) as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             db.merge(
                 ProjectOverviewStateRow(
@@ -1701,6 +1843,26 @@ class ServerStore:
             if self.list_unconsolidated(org.id, limit=1)
         )
 
+    def consolidation_inputs_current(
+        self, db: DBSession, org_id: str, compaction: BaseCompaction, notes: list[KnowledgeNote]
+    ) -> bool:
+        """True when what the model read still matches what is stored: the digest is
+        unchanged, not yet consolidated, and every candidate note is unedited. Read
+        inside the publishing transaction, so a human edit or purge always wins."""
+        row = db.get(ReleasedCompactionRow, _pk(org_id, compaction.id))
+        if row is None or not row.released:
+            return False
+        if CompactionAdapter.validate_python(row.data) != compaction:
+            return False
+        marker = db.get(ConsolidationStateRow, _pk(org_id, compaction.id))
+        if marker is not None and marker.state in ("done", "abandoned"):
+            return False
+        for note in notes:
+            current = db.get(KnowledgeNoteRow, _pk(org_id, note.id))
+            if current is None or KnowledgeNote.model_validate(current.data) != note:
+                return False
+        return True
+
     def mark_consolidated(
         self, org_id: str, compaction_id: str, *, db: DBSession | None = None
     ) -> None:
@@ -1717,12 +1879,12 @@ class ServerStore:
             )
 
     def record_consolidation_failure(
-        self, org_id: str, compaction_id: str, *, detail: str = ""
+        self, org_id: str, compaction_id: str, *, detail: str = "", db: DBSession | None = None
     ) -> int:
         """Bump the attempt counter for a compaction that could NOT be
         consolidated. Returns the new count so the caller can abandon it."""
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ConsolidationStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = ConsolidationStateRow(
@@ -1740,11 +1902,11 @@ class ServerStore:
             return row.attempts
 
     def mark_consolidation_abandoned(
-        self, org_id: str, compaction_id: str, *, detail: str
+        self, org_id: str, compaction_id: str, *, detail: str, db: DBSession | None = None
     ) -> None:
         """Terminal: never picked up again (attempts exhausted)."""
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ConsolidationStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = ConsolidationStateRow(
@@ -1791,6 +1953,7 @@ class ServerStore:
         with self._write(db) as db:
             # Exclude wiki publishers until all successor evidence has been stripped.
             db.get(OrgRow, org_id, with_for_update={"key_share": True})
+            raw_tables = self._raw_tables(db)
             for compaction_id in ids:
                 pk = _pk(org_id, compaction_id)
                 row = db.get(ReleasedCompactionRow, pk)
@@ -1801,13 +1964,10 @@ class ServerStore:
                 if vec is not None:
                     db.delete(vec)
                     vectors += 1
-                raw = db.exec(
-                    select(RawTranscriptRow)
-                    .where(RawTranscriptRow.compaction_id == compaction_id)
-                    .where(RawTranscriptRow.org_id == org_id)
-                ).first()
-                if raw is not None:
-                    db.delete(raw)
+                for model in raw_tables:
+                    db.execute(sa_delete(model).where(
+                        col(model.compaction_id) == compaction_id, col(model.org_id) == org_id
+                    ))
                 # Enrichment bookkeeping is derived too — drop it so a purged id
                 # can't resurface as a permanently "waiting" ghost.
                 state = db.get(EnrichmentStateRow, pk)
@@ -1917,10 +2077,11 @@ class ServerStore:
         org_id: str,
         payload: dict[str, Any],
         team_id: str | None = None,
+        db: DBSession | None = None,
     ) -> str:
         """Enqueue a pending org action (e.g. an auto-drafted skill) for approval."""
         queue_id = f"queue-{uuid.uuid4().hex[:12]}"
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 ActionQueueRow(
                     id=queue_id,

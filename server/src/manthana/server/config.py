@@ -10,9 +10,14 @@ from __future__ import annotations
 
 import os
 import secrets
+import tempfile
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+
+from .db import MEMORY_URLS
 
 K_ANON_FLOOR_DEFAULT = 4
 
@@ -45,13 +50,17 @@ _DEV_JWT_SECRET = "dev-insecure-jwt-secret-change-me-in-production"  # noqa: S10
 _DEV_ADMIN_TOKEN = "dev-admin-token"  # noqa: S105 - placeholder
 
 
+class ProcessRoleError(ValueError):
+    """A long-running command conflicts with its deployment role."""
+
+
 @dataclass
 class ServerConfig:
     db_url: str = "sqlite:///./manthana-server.db"
     jwt_secret: str = _DEV_JWT_SECRET
     admin_token: str = _DEV_ADMIN_TOKEN
     k_anon_floor: int = K_ANON_FLOOR_DEFAULT
-    object_store: str = "memory"  # "memory" | "s3"
+    object_store: str = "memory"  # "memory" | "filesystem" | "s3"
     s3_bucket: str | None = None
     s3_endpoint_url: str | None = None  # set for MinIO / non-AWS S3
     s3_access_key: str | None = None
@@ -219,7 +228,29 @@ class ServerConfig:
     mine_window_days: int = 90  # only compactions started within this window
     mine_max_items: int = 1000  # newest-first cap on what one run clusters
 
+    raw_dir: str = ""  # shared filesystem directory for raw transcripts
+
+    process_role: str | None = None  # Unset selects the role of the startup command.
+
+    def require_process_role(self, expected: Literal["api", "worker"]) -> None:
+        if self.process_role is not None and self.process_role != expected:
+            raise ProcessRoleError(f"This command requires MANTHANA_SERVER_PROCESS_ROLE={expected}")
+
     def __post_init__(self) -> None:
+        if self.object_store not in ("filesystem", "s3", "memory"):
+            raise ValueError("MANTHANA_SERVER_OBJECT_STORE must be filesystem, s3, or memory")
+        if (self.object_store == "filesystem" and self.raw_dir
+                and not Path(self.raw_dir).is_absolute()):
+            raise ValueError("MANTHANA_SERVER_RAW_DIR must be an absolute path")
+        if (
+            self.enable_enrichment
+            and self.object_store == "memory"
+            and self.db_url not in MEMORY_URLS
+        ):
+            raise ValueError(
+                "Persistent enrichment needs shared raw storage. Set "
+                "MANTHANA_SERVER_OBJECT_STORE to filesystem or s3."
+            )
         # An empty admin token or JWT secret is an auth bypass: hmac.compare_digest
         # ("", "") is True, so an empty cookie/header would authenticate. Reject it
         # (the dev defaults above are non-empty; only an explicit "" override trips this).
@@ -349,14 +380,16 @@ class ServerConfig:
         ) if client.strip() and secret.strip())
 
     @classmethod
-    def from_env(cls) -> ServerConfig:
-        env = os.environ.get
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> ServerConfig:
+        env = (os.environ if environ is None else environ).get
         return cls(
+            process_role=env("MANTHANA_SERVER_PROCESS_ROLE"),
             db_url=env("MANTHANA_SERVER_DB_URL", cls.db_url),
             jwt_secret=env("MANTHANA_SERVER_JWT_SECRET", cls.jwt_secret),
             admin_token=env("MANTHANA_SERVER_ADMIN_TOKEN", cls.admin_token),
             k_anon_floor=int(env("MANTHANA_SERVER_K_ANON", str(cls.k_anon_floor))),
             object_store=env("MANTHANA_SERVER_OBJECT_STORE", cls.object_store),
+            raw_dir=env("MANTHANA_SERVER_RAW_DIR", cls.raw_dir),
             s3_bucket=env("MANTHANA_SERVER_S3_BUCKET", None),
             s3_endpoint_url=env("MANTHANA_SERVER_S3_ENDPOINT_URL", None),
             s3_access_key=env("MANTHANA_SERVER_S3_ACCESS_KEY", None),
@@ -487,25 +520,33 @@ class ServerConfig:
         )
 
 
-def persisted_secrets(data_dir: Path) -> tuple[str, str]:
+def persisted_secrets(data_dir: Path, *, existing_only: bool = False) -> tuple[str, str]:
     """Load ``(jwt_secret, admin_token)`` from ``<data_dir>/server-secrets.toml``, generating
     and persisting them (chmod 0600) on first run. Stable across restarts — regenerating would
     invalidate every already-issued agent token (they're signed with ``jwt_secret``). Used by
     ``manthana-server quickstart`` for a zero-config secure boot."""
     path = data_dir / "server-secrets.toml"
-    if path.exists():
-        data = tomllib.loads(path.read_text())
-        sec = data.get("secrets", {})
-        jwt, admin = sec.get("jwt_secret"), sec.get("admin_token")
-        if jwt and admin:
-            return str(jwt), str(admin)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    jwt, admin = secrets.token_hex(32), secrets.token_hex(24)
-    path.write_text(f'[secrets]\njwt_secret = "{jwt}"\nadmin_token = "{admin}"\n')
-    try:
-        path.chmod(0o600)
-    except OSError:  # best-effort on filesystems without POSIX perms
-        pass
+    if not existing_only and not path.exists():
+        data_dir.mkdir(parents=True, exist_ok=True)
+        # link() publishes the complete, private inode only if the name is free.
+        # A competing startup reads the same winner, even with a permissive umask.
+        with tempfile.NamedTemporaryFile(mode="w", dir=data_dir) as candidate:
+            candidate.write(
+                f'[secrets]\njwt_secret = "{secrets.token_hex(32)}"\n'
+                f'admin_token = "{secrets.token_hex(24)}"\n'
+            )
+            candidate.flush()
+            try:
+                os.link(candidate.name, path)
+            except FileExistsError:
+                pass
+    data = tomllib.loads(path.read_text())
+    sec = data.get("secrets", {})
+    if not isinstance(sec, dict):
+        raise ValueError("Invalid server secrets")
+    jwt, admin = sec.get("jwt_secret"), sec.get("admin_token")
+    if not (isinstance(jwt, str) and jwt and isinstance(admin, str) and admin):
+        raise ValueError("Existing server secrets required")
     return jwt, admin
 
 

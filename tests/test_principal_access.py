@@ -293,7 +293,11 @@ def test_each_operator_maintenance_write_requires_its_own_audit(head_store):
     with fail_audit_insert(store, after=1), pytest.raises(RuntimeError, match="audit unavailable"):
         client.post(url, headers=headers)
     assert store.get_enrichment_state("one", "c1") is None
+    from test_worker_api import _pump_one
+
+    pump = _pump_one(store, CONFIG)
     assert client.post(url, headers=headers).json()["waiting"] == 1
+    pump.join(timeout=10)
     assert store.get_enrichment_state("one", "c1").state == "waiting"
     with store.transaction() as db:
         assert db.execute(text("SELECT count(*) FROM project_audit WHERE kind='operator' "

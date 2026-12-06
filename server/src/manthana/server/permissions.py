@@ -45,8 +45,8 @@ class Principal:
     source: str
     grant_ref: str
     # Verified evidence retained for checking the grant in a later transaction.
-    _expires_at: int = field(default=0, repr=False)
-    _revocation_key: str = field(default="", repr=False)
+    expires_at: int = field(default=0, repr=False)
+    revocation_key: str = field(default="", repr=False)
     _incarnation: str | None = field(default=None, repr=False)
     _generation: str | None = field(default=None, repr=False)
 
@@ -116,9 +116,9 @@ def require_project(db: Session, p: Principal, org_id: str, *, action: str) -> N
     """
     active = foundation_phase(db) == "active"
     if p.kind != "operator":
-        ServerStore.lock_grant(db, p._revocation_key, shared=True)
-        if (time.time() >= p._expires_at
-                or ServerStore.is_grant_revoked(db, p._revocation_key, p.grant_ref)):
+        ServerStore.lock_grant(db, p.revocation_key, shared=True)
+        if (time.time() >= p.expires_at
+                or ServerStore.is_grant_revoked(db, p.revocation_key, p.grant_ref)):
             raise HTTPException(401, "Credential expired or revoked")
     if p.kind == "operator" or org_id != p.org_id or p.kind == "agent":
         raise HTTPException(404 if action in _NESTED else 403, "Project action unavailable")

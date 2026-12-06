@@ -143,7 +143,8 @@ curl -LsSf https://github.com/Jarus77/manthana/releases/latest/download/install.
 
 # 3. Run it. Auto-generates and persists secrets; Tailscale provides HTTPS.
 manthana-server quickstart --tailscale
-#    → prints your admin token and https://<machine>.<tailnet>.ts.net
+#    → shows https://<machine>.<tailnet>.ts.net and the path to server-secrets.toml
+#      Use the admin_token from that file to sign in.
 
 # 4. Create one shared invite for the team:
 manthana-server enroll acme platform --open \

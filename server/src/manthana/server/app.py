@@ -15,10 +15,11 @@ pyright-clean and avoids ruff B008 (no function call in a default value).
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 
-import asyncio
 import json
 import logging
 import secrets
+import time
+from collections.abc import Callable
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -47,24 +48,23 @@ from .auth import (
 from .config import ServerConfig
 from .console_api import mount_console_api, mount_console_write_api
 from .console_retired import mount_retired_console
-from .consolidate import consolidate_org, consolidate_provider_for, run_consolidation_pass
+from .consolidate import consolidate_org
 from .digest import build_weekly_digest
 from .directory import foundation_phase
 from .enrich import (
     MAX_ITEMS,
     compare_enrichment,
     enrich_org,
-    enrich_provider_for,
-    run_enrichment_pass,
     summarize,
 )
 from .founder import run_query, team_topics, thread
 from .hardening import install_hardening
+from .jobs import FoundationInactive, JobQueue, open_queue
 from .llm import LLMProvider, make_consolidate_provider, make_enrich_provider, make_provider
 from .metering import MeteredProvider, QuotaExceededError, month_key
 from .migrations.runner import SchemaMismatch, require_head
-from .mining import FAILED, QUOTA, MineRunRegistry, run_mining
-from .overview import overview_provider_for, refresh_org_overviews, run_overview_pass
+from .mining import FAILED, QUOTA, latest_mining, run_mining, start_mining
+from .overview import refresh_org_overviews
 from .permissions import FounderAccess, OperatorAction, authorize_operator
 from .purge import PurgeSelector, purge
 from .purge import delete_org as delete_org_tenant
@@ -231,6 +231,10 @@ class DeleteOrgBody(BaseModel):
 
 _log = logging.getLogger(__name__)
 
+# How long an admin "run now" request waits for the worker before answering 202.
+RUN_WAIT_SECONDS = 20.0
+RUN_POLL_SECONDS = 0.25
+
 
 def create_app(
     config: ServerConfig,
@@ -263,113 +267,39 @@ def _create_app(
         _mcp_server = build_founder_mcp(store, object_store, config)
         mcp_asgi = founder_mcp_asgi(_mcp_server, config, store)
 
-    # Server-side enrichment: a batched BACKGROUND pass, never inline on ingest
-    # (ingest must stay fast). Runs on its own cheap-model provider, metered per
-    # org so it counts against the same monthly cap as the founder pipeline.
-    enrich_provider = make_enrich_provider(config) if config.enable_enrichment else None
+    # Enrichment, consolidation and overviews run in the separate worker process
+    # (`manthana-server worker`), never as timers inside an API process: several API
+    # replicas would otherwise each run every pass. The admin "run now" endpoints
+    # below enqueue a job for that worker. Dedicated pass providers are built only
+    # when an endpoint needs one on the legacy (pre-activation) path.
+    from functools import cache
 
-    # Knowledge consolidation: same posture — a batched background pass turning
-    # enriched digests into org-wiki notes, on its own cheap-model provider.
-    consolidate_provider = (
-        make_consolidate_provider(config) if config.enable_consolidation else None
-    )
+    @cache
+    def enrich_provider_or_none() -> LLMProvider | None:
+        return make_enrich_provider(config) if config.enable_enrichment else None
 
-    # Writes one project_overview note per project. Its own provider so a
-    # description backlog cannot delay the passes that feed it.
-    overview_provider = (
-        make_consolidate_provider(config) if config.enable_project_overview else None
-    )
+    @cache
+    def consolidate_provider_or_none() -> LLMProvider | None:
+        return make_consolidate_provider(config) if config.enable_consolidation else None
+
+    @cache
+    def overview_provider_or_none() -> LLMProvider | None:
+        return make_consolidate_provider(config) if config.enable_project_overview else None
 
     lifespan: Any = None
-    if (
-        _mcp_server is not None
-        or enrich_provider is not None
-        or consolidate_provider is not None
-        or overview_provider is not None
-    ):
-        # Compose the lifespans with an AsyncExitStack so enabling one background
-        # feature can never disturb another — each is entered only when its own
-        # feature is on, and all unwind in order on shutdown.
-        from contextlib import AsyncExitStack, asynccontextmanager
+    if _mcp_server is not None:
+        from contextlib import asynccontextmanager
 
         @asynccontextmanager
         async def _lifespan(_app: FastAPI):  # noqa: ANN202 - FastAPI lifespan
-            async with AsyncExitStack() as stack:
-                if _mcp_server is not None:
-                    await stack.enter_async_context(_mcp_server.session_manager.run())
-                if enrich_provider is not None:
-                    task = asyncio.create_task(_enrichment_loop(enrich_provider))
-                    stack.callback(task.cancel)
-                if consolidate_provider is not None:
-                    ctask = asyncio.create_task(_consolidation_loop(consolidate_provider))
-                    stack.callback(ctask.cancel)
-                if overview_provider is not None:
-                    otask = asyncio.create_task(_overview_loop(overview_provider))
-                    stack.callback(otask.cancel)
+            async with _mcp_server.session_manager.run():
                 yield
 
         lifespan = _lifespan
 
-    async def _enrichment_loop(inner: LLMProvider) -> None:
-        """Periodic background pass. Runs the synchronous store/provider work in a
-        worker thread so it never blocks the event loop, and swallows per-pass
-        errors so a transient failure can't kill the loop for the process lifetime.
-        """
-        provider_for = enrich_provider_for(store, config, inner)
-        while True:
-            try:
-                await asyncio.sleep(config.enrich_interval_seconds)
-                stats = await asyncio.to_thread(
-                    run_enrichment_pass, store, object_store, config, provider_for
-                )
-                if stats.enriched or stats.failed:
-                    _log.info("enrichment pass: %s", stats.as_dict())
-            except asyncio.CancelledError:  # shutdown
-                raise
-            except Exception:  # noqa: BLE001 - a bad pass must not kill the loop
-                _log.exception("enrichment pass failed; will retry next interval")
-
-    async def _consolidation_loop(inner: LLMProvider) -> None:
-        """Sibling of ``_enrichment_loop``: periodic, off-thread, error-swallowing.
-        Runs on its own interval so a consolidation backlog can't delay enrichment
-        (which feeds it) or vice-versa."""
-        provider_for = consolidate_provider_for(store, config, inner)
-        while True:
-            try:
-                await asyncio.sleep(config.consolidate_interval_seconds)
-                stats = await asyncio.to_thread(
-                    run_consolidation_pass, store, config, provider_for
-                )
-                if stats.consolidated or stats.failed:
-                    _log.info("consolidation pass: %s", stats.as_dict())
-            except asyncio.CancelledError:  # shutdown
-                raise
-            except Exception:  # noqa: BLE001 - a bad pass must not kill the loop
-                _log.exception("consolidation pass failed; will retry next interval")
-
-    async def _overview_loop(inner: LLMProvider) -> None:
-        """Sibling of the other two: periodic, off-thread, error-swallowing.
-
-        Runs on a much longer interval because what a project IS changes on the
-        scale of weeks, and because the pass is a no-op whenever no new work has
-        landed — the contributors hash, not the clock, decides whether anything
-        is spent.
-        """
-        provider_for = overview_provider_for(store, config, inner)
-        while True:
-            try:
-                await asyncio.sleep(config.overview_interval_seconds)
-                stats = await asyncio.to_thread(
-                    run_overview_pass, store, config, provider_for
-                )
-                if stats.written or stats.failed:
-                    _log.info("project overview pass: %s", stats.as_dict())
-            except asyncio.CancelledError:  # shutdown
-                raise
-            except Exception:  # noqa: BLE001 - a bad pass must not kill the loop
-                _log.exception("overview pass failed; will retry next interval")
-
     app = FastAPI(title="Manthana Server", lifespan=lifespan)
+    app.state.config = config  # the worker process (and test pumps) use the same settings
+    app.state.store = store
     install_hardening(app, config)
 
     def org_provider(
@@ -383,6 +313,50 @@ def _create_app(
             cap = config.llm_monthly_cap_usd
         return MeteredProvider(provider, usage_store, org_id, cap, purpose="founder",
                                before_call=partial(access.check, org_id) if access else None)
+
+    def _metered(
+        inner: LLMProvider, usage_store: ServerStore, org_id: str, purpose: str
+    ) -> LLMProvider:
+        # Only a missing override means "use the server default"; an explicit 0 is a cap.
+        cap = usage_store.get_org_quota(org_id)
+        if cap is None:
+            cap = config.llm_monthly_cap_usd
+        return MeteredProvider(inner, usage_store, org_id, cap, purpose=purpose)
+
+    @cache
+    def job_queue() -> JobQueue:
+        return open_queue(store.engine)
+
+    def _run_now(
+        kind: str, org_id: str, work: ServerStore, legacy: Callable[[], dict[str, Any]]
+    ) -> Any:
+        """Enqueue a one-org pass for the worker and wait briefly for it. Before the
+        foundation is activated there is no worker, so run it here as before. The
+        enqueue is the operator's write, so it goes through the audited store."""
+        queue = job_queue()
+        try:
+            with work.transaction() as db:
+                job_id = queue.enqueue(
+                    org_id, kind, f"admin:{secrets.token_hex(8)}", {"org_id": org_id}, db=db
+                )
+        except FoundationInactive:
+            return legacy()
+        deadline = time.monotonic() + RUN_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            row = queue.get(job_id)
+            if row is not None and row.state == "done":
+                result = dict(row.result or {})
+                if result.get("quota_blocked"):
+                    raise HTTPException(status_code=429, detail="Monthly LLM budget reached")
+                return {**result, "orgs": [org_id]}
+            if row is not None and row.state == "dead":
+                raise HTTPException(status_code=500, detail="The job failed")
+            time.sleep(RUN_POLL_SECONDS)
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id,
+                     "status_url": f"/v1/admin/jobs/{job_id}?org_id={org_id}"},
+        )
 
     def privacy_open(org_id: str, read_store: ServerStore) -> bool:
         """True when this org waived anonymization (named, per-individual
@@ -601,9 +575,11 @@ def _create_app(
             except (json.JSONDecodeError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail=f"raw must be JSONL: {exc}") from exc
         key = f"{claims.org_id}/{claims.team_id}/{compaction_id}.jsonl"
-        object_store.put(key, encoded)
-        store.record_raw(compaction_id, claims.org_id, key)
-        return {"object_key": key}
+        published = store.publish_raw(compaction_id, claims.org_id, claims.team_id, key,
+                                      encoded, object_store)
+        if published is None:
+            raise HTTPException(status_code=404, detail="unknown compaction")
+        return {"object_key": published}
 
     @app.post("/v1/founder/query")
     def founder_query(
@@ -999,24 +975,24 @@ def _create_app(
     @app.post("/v1/admin/enrichment/run")
     def enrichment_run(
         org_id: str, op: Annotated[OperatorAction, Depends(maintain)]
-    ) -> dict[str, Any]:
+    ) -> Any:
         """Run one enrichment pass for a single org now, instead of waiting for the
         background interval. Same bounded batch and same metering."""
         work = op.start_maintenance(org_id)
-        stats = enrich_org(
-            work,
-            object_store,
-            org_provider(org_id, work) if enrich_provider is None
-            else MeteredProvider(
-                enrich_provider, work, org_id,
-                work.get_org_quota(org_id) or config.llm_monthly_cap_usd,
-                purpose="enrich",
-            ),
-            config,
-            org_id=org_id,
-            limit=config.enrich_batch_per_org,
-        )
-        return stats.as_dict()
+
+        def legacy() -> dict[str, Any]:
+            dedicated = enrich_provider_or_none()
+            return enrich_org(
+                work,
+                object_store,
+                org_provider(org_id, work) if dedicated is None
+                else _metered(dedicated, work, org_id, "enrich"),
+                config,
+                org_id=org_id,
+                limit=config.enrich_batch_per_org,
+            ).as_dict()
+
+        return _run_now("enrich", org_id, work, legacy)
 
     @app.post("/v1/admin/enrichment/retry")
     def enrichment_retry(
@@ -1170,23 +1146,22 @@ def _create_app(
     @app.post("/v1/admin/consolidation/run")
     def consolidation_run(
         org_id: str, op: Annotated[OperatorAction, Depends(maintain)]
-    ) -> dict[str, Any]:
+    ) -> Any:
         """Run one consolidation pass for a single org now, instead of waiting for
         the background interval. Same bounded batch and same metering."""
         work = op.start_maintenance(org_id)
-        inner = consolidate_provider if consolidate_provider is not None else provider
-        stats = consolidate_org(
-            work,
-            MeteredProvider(
-                inner, work, org_id,
-                work.get_org_quota(org_id) or config.llm_monthly_cap_usd,
-                purpose="consolidate",
-            ),
-            config,
-            org_id=org_id,
-            limit=config.consolidate_batch_per_org,
-        )
-        return stats.as_dict()
+
+        def legacy() -> dict[str, Any]:
+            inner = consolidate_provider_or_none() or provider
+            return consolidate_org(
+                work,
+                _metered(inner, work, org_id, "consolidate"),
+                config,
+                org_id=org_id,
+                limit=config.consolidate_batch_per_org,
+            ).as_dict()
+
+        return _run_now("consolidate", org_id, work, legacy)
 
     @app.get("/v1/admin/overview")
     def overview_status(
@@ -1246,24 +1221,34 @@ def _create_app(
     @app.post("/v1/admin/overview/run")
     def overview_run(
         org_id: str, op: Annotated[OperatorAction, Depends(maintain)]
-    ) -> dict[str, Any]:
+    ) -> Any:
         """Run one overview pass for a single org now, instead of waiting out the
         hour-long interval. Same bounds, same metering, same skip rules — so a
         project the background pass would skip is skipped here too."""
         work = op.start_maintenance(org_id)
-        inner = overview_provider if overview_provider is not None else provider
-        stats = refresh_org_overviews(
-            work,
-            MeteredProvider(
-                inner, work, org_id,
-                work.get_org_quota(org_id) or config.llm_monthly_cap_usd,
-                purpose="overview",
-            ),
-            config,
-            org_id=org_id,
-            limit=config.overview_max_per_pass,
-        )
-        return stats.as_dict()
+
+        def legacy() -> dict[str, Any]:
+            inner = overview_provider_or_none() or provider
+            return refresh_org_overviews(
+                work,
+                _metered(inner, work, org_id, "overview"),
+                config,
+                org_id=org_id,
+                limit=config.overview_max_per_pass,
+            ).as_dict()
+
+        return _run_now("overview", org_id, work, legacy)
+
+    @app.get("/v1/admin/jobs/{job_id}")
+    def job_status(
+        job_id: str, org_id: str, op: Annotated[OperatorAction, Depends(inspect)]
+    ) -> dict[str, Any]:
+        """Where an admin run stands once it outlived the request."""
+        row = job_queue().get(job_id)
+        if row is None or row.org_id != org_id:
+            raise HTTPException(status_code=404, detail="No such job for this project")
+        return {"job_id": row.id, "state": row.state, "result": row.result,
+                "error": row.error}
 
     @app.post("/v1/admin/overview/retry")
     def overview_retry(
@@ -1498,29 +1483,46 @@ def _create_app(
     @app.post("/v1/admin/mine-skills")
     def mine_skills(
         body: MineSkillsBody, op: Annotated[OperatorAction, Depends(mine)]
-    ) -> dict[str, Any]:
+    ) -> Any:
         """Cross-engineer org mining over released compactions. k-anonymized
         (>=K_ANON_FLOOR distinct contributors; names dropped). Proposals are enqueued
         for human approval (the action-queue seam) rather than applied.
 
         BOUNDED: one run covers the last ``mine_window_days`` of released sessions,
         newest first, capped at ``mine_max_items`` — and the response reports that
-        coverage so a capped run is never mistaken for a complete one. This endpoint
-        stays synchronous (scripted callers want the result, and quota exhaustion must
-        still surface as 429); the console's button runs the same work in the
-        background, since a browser sits behind a gateway timeout."""
+        coverage so a capped run is never mistaken for a complete one. Scripted
+        callers get the result when the worker finishes within 20 s (429 on quota,
+        500 on failure); otherwise 202 with a status URL."""
         work = op.start_maintenance(body.org_id)
-        run = run_mining(work, config, body.org_id, provider=org_provider(body.org_id, work))
-        if run.state == QUOTA:
-            raise HTTPException(status_code=429, detail=run.detail)
-        if run.state == FAILED:
-            raise HTTPException(status_code=500, detail=run.detail)
-        return {"proposals": run.proposals, "queued": run.queued, "coverage": run.as_dict()}
 
-    # One mining registry for BOTH consoles. Two would mean a run started in one is
-    # invisible to the other, so the don't-stack-runs guard would not span them and
-    # a founder with both open could pay twice for the same corpus.
-    mine_runs = MineRunRegistry()
+        def finished(run: Any) -> dict[str, Any]:
+            if run.state == QUOTA:
+                raise HTTPException(status_code=429, detail=run.detail)
+            if run.state == FAILED:
+                raise HTTPException(status_code=500, detail=run.detail)
+            return {"proposals": run.proposals, "queued": run.queued, "coverage": run.as_dict()}
+
+        try:
+            job_id, _started = start_mining(work, config, body.org_id, requester="operator")
+        except FoundationInactive:
+            # No worker before the upgrade: mine here, as before.
+            return finished(
+                run_mining(work, config, body.org_id, provider=org_provider(body.org_id, work))
+            )
+        deadline = time.monotonic() + RUN_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            row = job_queue().get(job_id)
+            if row is not None and row.state in ("done", "dead"):
+                run = latest_mining(store, config, body.org_id)
+                if run is not None:
+                    return finished(run)
+            time.sleep(RUN_POLL_SECONDS)
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id,
+                     "status_url": f"/v1/admin/jobs/{job_id}?org_id={body.org_id}"},
+        )
+
     # Registered BEFORE mount_ui, deliberately: Starlette matches routes in order,
     # so these win for the paths they claim while everything else mount_ui provides
     # — the login redirect, logout, and the old write POSTs — keeps working. The
@@ -1531,7 +1533,7 @@ def _create_app(
         mount_retired_console(app)
     mount_ui(
         app, config, store, provider, object_store,
-        provider_for=org_provider, mine_runs=mine_runs,
+        provider_for=org_provider,
     )
     # The wiki console shares mount_ui's cookie session (path='/ui'), so it must
     # be mounted on the same app and under the same path prefix. Exactly one of
@@ -1552,7 +1554,7 @@ def _create_app(
     # The writes and the three paths that spend money. Separate mount, same
     # module: the cost boundary is real, and it is what let the reads ship first.
     mount_console_write_api(
-        app, config, store, provider, provider_for=org_provider, mine_runs=mine_runs
+        app, config, store, provider, provider_for=org_provider
     )
     mount_project_api(app, config, store)
     # Self-serve onboarding. Mounted last and only when enabled, so a self-hosted
@@ -1570,6 +1572,7 @@ def _create_app(
 def build_default_app() -> FastAPI:
     """App wired from environment config (uvicorn entry point)."""
     config = ServerConfig.from_env()
+    config.require_process_role("api")
     try:
         store = ServerStore.open(config.db_url)
     except SchemaMismatch:

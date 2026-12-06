@@ -11,7 +11,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import JSON, CheckConstraint, Column, ForeignKeyConstraint, Index, text
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Column,
+    ForeignKeyConstraint,
+    Index,
+    UniqueConstraint,
+    text,
+)
 from sqlmodel import Field, SQLModel
 
 
@@ -114,6 +122,16 @@ class RawTranscriptRow(SQLModel, table=True):
     org_id: str = Field(index=True)
     object_key: str
     uploaded_at: str
+
+
+class RawUploadIntentRow(SQLModel, table=True):
+    """A key purge must erase even if publication never commits."""
+
+    __tablename__ = "raw_upload_intent"  # type: ignore[assignment]
+    id: str = Field(primary_key=True)
+    org_id: str = Field(index=True)
+    compaction_id: str = Field(index=True)
+    object_key: str
 
 
 class ActionQueueRow(SQLModel, table=True):
@@ -518,6 +536,58 @@ class ProjectAuditRow(SQLModel, table=True):
     grant_ref: str
 
 
+_ACTIVE_MINE = text("kind = 'mine' AND state IN ('queued','running')")
+_SCOPE_CHECK = (
+    "(org_id IS NULL AND scope = 'system') OR (org_id IS NOT NULL AND scope = 'org:' || org_id)"
+)
+
+
+class JobRow(SQLModel, table=True):
+    __tablename__ = "jobs"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("scope", "kind", "key"),
+        CheckConstraint(_SCOPE_CHECK),
+        CheckConstraint("state IN ('queued','running','done','dead')"),
+        Index("uq_active_mine", "org_id", unique=True,
+              sqlite_where=_ACTIVE_MINE, postgresql_where=_ACTIVE_MINE),
+        Index("ix_jobs_due", "state", "available_at"),
+    )
+    id: str = Field(primary_key=True)
+    org_id: str | None = Field(foreign_key="org.id", ondelete="CASCADE", index=True)
+    scope: str
+    kind: str
+    key: str
+    payload: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
+    result: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
+    state: str
+    created_at: float
+    available_at: float  # next retry or expiration of the current lease, in Unix seconds
+    attempts: int
+    token: str | None = None
+    worker: str | None = None
+    error: str | None = None
+    initiating_uid: str | None = None
+    grant_fingerprint: str | None = None  # SHA-256 of the exact credential used at enqueue
+    grant_revocation_key: str | None = None  # session-wide blocklist key for named grants
+    grant_expires_at: int | None = None
+
+
+class JobReceiptRow(SQLModel, table=True):
+    __tablename__ = "job_receipts"  # type: ignore[assignment]
+    job_id: str = Field(primary_key=True, foreign_key="jobs.id", ondelete="CASCADE")
+    org_id: str = Field(primary_key=True, foreign_key="org.id", ondelete="CASCADE", index=True)
+    item_key: str = Field(primary_key=True)
+
+
+class ScheduleCursorRow(SQLModel, table=True):
+    __tablename__ = "schedule_cursors"  # type: ignore[assignment]
+    __table_args__ = (CheckConstraint(_SCOPE_CHECK),)
+    scope: str = Field(primary_key=True)
+    kind: str = Field(primary_key=True)
+    org_id: str | None = Field(foreign_key="org.id", ondelete="CASCADE", index=True)
+    next_due: float
+
+
 class AuthStateRow(SQLModel, table=True):
     """One-use browser or claim record. Only project-specific claims have an org."""
 
@@ -555,6 +625,9 @@ SERVER_TABLES = [
     ProjectMembershipRow,
     AuthStateRow,
     ProjectAuditRow,
+    JobReceiptRow,  # delete children before jobs
+    JobRow,
+    ScheduleCursorRow,
     UserRow,
     LinkedIdentityRow,
     ProjectActorRow,
@@ -564,6 +637,7 @@ SERVER_TABLES = [
     OrgDomainRow,
     ReleasedCompactionRow,
     RawTranscriptRow,
+    RawUploadIntentRow,
     ActionQueueRow,
     OrgConsentRow,
     FounderQueryAuditRow,
@@ -594,6 +668,9 @@ __all__ = [
     "ProjectMembershipRow",
     "AuthStateRow",
     "ProjectAuditRow",
+    "JobReceiptRow",
+    "JobRow",
+    "ScheduleCursorRow",
     "ProjectActorRow",
     "DirectoryJournalRow",
     "FoundationStateRow",
@@ -601,6 +678,7 @@ __all__ = [
     "OrgDomainRow",
     "ReleasedCompactionRow",
     "RawTranscriptRow",
+    "RawUploadIntentRow",
     "ActionQueueRow",
     "OrgConsentRow",
     "FounderQueryAuditRow",

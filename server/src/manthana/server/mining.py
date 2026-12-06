@@ -28,7 +28,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
 import logging
-import threading
+import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,9 +38,12 @@ from manthana.skills import mine_org
 from manthana.skills.embed import Embedder, default_embedder
 
 from .config import ServerConfig
+from .jobs import JobLease, LeaseLost, latest_mine, lookup_active_mine, open_queue
 from .llm import LLMProvider
 from .metering import QuotaExceededError, month_key
+from .storage import ObjectStore
 from .store import ServerStore
+from .tables import JobRow
 from .vectors import ensure_vectors
 
 _log = logging.getLogger(__name__)
@@ -105,31 +109,6 @@ class MineRun:
         }
 
 
-class MineRunRegistry:
-    """Last run per org, in process memory.
-
-    Deliberately not persisted: this is progress feedback for a console click, not
-    an audit record — the durable artifacts of a run are the queued proposals in
-    the action queue. A restart simply means the console shows "no run yet".
-    """
-
-    def __init__(self) -> None:
-        self._runs: dict[str, MineRun] = {}
-        self._lock = threading.Lock()
-
-    def get(self, org_id: str) -> MineRun | None:
-        with self._lock:
-            return self._runs.get(org_id)
-
-    def start(self, org_id: str, run: MineRun) -> None:
-        with self._lock:
-            self._runs[org_id] = run
-
-    def is_running(self, org_id: str) -> bool:
-        run = self.get(org_id)
-        return run is not None and run.state == RUNNING
-
-
 def check_quota(store: ServerStore, config: ServerConfig, org_id: str) -> None:
     """Raise ``QuotaExceededError`` if the org's monthly AI budget is already spent.
 
@@ -172,8 +151,8 @@ def run_mining(
     *,
     provider: LLMProvider,
     embedder: Embedder | None = None,
-    registry: MineRunRegistry | None = None,
     now: datetime | None = None,
+    publish: Callable[[MineRun, list[dict[str, Any]]], None] | None = None,
 ) -> MineRun:
     """Mine one org within the configured bounds and enqueue the proposals.
 
@@ -184,8 +163,6 @@ def run_mining(
     run = MineRun(
         org_id=org_id, window_days=config.mine_window_days, max_items=config.mine_max_items
     )
-    if registry is not None:
-        registry.start(org_id, run)
     try:
         # Fail closed before doing any work: don't start a run the org cannot pay to
         # finish. Not merely a shortcut for the MeteredProvider's own pre-call check —
@@ -208,6 +185,7 @@ def run_mining(
             max_items=config.mine_max_items,
             vectors=vectors,
         )
+        drafts: list[dict[str, Any]] = []
         for proposal in proposals:
             summary = {
                 "name": proposal.draft.name,
@@ -215,30 +193,125 @@ def run_mining(
                 "contributor_count": proposal.provenance.contributor_count,
                 "evidence": proposal.provenance.evidence,
             }
-            store.enqueue_action(
-                action_id="auto_draft_org_skill",
-                org_id=org_id,
-                payload={**summary, "skill_md": proposal.skill_md},
-            )
+            drafts.append({**summary, "skill_md": proposal.skill_md})
             run.proposals.append(summary)
         run.queued = len(proposals)
         run.state = DONE
         run.detail = f"{run.queued} skill proposal(s) queued for approval"
+        run.finished_at = datetime.now(UTC).isoformat()
+        if publish is not None:
+            publish(run, drafts)  # proposals and the final record land together
+        else:
+            for draft in drafts:
+                store.enqueue_action(
+                    action_id="auto_draft_org_skill", org_id=org_id, payload=draft
+                )
     except QuotaExceededError as exc:
         run.state, run.detail = QUOTA, str(exc)
+    except LeaseLost:
+        raise  # the job moved to another worker: record nothing here
     except Exception as exc:  # noqa: BLE001 - a background run must record, never crash
         _log.exception("org skill mining failed for %s", org_id)
         run.state, run.detail = FAILED, f"{type(exc).__name__}: {exc}"
     finally:
-        run.finished_at = datetime.now(UTC).isoformat()
+        run.finished_at = run.finished_at or datetime.now(UTC).isoformat()
     return run
+
+
+# ── durable runs (the worker executes them) ──────────────────────────────
+
+
+def _run_from_row(row: JobRow, config: ServerConfig) -> MineRun:
+    if row.state in ("queued", "running"):
+        return MineRun(org_id=row.org_id or "", window_days=config.mine_window_days,
+                       max_items=config.mine_max_items)
+    data = dict(row.result or {})
+    if row.state == "dead" or not data:
+        return MineRun(org_id=row.org_id or "", state=FAILED,
+                       detail="the mining job stopped before finishing",
+                       window_days=config.mine_window_days, max_items=config.mine_max_items)
+    known = {f for f in MineRun.__dataclass_fields__}
+    return MineRun(**{k: v for k, v in data.items() if k in known})
+
+
+def start_mining(
+    store: ServerStore, config: ServerConfig, org_id: str, *, requester: str = ""
+) -> tuple[str, bool]:
+    """Queue a mining run for the worker. Returns ``(job_id, started)``; ``started`` is
+    False when a run for this org is already queued or running, so a second click (from
+    either console, on any replica) never doubles the model spend.
+
+    Raises ``QuotaExceededError`` when the budget is already spent, and
+    ``FoundationInactive`` before the upgrade completes (no worker yet)."""
+    check_quota(store, config, org_id)
+    queue = open_queue(store.engine)
+    with store.transaction() as db:
+        active = lookup_active_mine(db, org_id)
+        if active is not None:
+            return active.id, False
+    try:
+        job_id = queue.enqueue(
+            org_id, "mine", f"mine:{secrets.token_hex(8)}",
+            {"org_id": org_id, "requester": requester},
+        )
+    except ValueError:
+        # Another replica enqueued between our check and our insert.
+        with store.transaction() as db:
+            active = lookup_active_mine(db, org_id)
+            if active is None:
+                raise
+            return active.id, False
+    return job_id, True
+
+
+def latest_mining(store: ServerStore, config: ServerConfig, org_id: str) -> MineRun | None:
+    """The org's most recent run, durable across restarts and shared by all replicas."""
+    with store.transaction() as db:
+        row = latest_mine(db, org_id)
+        return None if row is None else _run_from_row(row, config)
+
+
+def run_mine_job(
+    lease: JobLease, store: ServerStore, config: ServerConfig, blobs: ObjectStore
+) -> dict[str, Any]:
+    """Worker handler for ``mine``: proposals and the run record commit together."""
+    from .llm import make_provider
+    from .metering import MeteredProvider
+
+    org_id = lease.org_id
+    if org_id is None:
+        raise ValueError("Mining is always scoped to one project")
+    cap = store.get_org_quota(org_id)
+    provider = MeteredProvider(
+        make_provider(config), store, org_id,
+        config.llm_monthly_cap_usd if cap is None else cap, purpose="founder",
+    )
+    queue = open_queue(store.engine)
+
+    def publish(run: MineRun, drafts: list[dict[str, Any]]) -> None:
+        with store.transaction() as db:
+            if not queue.record_receipt(db, lease, "mine:proposals"):
+                return
+            for draft in drafts:
+                store.enqueue_action(
+                    action_id="auto_draft_org_skill", org_id=org_id, payload=draft, db=db
+                )
+            queue.finish(lease, run.as_dict(), db=db)
+
+    run = run_mining(store, config, org_id, provider=provider, publish=publish)
+    if run.state != DONE:
+        with store.transaction() as db:
+            queue.finish(lease, run.as_dict(), db=db)
+    return {"_finished": True}
 
 
 __all__ = [
     "MineRun",
-    "MineRunRegistry",
     "check_quota",
+    "latest_mining",
+    "run_mine_job",
     "run_mining",
+    "start_mining",
     "scope",
     "RUNNING",
     "DONE",

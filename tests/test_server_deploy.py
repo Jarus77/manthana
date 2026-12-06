@@ -79,8 +79,10 @@ class _FakeS3:
 
 
 def test_s3_object_store_roundtrips_with_injected_client() -> None:
-    s3 = S3ObjectStore("bucket", client=_FakeS3())
-    s3.put("raw/k", b"payload")
+    client = _FakeS3()
+    s3 = S3ObjectStore("bucket", client=client)
+    assert s3.put("raw/k", b"payload") == "raw/k"
+    assert client.store == {("bucket", "raw/k"): b"payload"}
     assert s3.get("raw/k") == b"payload"
     assert s3.get("missing") is None
 
@@ -198,3 +200,135 @@ def test_pinned_image_tags_match_the_packaged_version() -> None:
             continue
         for tag in _GHCR_TAGGED.findall(_uncommented(path.read_text())):
             assert tag == expected, f"{name} pins :{tag}, but this tree is {expected}"
+
+
+def test_doctor_rejects_process_local_raw_for_persistent_enrichment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    from manthana.server import cli
+    from typer.testing import CliRunner
+
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", f"sqlite:///{tmp_path / 'server.db'}")
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "adm")
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", "memory")
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["migrate"]).exit_code == 0
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_ENRICHMENT", "1")
+    result = runner.invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert "MANTHANA_SERVER_OBJECT_STORE" in result.output
+
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", "sqlite://")
+    assert isinstance(make_object_store(ServerConfig.from_env()), InMemoryObjectStore)
+
+
+def test_quickstart_keeps_persisted_credentials_out_of_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    import uvicorn
+    from manthana.server import cli
+    from manthana.server.config import persisted_secrets
+    from typer.testing import CliRunner
+
+    for key in ("DB_URL", "JWT_SECRET", "ADMIN_TOKEN"):
+        monkeypatch.delenv("MANTHANA_SERVER_" + key, raising=False)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    result = CliRunner().invoke(cli.app, ["quickstart", "--data", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    jwt, admin = persisted_secrets(tmp_path)
+    assert admin not in result.output and jwt not in result.output
+    assert "server-secrets.toml" in result.output
+
+
+def test_pilot_user_token_honors_session_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import time
+
+    from manthana.server import cli
+    from manthana.server.auth import verify_user_session
+    from typer.testing import CliRunner
+
+    for name in ("JWT_SECRET", "ADMIN_TOKEN", "DB_URL"):
+        monkeypatch.delenv("MANTHANA_SERVER_" + name, raising=False)
+    monkeypatch.setenv("MANTHANA_SERVER_SESSION_DAYS", "1")
+    runner = CliRunner()
+    issue = [
+        "user-token", "--data", str(tmp_path), "--org", "one", "--user-id", "pilot",
+        "--role", "founder",
+    ]
+    assert runner.invoke(cli.app, issue).exit_code != 0
+    assert not (tmp_path / "server-secrets.toml").exists()
+    assert runner.invoke(cli.app, ["migrate", "--data", str(tmp_path)]).exit_code == 0
+    config = cli._resolve_config(str(tmp_path))
+    store = ServerStore.open(config.db_url)
+    try:
+        store.create_org("one", "One")
+    finally:
+        store.engine.dispose()
+    before = int(time.time())
+    result = runner.invoke(cli.app, issue)
+    assert result.exit_code == 0
+    expires = verify_user_session(config.jwt_secret, result.stdout.strip()).expires_at
+    assert before + 86400 <= expires <= int(time.time()) + 86400
+
+
+@pytest.mark.parametrize("problem", ["regular-file", "read-only", "blocked-lock"])
+def test_doctor_checks_filesystem_writability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str,
+):
+    import os
+
+    from manthana.server import cli
+    from typer.testing import CliRunner
+
+    root = tmp_path / "raw"
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", "filesystem")
+    monkeypatch.setenv("MANTHANA_SERVER_RAW_DIR", str(root))
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_ENRICHMENT", str(int(problem == "read-only")))
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", "sqlite://")
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "adm")
+    runner = CliRunner()
+    if problem == "regular-file":
+        root.touch()
+    elif problem == "blocked-lock":
+        (root / ".manthana-upload.lock").mkdir(parents=True)
+    else:
+        root.mkdir(mode=0o500)
+        if os.access(root, os.W_OK):
+            pytest.skip("process can override read-only directory permissions")
+    try:
+        result = runner.invoke(cli.app, ["doctor"])
+        assert result.exit_code == 1
+        assert "✗ object store" in result.output
+    finally:
+        root.chmod(0o700)
+    if root.is_file():
+        root.unlink()
+    elif problem == "blocked-lock":
+        (root / ".manthana-upload.lock").rmdir()
+    result = runner.invoke(cli.app, ["doctor"])
+    assert result.exit_code == 0
+    assert "✓ object store" in result.output
+    assert all(p.name == ".manthana-upload.lock" and p.stat().st_size == 0 for p in root.iterdir())
+
+
+@pytest.mark.parametrize(("backend", "error"), [
+    ("filesytem", "MANTHANA_SERVER_OBJECT_STORE"),
+    ("s3", "✗ object store"),
+])
+def test_doctor_rejects_invalid_backend_without_enrichment(
+    monkeypatch: pytest.MonkeyPatch, backend: str, error: str,
+):
+    from manthana.server import cli
+    from typer.testing import CliRunner
+
+    monkeypatch.setenv("MANTHANA_SERVER_DB_URL", "sqlite://")
+    monkeypatch.setenv("MANTHANA_SERVER_JWT_SECRET", "x" * 40)
+    monkeypatch.setenv("MANTHANA_SERVER_ADMIN_TOKEN", "adm")
+    monkeypatch.setenv("MANTHANA_SERVER_ENABLE_ENRICHMENT", "0")
+    monkeypatch.setenv("MANTHANA_SERVER_OBJECT_STORE", backend)
+    monkeypatch.delenv("MANTHANA_SERVER_S3_BUCKET", raising=False)
+    result = CliRunner().invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert error in result.output

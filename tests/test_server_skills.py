@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from conftest import app_state, background_worker
 from fastapi.testclient import TestClient
 from manthana.schemas import EngineeringCompaction, Outcome, Surface
 from manthana.server import ServerConfig, ServerStore, create_app
@@ -59,7 +60,8 @@ def _seed(store: ServerStore, n: int) -> None:
 def test_org_mining_proposes_and_queues_above_floor() -> None:
     client, store = _app()
     _seed(store, 4)  # 4 distinct contributors >= k-anon floor
-    result = client.post("/v1/admin/mine-skills", json={"org_id": "o1"}, headers=ADMIN).json()
+    with background_worker(store, app_state(client).config):
+        result = client.post("/v1/admin/mine-skills", json={"org_id": "o1"}, headers=ADMIN).json()
     assert result["queued"] >= 1
     assert result["proposals"][0]["contributor_count"] == 4
     assert len(store.list_queue("o1")) >= 1  # enqueued for approval (seam)
@@ -68,7 +70,8 @@ def test_org_mining_proposes_and_queues_above_floor() -> None:
 def test_org_mining_suppressed_below_floor() -> None:
     client, store = _app()
     _seed(store, 2)  # below the floor of 4
-    result = client.post("/v1/admin/mine-skills", json={"org_id": "o1"}, headers=ADMIN).json()
+    with background_worker(store, app_state(client).config):
+        result = client.post("/v1/admin/mine-skills", json={"org_id": "o1"}, headers=ADMIN).json()
     assert result["queued"] == 0
 
 

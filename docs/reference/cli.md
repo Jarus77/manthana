@@ -257,8 +257,10 @@ it's there. `--port` (default `8787`) applies to the `proxy` action.
 
 For a fresh local pilot, run `manthana-server quickstart`. It creates and
 migrates the default SQLite database on first use, then starts the server.
-With no environment configuration, it uses an in-memory object store and saves
-generated secrets in `~/.manthana-server/server-secrets.toml` (mode `0600`).
+By default, the native pilot stores raw uploads in `<data>/raw` and generated
+secrets in `<data>/server-secrets.toml` (mode `0600`). Use the same data
+directory for the API and worker. Uploads held in memory by older pilots cannot
+be recovered after restart.
 
 ### `manthana-server serve`
 
@@ -289,11 +291,12 @@ invocation only. Fresh installations skip this step.
 | `--port <n>` | `8000` | Port |
 | `--public-url <url>` | printed URL | The HTTPS URL engineers actually reach, when something terminates TLS in front |
 | `--k-anon <n>` | env, else `4` | k-anonymity floor for this process |
-| `--data <dir>` | `~/.manthana-server` | Data dir for the SQLite DB and persisted secrets |
+| `--data <dir>` | `~/.manthana-server` | Data dir for the SQLite DB, raw uploads, and persisted secrets |
 | `--tailscale` | off | `tailscale serve` in front of loopback: automatic HTTPS on your tailnet, no domain, no certs |
 
-Both commands print the admin token, data directory, console URL, and the exact
-`enroll` command to run next. They warn if you bind a public address without
+Both commands show the data directory, console URL, and the `enroll` command to
+run next. To sign in, retrieve the admin token from the secrets file or
+environment variable named at startup. They warn if you bind a public address without
 HTTPS or set the k-anonymity floor below 4.
 
 ### `manthana-server init [DIRECTORY]`
@@ -305,7 +308,10 @@ never have to clone the repo to stand up a Docker or TLS deployment.
 ### `manthana-server doctor [--data <dir>]`
 
 Health check for the server: secrets valid, database reachable, object store
-constructible, LLM provider and key, k-anon floor, and the AI budget default. On
+available, LLM provider and key, k-anon floor, and the AI budget default.
+For filesystem storage it writes and deletes a private temporary file. Set
+`MANTHANA_SERVER_RAW_DIR` to an absolute path shared by the API and worker.
+A native pilot defaults to `<data directory>/raw`. On
 a Postgres deployment it additionally flags the two configurations that lose data
 or logins silently — an in-memory object store, and non-secure cookies behind
 TLS. Prints org/actor/compaction/invite counts. Exits non-zero on a critical

@@ -122,14 +122,15 @@ export MANTHANA_SERVER_ENABLE_ENRICHMENT=1
 export MANTHANA_SERVER_ENABLE_CONSOLIDATION=1
 export MANTHANA_SERVER_ENABLE_PROJECT_OVERVIEW=1
 manthana-server quickstart --k-anon 1
-#    → prints the admin token and http://127.0.0.1:8000
+#    → shows http://127.0.0.1:8000 and the path to server-secrets.toml
 
 # 3. In another terminal, provision yourself and connect
 manthana-server enroll me solo --open --server-url http://127.0.0.1:8000
 manthana setup mia_… --actor you@example.com
 ```
 
-Open `http://127.0.0.1:8000/ui` and sign in with the printed admin token.
+Open `http://127.0.0.1:8000/ui` and sign in with the `admin_token` from
+the `server-secrets.toml` file named at startup.
 
 Note that step 3 connects this install to a server, so it is no longer "solo" in
 the `manthana solo` sense — and `manthana solo` will now refuse to run. That's

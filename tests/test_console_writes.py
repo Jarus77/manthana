@@ -277,22 +277,17 @@ def test_mining_starts_a_run() -> None:
 
 
 def test_a_run_in_flight_blocks_a_second_one() -> None:
-    """A second click would double the model spend for the same corpus.
+    """A second click would double the model spend for the same corpus. Runs are
+    durable jobs now, so this holds across both consoles and every replica."""
+    client, _, store = _make()
+    _seed(store)
+    _as_founder(client, store, "org-a")
 
-    Asserted against the registry rather than through two HTTP calls, because
-    TestClient drains background tasks before returning — so by the time a second
-    request arrives the first run has already finished and is legitimately not
-    running. An HTTP-level test here would pass whether or not the guard existed.
-    """
-    from manthana.server.mining import MineRun, MineRunRegistry
+    first = client.post(f"{API}/mine", json={"org_id": "org-a"}).json()
+    second = client.post(f"{API}/mine", json={"org_id": "org-a"}).json()
 
-    reg = MineRunRegistry()
-    assert reg.is_running("org-a") is False
-
-    reg.start("org-a", MineRun(org_id="org-a"))
-
-    assert reg.is_running("org-a") is True
-    assert reg.is_running("org-b") is False  # per-org, not global
+    assert first["started"] is True and first["already_running"] is False
+    assert second["started"] is False and second["already_running"] is True
 
 
 def test_both_consoles_share_one_mining_registry() -> None:
@@ -314,8 +309,7 @@ def test_both_consoles_share_one_mining_registry() -> None:
 
 
 def test_no_run_yet_is_a_state_not_an_error() -> None:
-    """Run state is in-process and deliberately not persisted, so a restart means
-    'no run yet' — which the client must be able to render calmly."""
+    """An org that never mined has no run — which the client must render calmly."""
     client, _, store = _make()
     _seed(store)
     _as_founder(client, store, "org-a")

@@ -300,27 +300,31 @@ def purge(
         return report
 
     ids = [c.id for c in matched]
-    keys = [k for k in (store.get_raw_key(cid, org_id) for cid in ids) if k]
-    failed = [key for key in keys if not object_store.delete(key)]
-    if failed:
-        # Abort before touching the DB — rows survive, so a retry can finish the job.
-        report.error = f"object-store delete failed for {len(failed)} blob(s); nothing deleted"
-        report.audit_id = store.record_purge_audit(
-            org_id=org_id, dry_run=False, matched=len(matched), deleted=0,
-            selector=selector.as_dict(), sample_ids=ids[:_SAMPLE_SIZE], actor=actor,
-            error=report.error,
-        )
-        return report
+    with store.raw_scope(org_id) as bind:
+        with store.transaction(bind) as db:
+            keys = store.raw_object_keys(org_id, compaction_ids=ids, db=db)
+        failed = [key for key in keys if not object_store.delete(key)]
+        with store.transaction(bind) as db:
+            if failed:
+                # Abort before touching the DB — rows survive, so a retry can finish the job.
+                report.error = (
+                    f"object-store delete failed for {len(failed)} blob(s); nothing deleted"
+                )
+                report.audit_id = store.record_purge_audit(
+                    org_id=org_id, dry_run=False, matched=len(matched), deleted=0,
+                    selector=selector.as_dict(), sample_ids=ids[:_SAMPLE_SIZE], actor=actor,
+                    error=report.error, db=db,
+                )
+                return report
 
-    with store.transaction() as db:
-        deleted, vectors = store.delete_compactions(org_id, ids, db=db)
-        report.deleted = deleted
-        report.blobs_deleted = len(keys)
-        report.vectors_deleted = vectors
-        report.audit_id = store.record_purge_audit(
-            org_id=org_id, dry_run=False, matched=len(matched), deleted=deleted,
-            selector=selector.as_dict(), sample_ids=ids[:_SAMPLE_SIZE], actor=actor, db=db,
-        )
+            deleted, vectors = store.delete_compactions(org_id, ids, db=db)
+            report.deleted = deleted
+            report.blobs_deleted = len(keys)
+            report.vectors_deleted = vectors
+            report.audit_id = store.record_purge_audit(
+                org_id=org_id, dry_run=False, matched=len(matched), deleted=deleted,
+                selector=selector.as_dict(), sample_ids=ids[:_SAMPLE_SIZE], actor=actor, db=db,
+            )
     return report
 
 
@@ -393,29 +397,32 @@ def delete_org(
         )
         return report
 
-    keys = store.raw_object_keys(org_id)
-    failed = [key for key in keys if not object_store.delete(key)]
-    if failed:
-        # Abort before touching the DB — every row survives, so a retry finishes it.
-        report.error = (
-            f"object-store delete failed for {len(failed)} blob(s); nothing deleted"
-        )
-        report.audit_id = store.record_purge_audit(
-            org_id=org_id, dry_run=False, matched=report.total(), deleted=0,
-            selector={"delete_org": True}, sample_ids=[], actor=actor, grant_ref=grant_ref,
-            error=report.error,
-        )
-        return report
+    with store.raw_scope(org_id) as bind:
+        with store.transaction(bind) as db:
+            keys = store.raw_object_keys(org_id, db=db)
+        failed = [key for key in keys if not object_store.delete(key)]
+        with store.transaction(bind) as db:
+            if failed:
+                # Abort before touching the DB — every row survives, so a retry finishes it.
+                report.error = (
+                    f"object-store delete failed for {len(failed)} blob(s); nothing deleted"
+                )
+                report.audit_id = store.record_purge_audit(
+                    org_id=org_id, dry_run=False, matched=report.total(), deleted=0,
+                    selector={"delete_org": True}, sample_ids=[], actor=actor, grant_ref=grant_ref,
+                    error=report.error, db=db,
+                )
+                return report
 
-    # Write the final audit after sweeping the old audits, in the same commit
-    # as the deletion so a migration can never observe just half the operation.
-    with store.transaction() as db:
-        deleted = store.delete_org(org_id, db=db)
-        total = sum(deleted.values())
-        report.audit_id = store.record_purge_audit(
-            org_id=org_id, dry_run=False, matched=total, deleted=total,
-            selector={"delete_org": True}, sample_ids=[], actor=actor, grant_ref=grant_ref, db=db,
-        )
+            # Write the final audit after sweeping the old audits, in the same commit
+            # as the deletion so a migration can never observe just half the operation.
+            deleted = store.delete_org(org_id, db=db)
+            total = sum(deleted.values())
+            report.audit_id = store.record_purge_audit(
+                org_id=org_id, dry_run=False, matched=total, deleted=total,
+                selector={"delete_org": True}, sample_ids=[], actor=actor,
+                grant_ref=grant_ref, db=db,
+            )
     report.counts = deleted
     report.blobs_deleted = len(keys)
     report.dry_run = False

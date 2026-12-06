@@ -52,6 +52,7 @@ from manthana.schemas import (
 from manthana.skills.projections import is_real_project
 
 from .enrich.coerce import extract_json, str_list
+from .fencing import ALREADY_PUBLISHED, lease_fence, plain_fence
 from .graph import entity_edges
 from .metering import MeteredProvider, QuotaExceededError
 from .pages import _readable
@@ -62,9 +63,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sqlmodel import Session
+    from sqlmodel import Session as DBSession
 
     from .config import ServerConfig
+    from .fencing import Fence
+    from .jobs import JobLease
     from .llm import LLMProvider
+    from .storage import ObjectStore
     from .store import ServerStore
 
 _log = logging.getLogger(__name__)
@@ -147,7 +152,8 @@ class OverviewStats:
 
 
 def contributing_compactions(
-    store: ServerStore, org_id: str, project: str, *, limit: int
+    store: ServerStore, org_id: str, project: str, *, limit: int,
+    db: DBSession | None = None,
 ) -> list[BaseCompaction]:
     """The evidence an overview is written from.
 
@@ -157,7 +163,9 @@ def contributing_compactions(
     — feeding those to the model would describe the project in terms of whatever
     someone happened to paste.
     """
-    comps = _readable(store.query_compactions(org_id=org_id, project=project, limit=limit))
+    comps = _readable(
+        store.query_compactions(org_id=org_id, project=project, limit=limit, db=db)
+    )
     return [c for c in comps if str(getattr(c, "source", "")) != "pending"]
 
 
@@ -345,6 +353,9 @@ def _current_overview(
     return notes[0] if notes else None
 
 
+_STALE = "stale"
+
+
 def refresh_org_overviews(
     store: ServerStore,
     provider: LLMProvider,
@@ -353,10 +364,17 @@ def refresh_org_overviews(
     org_id: str,
     limit: int,
     now: datetime | None = None,
+    fence: Fence | None = None,
 ) -> OverviewStats:
-    """Refresh up to ``limit`` project overviews for one org. Never raises."""
+    """Refresh up to ``limit`` project overviews for one org.
+
+    Provider failures never raise; ``LeaseLost`` from a worker fence does. The note,
+    its edges and the state row land together, under a per-project lock, and only if
+    the contributor set and the prior article are still what the model read.
+    """
     now = now or datetime.now(UTC)
     stats = OverviewStats(orgs=[org_id])
+    publish = fence or plain_fence(store)
     state = store.overview_state(org_id)
     written = 0
 
@@ -381,8 +399,11 @@ def refresh_org_overviews(
                 stats.skipped_unchanged += 1
                 continue  # the work has not changed — NO MODEL CALL
             if st.state == "failed" and st.attempts >= config.overview_max_attempts:
-                store.mark_overview_abandoned(
-                    org_id, project, detail="attempts exhausted"
+                publish(
+                    org_id, f"overview:{project}:abandon",
+                    lambda db, p=project: store.mark_overview_abandoned(
+                        org_id, p, detail="attempts exhausted", db=db
+                    ),
                 )
                 stats.abandoned += 1
                 continue
@@ -391,9 +412,11 @@ def refresh_org_overviews(
         if prior is not None and prior.source == NoteSource.human:
             # A human wrote this description. It wins, permanently — and
             # recording the hash means we never even price the call again.
-            store.mark_overview_done(
-                org_id, project, contributors_hash=digest,
-                note_id=prior.id, state="human_held",
+            publish(
+                org_id, f"overview:{project}:human",
+                lambda db, p=project, h=digest, nid=prior.id: store.mark_overview_done(
+                    org_id, p, contributors_hash=h, note_id=nid, state="human_held", db=db
+                ),
             )
             stats.skipped_human += 1
             continue
@@ -410,52 +433,108 @@ def refresh_org_overviews(
             return stats  # defer the whole org; retry next interval
         except Exception as exc:  # noqa: BLE001 - a bad call must not kill the pass
             _log.exception("overview: model call failed for %s/%s", org_id, project)
-            store.record_overview_failure(org_id, project, detail=str(exc))
+            failure = str(exc)
+            publish(
+                org_id, f"overview:{project}:failed",
+                lambda db, p=project, why=failure: store.record_overview_failure(
+                    org_id, p, detail=why, db=db
+                ),
+            )
             stats.failed += 1
             continue
 
         data = extract_json(raw)
         if not data:
-            store.record_overview_failure(org_id, project, detail="no JSON in response")
+            publish(
+                org_id, f"overview:{project}:failed",
+                lambda db, p=project: store.record_overview_failure(
+                    org_id, p, detail="no JSON in response", db=db
+                ),
+            )
             stats.failed += 1
             continue
+
+        def still_current(db: DBSession, p: str, h: str, read: KnowledgeNote | None) -> str:
+            """Re-check under the project lock. Returns '' when the inputs still hold."""
+            store.lock_overview_project(db, org_id, p)
+            fresh = contributing_compactions(
+                store, org_id, p, limit=config.overview_session_limit, db=db
+            )
+            if contributors_hash(fresh) != h:
+                return _STALE
+            head = _current_overview(store, org_id, p, db=db)
+            if head is not None and head.source == NoteSource.human:
+                store.mark_overview_done(
+                    org_id, p, contributors_hash=h, note_id=head.id, state="human_held",
+                    db=db,
+                )
+                return "human_held"
+            if head != read:
+                return _STALE  # another job or a person published first
+            return ""
+
         if data.get("insufficient"):
             # Record the hash so this does not retry until new work lands.
-            store.mark_overview_done(
-                org_id, project, contributors_hash=digest,
-                note_id=prior.id if prior else "", state="insufficient",
-            )
-            stats.insufficient += 1
+            def settle_thin(db: DBSession, p=project, h=digest, read=prior) -> str:
+                blocked = still_current(db, p, h, read)
+                if blocked:
+                    return blocked
+                store.mark_overview_done(
+                    org_id, p, contributors_hash=h,
+                    note_id=read.id if read else "", state="insufficient", db=db,
+                )
+                return "insufficient"
+
+            outcome = publish(org_id, f"overview:{project}:done", settle_thin)
+            if outcome in ("insufficient", ALREADY_PUBLISHED):
+                stats.insufficient += 1
+            elif outcome == "human_held":
+                stats.skipped_human += 1
             continue
 
         note = build_overview_note(
             data, prior=prior, comps=comps, org_id=org_id, project=project, now=now
         )
         if note is None:
-            store.record_overview_failure(org_id, project, detail="unusable payload")
+            publish(
+                org_id, f"overview:{project}:failed",
+                lambda db, p=project: store.record_overview_failure(
+                    org_id, p, detail="unusable payload", db=db
+                ),
+            )
             stats.failed += 1
             continue
 
+        def land(
+            db: DBSession, p=project, h=digest, read=prior, article=note
+        ) -> str:
+            store.lock_wiki_project(org_id, db=db, exclusive=read is None)
+            blocked = still_current(db, p, h, read)
+            if blocked:
+                return blocked
+            if not store.wiki_sources_present(org_id, article.evidence, db=db):
+                return _STALE
+            if read is None:
+                store.insert_note(article, db=db)
+            else:
+                store.lock_live_note(read.id, org_id, expected=read, db=db)
+                store.supersede_note(read.id, article, org_id, db=db)  # append-only chain
+            store.add_edges(org_id, entity_edges(article), db=db)
+            store.mark_overview_done(
+                org_id, p, contributors_hash=h, note_id=article.id, db=db
+            )
+            return "written"
+
         try:
-            with store.transaction() as db:
-                store.lock_wiki_project(org_id, db=db, exclusive=prior is None)
-                if not store.wiki_sources_present(org_id, note.evidence, db=db):
-                    continue
-                if prior is None:
-                    if _current_overview(store, org_id, project, db=db) is not None:
-                        continue
-                    store.insert_note(note, db=db)
-                else:
-                    store.lock_live_note(prior.id, org_id, expected=prior, db=db)
-                    store.supersede_note(prior.id, note, org_id, db=db)
-                store.add_edges(org_id, entity_edges(note), db=db)
-                store.mark_overview_done(
-                    org_id, project, contributors_hash=digest, note_id=note.id, db=db
-                )
+            outcome = publish(org_id, f"overview:{project}:done", land)
         except (StaleNoteError, NoteNotFoundError, OrgNotFoundError):
-            continue  # A later pass can reconsider the current article.
-        stats.written += 1
-        written += 1
+            continue  # rolled back: a later pass can reconsider the current article
+        if outcome in ("written", ALREADY_PUBLISHED):
+            stats.written += 1
+            written += 1
+        elif outcome == "human_held":
+            stats.skipped_human += 1
+        # _STALE: inputs moved during the call; the next pass re-reads and retries.
 
     return stats
 
@@ -480,15 +559,17 @@ def run_overview_pass(
     provider_for: Callable[[str], LLMProvider],
     *,
     now: datetime | None = None,
+    fence: Fence | None = None,
 ) -> OverviewStats:
-    """One whole-pass sweep across every org. Never raises."""
+    """One whole-pass sweep across every org."""
     total = OverviewStats()
     remaining = config.overview_max_per_pass
     for org in store.list_orgs():
         if remaining <= 0:
             break
         stats = refresh_org_overviews(
-            store, provider_for(org.id), config, org_id=org.id, limit=remaining, now=now
+            store, provider_for(org.id), config, org_id=org.id, limit=remaining, now=now,
+            fence=fence,
         )
         total.written += stats.written
         total.skipped_unchanged += stats.skipped_unchanged
@@ -501,6 +582,29 @@ def run_overview_pass(
             total.orgs.append(org.id)
         remaining -= stats.written
     return total
+
+
+def run_overview_job(
+    lease: JobLease, store: ServerStore, config: ServerConfig, blobs: ObjectStore
+) -> dict[str, int]:
+    """Worker handler for ``overview``: the periodic sweep or one org's one-shot."""
+    from .jobs import open_queue
+    from .llm import make_consolidate_provider, make_provider
+
+    inner = (
+        make_consolidate_provider(config) if config.enable_project_overview
+        else make_provider(config)
+    )
+    provider_for = overview_provider_for(store, config, inner)
+    fence = lease_fence(store, open_queue(store.engine), lease)
+    if lease.org_id is None:
+        stats = run_overview_pass(store, config, provider_for, fence=fence)
+    else:
+        stats = refresh_org_overviews(
+            store, provider_for(lease.org_id), config, org_id=lease.org_id,
+            limit=max(1, config.overview_max_per_pass), fence=fence,
+        )
+    return {key: value for key, value in vars(stats).items() if isinstance(value, int)}
 
 
 __all__ = [
@@ -516,5 +620,6 @@ __all__ = [
     "contributors_hash",
     "overview_provider_for",
     "refresh_org_overviews",
+    "run_overview_job",
     "run_overview_pass",
 ]
