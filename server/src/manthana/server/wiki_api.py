@@ -227,6 +227,11 @@ def mount_wiki_api(
             "actor": sess.actor,
             "author": sess.author,
             "can_switch_org": sess.org_id is None,
+            # Drawn from server authority, so the client never offers a control the
+            # server would refuse: a legacy shared token reads but does not write.
+            "can_teach": not sess.read_only,
+            "can_manage": not sess.read_only and sess.role in ("admin", "founder"),
+            "can_link": sess.user_id is not None,
             "orgs": [o.id for o in store.list_orgs()] if sess.org_id is None else [org_id],
             "total_notes": len(live),
         }

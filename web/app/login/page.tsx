@@ -5,31 +5,24 @@
  *
  * There used to be two — a server-rendered `/ui/login` with the Google button and
  * this one with the token box — set against the same cookie and drifting apart.
- * Now: Google first, because that is the path almost everyone should take, and the
- * token box below it for the operator's admin token and the engineer wiki logins
+ * Now: the configured providers (Google, Slack) first, because that is the path
+ * almost everyone should take, and the token box below it for the operator's admin token and the engineer wiki logins
  * minted before self-serve existed.
  *
  * WHERE YOU LAND depends on who you are. The login response carries the role, so
  * founders and the operator go to the console and engineers go to the wiki —
  * rather than everyone landing somewhere generic and being bounced.
  *
- * The Google button is drawn only when the deployment actually has an OAuth
+ * A provider button is drawn only when the deployment actually has its OAuth
  * client. A self-hosted server has none, and a button that 404s is worse than no
  * button.
  */
 
 import { useState } from 'react'
 import useSWR from 'swr'
-import { GoogleButton, Muted, SignupShell } from '@/components/signup/Shell'
-import { ApiError, post } from '@/lib/api'
-
-type PublicConfig = { signup_enabled: boolean }
-
-const publicConfigFetcher = async (path: string): Promise<PublicConfig> => {
-  const resp = await fetch(path, { headers: { accept: 'application/json' } })
-  if (!resp.ok) throw new ApiError(resp.status, resp.statusText)
-  return resp.json()
-}
+import { Muted, ProviderButtons, SignupShell } from '@/components/signup/Shell'
+import { ApiError, post, publicConfigFetcher } from '@/lib/api'
+import type { PublicConfig } from '@/lib/types'
 
 /** Engineers hold a wiki login; everyone else manages the org. */
 function landingFor(role: string): string {
@@ -66,9 +59,9 @@ export default function LoginPage() {
     <SignupShell>
       <h2 className="first">Sign in</h2>
 
-      {config?.signup_enabled && (
+      {config?.signup_enabled && config.providers.length > 0 && (
         <>
-          <GoogleButton />
+          <ProviderButtons providers={config.providers} />
           <Muted>We only ever read your name and email address.</Muted>
           <div className="or-rule">or use a token</div>
         </>

@@ -846,6 +846,11 @@ button:disabled {
 
 /* "or use a token" — a labelled rule, not a heading: it separates two ways of
    doing the same thing rather than starting a new section. */
+.provider-buttons {
+  display: grid;
+  gap: 8px;
+}
+
 .or-rule {
   display: flex;
   align-items: center;

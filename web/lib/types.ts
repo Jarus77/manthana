@@ -161,12 +161,23 @@ export interface Section {
   notes: Note[]
 }
 
+/** Unauthenticated: which sign-in controls this deployment can actually honour. */
+export interface PublicConfig {
+  signup_enabled: boolean
+  providers: ('google' | 'slack')[]
+}
+
 export interface Me {
   role: 'admin' | 'founder' | 'engineer'
   org_id: string
   actor: string | null
   author: string
   can_switch_org: boolean
+  /** Server authority, not a role guess: a shared legacy token reads only. */
+  can_teach: boolean
+  can_manage: boolean
+  /** Signed in as a named person, so another provider can be linked. */
+  can_link: boolean
   orgs: string[]
   total_notes: number
 }

@@ -76,6 +76,45 @@ export function GoogleButton({ invite }: { invite?: string }) {
   )
 }
 
+/** Slack's button: the same progressive treatment as Google's, its own mark. */
+export function SlackButton({ invite }: { invite?: string }) {
+  const href = invite ? `/ui/auth/slack?invite=${encodeURIComponent(invite)}` : '/ui/auth/slack'
+  return (
+    <a href={href} className="button button-progressive button-wide">
+      <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden>
+        <path fill="currentColor" d="M3.8 11.4a1.9 1.9 0 1 1-1.9-1.9h1.9v1.9Zm.95 0a1.9 1.9 0 0 1 3.8 0v4.7a1.9 1.9 0 1 1-3.8 0v-4.7Z" />
+        <path fill="currentColor" opacity=".85" d="M6.65 3.8a1.9 1.9 0 1 1 1.9-1.9v1.9h-1.9Zm0 .95a1.9 1.9 0 0 1 0 3.8H1.9a1.9 1.9 0 1 1 0-3.8h4.75Z" />
+        <path fill="currentColor" opacity=".7" d="M14.2 6.65a1.9 1.9 0 1 1 1.9 1.9h-1.9v-1.9Zm-.95 0a1.9 1.9 0 0 1-3.8 0V1.9a1.9 1.9 0 1 1 3.8 0v4.75Z" />
+        <path fill="currentColor" opacity=".9" d="M11.35 14.2a1.9 1.9 0 1 1-1.9 1.9v-1.9h1.9Zm0-.95a1.9 1.9 0 0 1 0-3.8h4.75a1.9 1.9 0 1 1 0 3.8h-4.75Z" />
+      </svg>
+      Sign in with Slack
+    </a>
+  )
+}
+
+export type Provider = 'google' | 'slack'
+
+/**
+ * Every sign-in button this deployment actually supports, in a fixed order. The
+ * server lists only providers with a configured client, so none of these 404s,
+ * and an invitation code rides along whichever one the person picks.
+ */
+export function ProviderButtons({
+  providers,
+  invite,
+}: {
+  providers: readonly Provider[]
+  invite?: string
+}) {
+  if (providers.length === 0) return null
+  return (
+    <div className="provider-buttons">
+      {providers.includes('google') && <GoogleButton invite={invite} />}
+      {providers.includes('slack') && <SlackButton invite={invite} />}
+    </div>
+  )
+}
+
 export function Muted({ children }: { children: React.ReactNode }) {
   return <p className="signup-muted">{children}</p>
 }

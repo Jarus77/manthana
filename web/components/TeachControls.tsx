@@ -10,10 +10,11 @@
  * again — because the bad revision stays on the record either way.
  */
 
+import useSWR from 'swr'
 import { useRouter } from 'next/navigation'
 import { useState } from 'react'
-import { ApiError, post } from '@/lib/api'
-import type { Note } from '@/lib/types'
+import { ApiError, fetcher, post } from '@/lib/api'
+import type { Me, Note } from '@/lib/types'
 
 function useAction(onDone: () => void) {
   const [busy, setBusy] = useState(false)
@@ -35,6 +36,20 @@ function useAction(onDone: () => void) {
 }
 
 export function TeachControls({ note, onChanged }: { note: Note; onChanged: () => void }) {
+  const { data: me } = useSWR<Me>('/me', fetcher)
+  if (me && !me.can_teach) {
+    // A shared legacy token can read the wiki but the server refuses its edits,
+    // so offer the way to become a named editor instead of buttons that fail.
+    return (
+      <p className="subtle">
+        To correct or confirm this entry, <a href="/login">sign in as yourself</a>.
+      </p>
+    )
+  }
+  return <TeachForm note={note} onChanged={onChanged} />
+}
+
+function TeachForm({ note, onChanged }: { note: Note; onChanged: () => void }) {
   const router = useRouter()
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState(note.title)

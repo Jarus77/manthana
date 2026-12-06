@@ -439,7 +439,11 @@ def _create_app(
         client cannot tell a deployment with Google sign-in from one without, and a
         self-hosted server would render a button that 404s.
         """
-        return {"signup_enabled": config.enable_self_serve_signup}
+        return {
+            "signup_enabled": config.enable_self_serve_signup,
+            # Only providers with a configured client, so no button ever 404s.
+            "providers": list(config.signin_providers),
+        }
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

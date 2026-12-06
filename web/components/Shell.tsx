@@ -18,9 +18,10 @@
 
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
+import { useState } from 'react'
 import useSWR from 'swr'
-import { fetcher, post } from '@/lib/api'
-import type { Me } from '@/lib/types'
+import { fetcher, post, publicConfigFetcher } from '@/lib/api'
+import type { Me, PublicConfig } from '@/lib/types'
 
 const NAV = [
   { href: '/home', label: 'Main page' },
@@ -85,6 +86,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         {me && (
           <div className="nav-portal">
             <div className="nav-label">{me.actor ?? me.role}</div>
+            {me.can_link && <LinkProviders />}
             <a
               className="nav-link"
               href="#"
@@ -104,5 +106,54 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <div className="content">{children}</div>
       </div>
     </div>
+  )
+}
+
+/**
+ * Add a second way to sign in (Slack next to Google, or the reverse). The server
+ * starts the provider's consent flow and returns its URL; the browser goes there
+ * and comes back already linked to the same person.
+ */
+function LinkProviders() {
+  const { data: config } = useSWR<PublicConfig>('/ui/api/config', publicConfigFetcher, {
+    revalidateOnFocus: false,
+    shouldRetryOnError: false,
+  })
+  const [error, setError] = useState('')
+  const providers = config?.providers ?? []
+  if (providers.length < 2) return null
+
+  async function link(provider: 'google' | 'slack') {
+    setError('')
+    try {
+      const resp = await fetch(`/ui/api/identities/${provider}/link`, {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+      })
+      if (!resp.ok) throw new Error(await resp.text())
+      const { url } = (await resp.json()) as { url: string }
+      window.location.href = url
+    } catch {
+      setError('Could not start linking. Please try again.')
+    }
+  }
+
+  return (
+    <>
+      {providers.map((provider) => (
+        <a
+          key={provider}
+          className="nav-link"
+          href="#"
+          onClick={(e) => {
+            e.preventDefault()
+            void link(provider)
+          }}
+        >
+          Link {provider === 'google' ? 'Google' : 'Slack'} sign-in
+        </a>
+      ))}
+      {error && <div className="nav-label">{error}</div>}
+    </>
   )
 }

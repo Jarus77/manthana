@@ -73,8 +73,8 @@ export default function LandingPage() {
         </p>
 
         <p>
-          <a className="button button-progressive" href="/ui/auth/google">
-            Sign in with Google
+          <a className="button button-progressive" href="/login">
+            Sign in
           </a>{' '}
           <span className="faint">Creates your organization. About a minute.</span>
         </p>
@@ -232,8 +232,8 @@ export default function LandingPage() {
           looks like written down. Invite the team once it is worth reading.
         </p>
         <p>
-          <a className="button button-progressive" href="/ui/auth/google">
-            Sign in with Google
+          <a className="button button-progressive" href="/login">
+            Sign in
           </a>
         </p>
 

@@ -25,10 +25,58 @@ type Welcome = {
   org_id: string
   org_name: string
   install_line: string
-  setup_line: string
-  join_url: string
   invite_days: number
   session_days: number
+}
+
+type Invite = Welcome & { setup_line: string; join_url: string }
+
+/**
+ * The invite is a credential, so it is created on a click (an audited POST) rather
+ * than fetched whenever this page happens to load.
+ */
+function InviteSection({ installLine, inviteDays }: { installLine: string; inviteDays: number }) {
+  const [invite, setInvite] = useState<Invite | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+
+  async function show() {
+    setBusy(true)
+    setFailed(false)
+    try {
+      setInvite(await signupPost<Invite>('/welcome'))
+    } catch {
+      setFailed(true)
+    }
+    setBusy(false)
+  }
+
+  if (!invite) {
+    return (
+      <>
+        <p>
+          Two lines on their laptop, no account to create. The invite is good for {inviteDays}{' '}
+          days.
+        </p>
+        <button type="button" className="button button-progressive" onClick={show} disabled={busy}>
+          {busy ? 'Creating invite…' : 'Show the invite'}
+        </button>
+        {failed && <div className="error-box">Could not create the invite. Please try again.</div>}
+      </>
+    )
+  }
+  return (
+    <>
+      <p>Send these two lines to your engineers:</p>
+      <CopyBlock value={`${installLine}\n${invite.setup_line}`} />
+      <h2>2 · Or invite them in a browser</h2>
+      <p>
+        The same invite, for anyone who wants to read and correct the team&rsquo;s shared
+        context without installing anything.
+      </p>
+      <CopyBlock value={invite.join_url} />
+    </>
+  )
 }
 
 function ApiTokenSection({ sessionDays }: { sessionDays: number }) {
@@ -86,7 +134,7 @@ export default function WelcomePage() {
     // 401 means no session, 403 means an engineer landed here — neither is an
     // error worth explaining, so send them where they belong.
     if (typeof window !== 'undefined') {
-      window.location.href = error.status === 403 ? '/home' : '/ui/login'
+      window.location.href = error.status === 403 ? '/home' : '/login'
     }
     return null
   }
@@ -107,18 +155,7 @@ export default function WelcomePage() {
       </p>
 
       <h2>1 · Send this to your engineers</h2>
-      <p>
-        Two lines on their laptop — no account to create, nothing to set up. This invite is
-        good for {data.invite_days} days.
-      </p>
-      <CopyBlock value={`${data.install_line}\n${data.setup_line}`} />
-
-      <h2>2 · Or invite them in a browser</h2>
-      <p>
-        The same invite, for anyone who wants to read and correct the team&rsquo;s shared
-        context without installing anything.
-      </p>
-      <CopyBlock value={data.join_url} />
+      <InviteSection installLine={data.install_line} inviteDays={data.invite_days} />
 
       <h2>3 · Connect Claude Code or scripts</h2>
       <ApiTokenSection sessionDays={data.session_days} />

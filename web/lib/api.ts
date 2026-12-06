@@ -1,3 +1,4 @@
+import type { PublicConfig } from './types'
 /**
  * Same-origin fetch wrapper for the wiki API.
  *
@@ -115,4 +116,14 @@ export function qs(params: Record<string, string | number | undefined | null>): 
     ([, v]) => v !== undefined && v !== null && v !== '',
   )
   return pairs.length ? `?${new URLSearchParams(pairs.map(([k, v]) => [k, String(v)]))}` : ''
+}
+
+/**
+ * The unauthenticated deployment config. A failure only hides sign-in buttons —
+ * the token box still works — so it is never surfaced as an error.
+ */
+export const publicConfigFetcher = async (path: string): Promise<PublicConfig> => {
+  const resp = await fetch(path, { headers: { accept: 'application/json' } })
+  if (!resp.ok) throw new ApiError(resp.status, resp.statusText)
+  return resp.json()
 }

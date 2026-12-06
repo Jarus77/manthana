@@ -5,16 +5,17 @@
  *
  * The link a founder shares with someone whose email domain cannot identify their
  * org — anyone on a personal address. The code is only checked for shape here; it
- * is consumed atomically on the other side of Google, once there is a verified
+ * is consumed atomically after sign-in (Google or Slack), once there is a verified
  * identity to attach it to.
  */
 
 import { useSearchParams } from 'next/navigation'
 import { Suspense } from 'react'
 import useSWR from 'swr'
-import { GoogleButton, Muted, SignupShell } from '@/components/signup/Shell'
+import { Muted, ProviderButtons, SignupShell } from '@/components/signup/Shell'
 import { Loading } from '@/components/Loader'
-import { ApiError, signupFetcher, qs } from '@/lib/api'
+import { ApiError, publicConfigFetcher, signupFetcher, qs } from '@/lib/api'
+import type { PublicConfig } from '@/lib/types'
 
 function JoinBody() {
   const code = useSearchParams().get('code') ?? ''
@@ -23,6 +24,10 @@ function JoinBody() {
     signupFetcher,
     { revalidateOnFocus: false, shouldRetryOnError: false },
   )
+  const { data: config } = useSWR<PublicConfig>('/ui/api/config', publicConfigFetcher, {
+    revalidateOnFocus: false,
+    shouldRetryOnError: false,
+  })
 
   if (!code || error) {
     return (
@@ -50,7 +55,8 @@ function JoinBody() {
         You&rsquo;ll get their team wiki — what everyone is working on, and what the team has
         learned. Sign in to accept.
       </p>
-      <GoogleButton invite={code} />
+      {/* The invitation code survives whichever provider the person picks. */}
+      <ProviderButtons providers={config?.providers ?? []} invite={code} />
       <Muted>We only ever read your name and email address.</Muted>
     </>
   )
