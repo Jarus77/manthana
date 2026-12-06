@@ -612,8 +612,8 @@ def consolidate_org(
         since = _iso(base - timedelta(days=_GRAPH_WINDOW_DAYS))
 
         def refresh(db: DBSession) -> None:
-            comps = store.query_compactions(org_id=org_id, since=since)
-            live = store.query_notes(org_id, exclude_superseded=True)
+            comps = store.query_compactions(org_id=org_id, since=since, db=db)
+            live = store.query_notes(org_id, exclude_superseded=True, db=db)
             store.add_edges(org_id, cooccurrence_edges(comps, live), db=db)
 
         try:

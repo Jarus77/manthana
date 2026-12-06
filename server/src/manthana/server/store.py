@@ -220,6 +220,15 @@ class ServerStore:
             yield session
 
     @contextmanager
+    def _read(self, db: DBSession | None) -> Iterator[DBSession]:
+        """Read in the caller's transaction when given one, else in a short session."""
+        if db is None:
+            with DBSession(self._engine) as session:
+                yield session
+        else:
+            yield db
+
+    @contextmanager
     def _write(self, db: DBSession | None) -> Iterator[DBSession]:
         if db is None:
             with self.transaction() as session:
@@ -1021,8 +1030,9 @@ class ServerStore:
         since: str | None = None,
         until: str | None = None,
         limit: int | None = None,
+        db: DBSession | None = None,
     ) -> list[BaseCompaction]:
-        with DBSession(self._engine) as db:
+        with self._read(db) as db:
             stmt = (
                 select(ReleasedCompactionRow)
                 .where(ReleasedCompactionRow.org_id == org_id)
@@ -1420,6 +1430,7 @@ class ServerStore:
         until: str | None = None,
         exclude_superseded: bool = True,
         limit: int | None = None,
+        db: DBSession | None = None,
     ) -> list[KnowledgeNote]:
         """Live notes for an org, newest-updated first. ``exclude_superseded``
         (the default) returns only current versions — history is fetched
@@ -1429,7 +1440,7 @@ class ServerStore:
         ``query_compactions``: it is what makes all-time cursor pagination work
         on the wiki's browse-by-kind pages, where ``since``-windowing would hide
         everything older than the feed window."""
-        with DBSession(self._engine) as db:
+        with self._read(db) as db:
             stmt = select(KnowledgeNoteRow).where(KnowledgeNoteRow.org_id == org_id)
             if kind is not None:
                 stmt = stmt.where(KnowledgeNoteRow.kind == kind)
@@ -1515,6 +1526,15 @@ class ServerStore:
             db.delete(row)
             return True
 
+    def lock_overview_project(self, db: DBSession, org_id: str, project: str) -> None:
+        """Serialize overview publication for one project, even before it has any
+        state row. SQLite writers are already serialized by BEGIN IMMEDIATE."""
+        if self.engine.dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"overview:{_pk(org_id, project)}"},
+            )
+
     def mark_overview_done(
         self,
         org_id: str,
@@ -1523,8 +1543,9 @@ class ServerStore:
         contributors_hash: str,
         note_id: str = "",
         state: str = "done",
+        db: DBSession | None = None,
     ) -> None:
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 ProjectOverviewStateRow(
                     id=_pk(org_id, project),
@@ -1539,10 +1560,12 @@ class ServerStore:
                 )
             )
 
-    def record_overview_failure(self, org_id: str, project: str, *, detail: str) -> int:
+    def record_overview_failure(
+        self, org_id: str, project: str, *, detail: str, db: DBSession | None = None
+    ) -> int:
         """Bump the attempt counter. Returns the new count so the caller can
         decide to abandon — bounded retries, same posture as enrichment."""
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             attempts = (row.attempts if row else 0) + 1
             db.merge(
@@ -1560,8 +1583,10 @@ class ServerStore:
             )
             return attempts
 
-    def mark_overview_abandoned(self, org_id: str, project: str, *, detail: str) -> None:
-        with self.transaction() as db:
+    def mark_overview_abandoned(
+        self, org_id: str, project: str, *, detail: str, db: DBSession | None = None
+    ) -> None:
+        with self._write(db) as db:
             row = db.get(ProjectOverviewStateRow, _pk(org_id, project))
             db.merge(
                 ProjectOverviewStateRow(
