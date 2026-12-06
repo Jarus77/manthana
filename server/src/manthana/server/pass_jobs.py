@@ -14,9 +14,11 @@ HANDLERS: dict[str, Handler] = {}
 
 
 def _register_builtin_handlers() -> None:
+    from .consolidate import run_consolidate_job
     from .enrich.enricher import run_enrich_job
 
     HANDLERS.setdefault("enrich", run_enrich_job)
+    HANDLERS.setdefault("consolidate", run_consolidate_job)
 
 
 _register_builtin_handlers()

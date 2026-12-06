@@ -56,6 +56,7 @@ from manthana.schemas import (
     body_char_cap,
 )
 
+from ..fencing import ALREADY_PUBLISHED, lease_fence, plain_fence
 from ..metering import MeteredProvider, QuotaExceededError
 from .coerce import as_friction, as_outcome, extract_json, merge_files, str_list
 from .prompt import PROMPT_VERSION, build_prompt
@@ -66,41 +67,15 @@ if TYPE_CHECKING:
     from sqlmodel import Session as DBSession
 
     from ..config import ServerConfig
-    from ..jobs import JobLease, JobQueue
+    from ..fencing import Fence
+    from ..jobs import JobLease
     from ..llm import LLMProvider
     from ..storage import ObjectStore
     from ..store import ServerStore
 
-    # fence(org_id, item_key, effect) runs effect(db) in one transaction and returns
-    # its result, or ALREADY_PUBLISHED when this job published that item before.
-    Fence = Callable[[str, str, Callable[[DBSession], object]], object]
 
 _log = logging.getLogger(__name__)
 
-ALREADY_PUBLISHED = object()
-
-
-def plain_fence(store: ServerStore) -> Fence:
-    """Direct Python callers: one transaction per item, no lease."""
-
-    def fence(org_id: str, item_key: str, effect: Callable[[DBSession], object]) -> object:
-        with store.transaction() as db:
-            return effect(db)
-
-    return fence
-
-
-def lease_fence(store: ServerStore, queue: JobQueue, lease: JobLease) -> Fence:
-    """Worker callers: publish only while this worker owns the lease, at most once
-    per item. A redelivered job skips items it already published."""
-
-    def fence(org_id: str, item_key: str, effect: Callable[[DBSession], object]) -> object:
-        with store.transaction() as db:
-            if not queue.record_receipt(db, lease, item_key, org_id=org_id):
-                return ALREADY_PUBLISHED
-            return effect(db)
-
-    return fence
 
 # Enrichment preserves the digest's concrete subclass (it merges fields onto a
 # copy), so callers keep their EngineeringCompaction rather than widening to the

@@ -47,15 +47,22 @@ from manthana.skills.embed import Embedder, default_embedder
 from manthana.skills.retrieval import rank_scored
 
 from .enrich.coerce import extract_json, str_list
+from .fencing import ALREADY_PUBLISHED, lease_fence, plain_fence
 from .graph import cooccurrence_edges, entity_edges
+from .jobs import LeaseLost
 from .metering import MeteredProvider, QuotaExceededError
 from .vectors import ensure_note_vectors
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlmodel import Session as DBSession
+
     from .config import ServerConfig
+    from .fencing import Fence
+    from .jobs import JobLease
     from .llm import LLMProvider
+    from .storage import ObjectStore
     from .store import ServerStore
 
 _log = logging.getLogger(__name__)
@@ -499,18 +506,30 @@ def consolidate_org(
     limit: int,
     embedder: Embedder | None = None,
     now: datetime | None = None,
+    fence: Fence | None = None,
 ) -> ConsolidateStats:
-    """Consolidate up to ``limit`` enriched digests for one org. Never raises."""
+    """Consolidate up to ``limit`` enriched digests for one org.
+
+    Provider and parse failures never raise. ``LeaseLost`` from a worker fence does.
+    Each digest's notes, edges and marker land in one transaction, and only if the
+    digest and every note the model read are still exactly as they were.
+    """
     now = now or datetime.now(UTC)
     stats = ConsolidateStats(orgs=[org_id])
     embedder = embedder or default_embedder()
+    publish = fence or plain_fence(store)
     meta = store.consolidation_meta(org_id)
 
     for compaction in store.list_unconsolidated(org_id, limit=limit):
         state = meta.get(compaction.id)
         if state is not None and state.attempts >= max(1, config.consolidate_max_attempts):
-            store.mark_consolidation_abandoned(
-                org_id, compaction.id, detail=f"gave up after {state.attempts} attempts"
+            publish(
+                org_id, f"consolidate:{compaction.id}:abandon",
+                lambda db, cid=compaction.id, n=state.attempts: (
+                    store.mark_consolidation_abandoned(
+                        org_id, cid, detail=f"gave up after {n} attempts", db=db
+                    )
+                ),
             )
             stats.abandoned += 1
             continue
@@ -528,51 +547,79 @@ def consolidate_org(
             stats.quota_blocked += 1
             return stats
         except Exception as exc:  # noqa: BLE001 - provider failure must not kill the batch
-            store.record_consolidation_failure(
-                org_id, compaction.id, detail=f"{type(exc).__name__}: {exc}"
+            failure = f"{type(exc).__name__}: {exc}"
+            publish(
+                org_id, f"consolidate:{compaction.id}:failed",
+                lambda db, cid=compaction.id, why=failure: store.record_consolidation_failure(
+                    org_id, cid, detail=why, db=db
+                ),
             )
             stats.failed += 1
             continue
 
         data = extract_json(raw)
         if not data:
-            store.record_consolidation_failure(
-                org_id, compaction.id, detail="model returned no JSON object"
+            publish(
+                org_id, f"consolidate:{compaction.id}:failed",
+                lambda db, cid=compaction.id: store.record_consolidation_failure(
+                    org_id, cid, detail="model returned no JSON object", db=db
+                ),
             )
             stats.failed += 1
             continue
 
         plan = apply_verdicts(compaction, candidates, data, org_id=org_id, now=now)
-        for note in plan.upserts:
-            store.upsert_note(note)
-        for old_id, new_version in plan.supersedes:
-            store.supersede_note(old_id, new_version, org_id)
         # Phase 2: every note this pass touched gets `mentions` edges to the
         # files/libraries/concepts it names — the first reader those entity
         # lists have ever had.
         for note in [*plan.upserts, *(nv for _old, nv in plan.supersedes)]:
             plan.edges.extend(entity_edges(note))
-        store.add_edges(org_id, plan.edges)
-        store.mark_consolidated(org_id, compaction.id)
+
+        def land(
+            db: DBSession, source=compaction, read=candidates, writes=plan
+        ) -> bool:
+            # A human edit, purge or another job's result since the model read the
+            # inputs wins: drop this plan, and the next pass re-reads and replans.
+            if not store.consolidation_inputs_current(db, org_id, source, read):
+                return False
+            for note in writes.upserts:
+                store.upsert_note(note, db=db)
+            for old_id, new_version in writes.supersedes:
+                store.supersede_note(old_id, new_version, org_id, db=db)
+            store.add_edges(org_id, writes.edges, db=db)
+            store.mark_consolidated(org_id, source.id, db=db)
+            return True
+
+        outcome = publish(org_id, f"consolidate:{compaction.id}:done", land)
+        if outcome is False:
+            continue  # stale inputs: no attempt spent, retried with fresh reads
         stats.consolidated += 1
-        stats.new_notes += plan.new_notes
-        stats.supported += plan.supported
-        stats.disputed += plan.disputed
-        stats.refined += plan.refined
+        if outcome is not ALREADY_PUBLISHED:
+            stats.new_notes += plan.new_notes
+            stats.supported += plan.supported
+            stats.disputed += plan.disputed
+            stats.refined += plan.refined
 
     # Phase 3: refresh the persisted co-occurrence graph once per pass, not per
     # digest — it is a whole-org computation and re-running it inside the loop
     # would be quadratic for no gain. Built by calling the SAME functions the
     # pages render from, so the stored graph cannot drift from what a reader
-    # sees. Best-effort: a graph refresh must never fail a consolidation pass
-    # that has already written real notes.
+    # sees. Read inside the publishing transaction so purged evidence never
+    # comes back as an edge. Best-effort: a graph refresh must never fail a
+    # consolidation pass that has already written real notes.
     if stats.consolidated:
-        try:
-            base = now or datetime.now(UTC)
-            since = _iso(base - timedelta(days=_GRAPH_WINDOW_DAYS))
+        base = now or datetime.now(UTC)
+        since = _iso(base - timedelta(days=_GRAPH_WINDOW_DAYS))
+
+        def refresh(db: DBSession) -> None:
             comps = store.query_compactions(org_id=org_id, since=since)
             live = store.query_notes(org_id, exclude_superseded=True)
-            store.add_edges(org_id, cooccurrence_edges(comps, live))
+            store.add_edges(org_id, cooccurrence_edges(comps, live), db=db)
+
+        try:
+            publish(org_id, "consolidate:cooccurrence", refresh)
+        except LeaseLost:
+            raise
         except Exception:  # noqa: BLE001 - never fail the pass on a graph refresh
             _log.exception("consolidate: co-occurrence graph refresh failed for %s", org_id)
 
@@ -586,6 +633,7 @@ def run_consolidation_pass(
     *,
     embedder: Embedder | None = None,
     now: datetime | None = None,
+    fence: Fence | None = None,
 ) -> ConsolidateStats:
     """One batched pass across every org with enriched-but-unconsolidated
     digests. Bounded per org and whole-pass, exactly like enrichment."""
@@ -605,6 +653,7 @@ def run_consolidation_pass(
             limit=min(per_org, budget),
             embedder=embedder,
             now=now,
+            fence=fence,
         )
         total.consolidated += stats.consolidated
         total.new_notes += stats.new_notes
@@ -634,6 +683,25 @@ def consolidate_provider_for(
     return _for
 
 
+def run_consolidate_job(
+    lease: JobLease, store: ServerStore, config: ServerConfig, blobs: ObjectStore
+) -> dict[str, int]:
+    """Worker handler for ``consolidate``: the periodic pass or one org's one-shot."""
+    from .jobs import open_queue
+    from .llm import make_consolidate_provider
+
+    provider_for = consolidate_provider_for(store, config, make_consolidate_provider(config))
+    fence = lease_fence(store, open_queue(store.engine), lease)
+    if lease.org_id is None:
+        stats = run_consolidation_pass(store, config, provider_for, fence=fence)
+    else:
+        stats = consolidate_org(
+            store, provider_for(lease.org_id), config, org_id=lease.org_id,
+            limit=max(1, config.consolidate_batch_per_org), fence=fence,
+        )
+    return {key: value for key, value in vars(stats).items() if isinstance(value, int)}
+
+
 __all__ = [
     "ApplyPlan",
     "ConsolidateStats",
@@ -642,5 +710,6 @@ __all__ = [
     "consolidate_org",
     "consolidate_provider_for",
     "retrieve_candidates",
+    "run_consolidate_job",
     "run_consolidation_pass",
 ]

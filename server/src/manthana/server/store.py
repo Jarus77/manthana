@@ -1456,13 +1456,15 @@ class ServerStore:
                 stmt = stmt.limit(limit)
             return [KnowledgeNote.model_validate(row.data) for row in db.exec(stmt)]
 
-    def supersede_note(self, old_id: str, new_note: KnowledgeNote, org_id: str) -> None:
+    def supersede_note(
+        self, old_id: str, new_note: KnowledgeNote, org_id: str, *, db: DBSession | None = None
+    ) -> None:
         """Insert the new version and retire the old one in ONE transaction, so a
         crash can never leave two live versions of the same claim. Append-only:
         the old row survives with ``status="superseded"`` + a forward pointer."""
         if new_note.supersedes != old_id:
             new_note = new_note.model_copy(update={"supersedes": old_id})
-        with self.transaction() as db:
+        with self._write(db) as db:
             old = db.get(KnowledgeNoteRow, _pk(org_id, old_id))
             if old is None:
                 raise ValueError(f"note {old_id} not found in org {org_id}")
@@ -1587,13 +1589,15 @@ class ServerStore:
             return list(db.exec(stmt.limit(limit)))
 
     # ── knowledge graph edges ────────────────────────────────────────────
-    def add_edges(self, org_id: str, edges: list[dict[str, Any]]) -> int:
+    def add_edges(
+        self, org_id: str, edges: list[dict[str, Any]], *, db: DBSession | None = None
+    ) -> int:
         """Upsert typed edges. Idempotent on (org, src, relation, dst), so a
         re-consolidation of the same digest rewrites rather than duplicates."""
         if not edges:
             return 0
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             for e in edges:
                 key = f"{org_id}::{e['src_id']}::{e['relation']}::{e['dst_id']}"
                 db.merge(
@@ -1735,9 +1739,31 @@ class ServerStore:
             if self.list_unconsolidated(org.id, limit=1)
         )
 
-    def mark_consolidated(self, org_id: str, compaction_id: str) -> None:
+    def consolidation_inputs_current(
+        self, db: DBSession, org_id: str, compaction: BaseCompaction, notes: list[KnowledgeNote]
+    ) -> bool:
+        """True when what the model read still matches what is stored: the digest is
+        unchanged, not yet consolidated, and every candidate note is unedited. Read
+        inside the publishing transaction, so a human edit or purge always wins."""
+        row = db.get(ReleasedCompactionRow, _pk(org_id, compaction.id))
+        if row is None or not row.released:
+            return False
+        if CompactionAdapter.validate_python(row.data) != compaction:
+            return False
+        marker = db.get(ConsolidationStateRow, _pk(org_id, compaction.id))
+        if marker is not None and marker.state in ("done", "abandoned"):
+            return False
+        for note in notes:
+            current = db.get(KnowledgeNoteRow, _pk(org_id, note.id))
+            if current is None or KnowledgeNote.model_validate(current.data) != note:
+                return False
+        return True
+
+    def mark_consolidated(
+        self, org_id: str, compaction_id: str, *, db: DBSession | None = None
+    ) -> None:
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             db.merge(
                 ConsolidationStateRow(
                     id=_pk(org_id, compaction_id),
@@ -1749,12 +1775,12 @@ class ServerStore:
             )
 
     def record_consolidation_failure(
-        self, org_id: str, compaction_id: str, *, detail: str = ""
+        self, org_id: str, compaction_id: str, *, detail: str = "", db: DBSession | None = None
     ) -> int:
         """Bump the attempt counter for a compaction that could NOT be
         consolidated. Returns the new count so the caller can abandon it."""
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ConsolidationStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = ConsolidationStateRow(
@@ -1772,11 +1798,11 @@ class ServerStore:
             return row.attempts
 
     def mark_consolidation_abandoned(
-        self, org_id: str, compaction_id: str, *, detail: str
+        self, org_id: str, compaction_id: str, *, detail: str, db: DBSession | None = None
     ) -> None:
         """Terminal: never picked up again (attempts exhausted)."""
         now = _now_iso()
-        with self.transaction() as db:
+        with self._write(db) as db:
             row = db.get(ConsolidationStateRow, _pk(org_id, compaction_id))
             if row is None:
                 row = ConsolidationStateRow(
