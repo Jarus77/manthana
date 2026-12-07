@@ -40,8 +40,8 @@ from manthana.server import ServerStore
 
 NOW = datetime.now(UTC)
 store = ServerStore.open(os.environ["MANTHANA_SERVER_DB_URL"])
-store.create_org("actioneer", "Actioneer")
-store.create_team("actioneer-core", "actioneer", "Core")
+store.create_org("northwind", "Northwind")
+store.create_team("northwind-core", "northwind", "Core")
 
 def comp(cid, project, intent, actor, days):
     at = NOW - timedelta(days=days)
@@ -54,38 +54,38 @@ def comp(cid, project, intent, actor, days):
     )
 
 rows = [
-    ("c1", "pilot-video-ey-inprime",
+    ("c1", "video-inspection-pilot",
      "Evaluate Gemini 2.5 Pro's capability to perform detailed video analysis for three "
-     "financial underwriting tasks", "navyansh@actioneer.com", 0),
+     "warehouse inspection tasks", "priya@northwind.example", 0),
     ("c2", "voice", "Monitor and validate live REST-STT phone call performance",
-     "jarus@actioneer.com", 1),
-    ("c3", "bird-sql", "Sweep the ranker over the dev split", "navyansh@actioneer.com", 2),
-    ("c4", "baby-sentinel", "Wire the eval harness to the new scorer", "suraj@actioneer.com", 3),
-    ("c5", "hdfc-pilot", "Reconcile the statement parser against the golden set",
-     "jarus@actioneer.com", 4),
-    ("c6", "Downloads", "Triage the inbox script", "navyansh@actioneer.com", 40),
+     "arjun@northwind.example", 1),
+    ("c3", "bird-sql", "Sweep the ranker over the dev split", "priya@northwind.example", 2),
+    ("c4", "eval-harness", "Wire the eval harness to the new scorer", "meera@northwind.example", 3),
+    ("c5", "statement-parser", "Reconcile the statement parser against the golden set",
+     "arjun@northwind.example", 4),
+    ("c6", "Downloads", "Triage the inbox script", "priya@northwind.example", 40),
 ]
 for cid, project, intent, actor, days in rows:
-    store.upsert_actor(actor, org_id="actioneer", team_id="actioneer-core",
+    store.upsert_actor(actor, org_id="northwind", team_id="northwind-core",
                        display_name=actor.split("@")[0])
     store.ingest_compaction(comp(cid, project, intent, actor, days),
-                            org_id="actioneer", team_id="actioneer-core")
+                            org_id="northwind", team_id="northwind-core")
 
 store.upsert_note(KnowledgeNote(
-    id="kn-ov-1", org_id="actioneer", kind=NoteKind.project_overview,
-    title="pilot-video-ey-inprime",
+    id="kn-ov-1", org_id="northwind", kind=NoteKind.project_overview,
+    title="video-inspection-pilot",
     body=("## What this is\n\nA pilot project evaluating Gemini 2.5 Pro's capability to "
-          "perform detailed video analysis for three financial underwriting tasks (business "
-          "premises, residential premises, post-disbursement asset verification) using real "
+          "perform detailed video analysis for three warehouse inspection tasks (inventory "
+          "counts, shelf checks, damage reports) using real "
           "video content.\n\n## Current state\n\n"
           "- Integrated the google-genai SDK with Vertex AI authentication.\n"
           "- Tested end-to-end analysis on a 5:26 convenience-store video.\n"
           "- The model returned structured JSON with inventory valuations.\n\n"
           "## Open questions / next steps\n\n"
           "- Does fidelity hold on lower-resolution field footage?\n"),
-    scope="project:pilot-video-ey-inprime",
-    entities=NoteEntities(projects=["pilot-video-ey-inprime"]),
-    evidence=["c1"], actors=["navyansh@actioneer.com"], source=NoteSource.ai,
+    scope="project:video-inspection-pilot",
+    entities=NoteEntities(projects=["video-inspection-pilot"]),
+    evidence=["c1"], actors=["priya@northwind.example"], source=NoteSource.ai,
     status=NoteStatus.candidate, confidence=0.5, version=1,
     change_summary="article created", created_at=NOW, updated_at=NOW,
 ))
@@ -118,7 +118,7 @@ cat <<EOF
   /                    marketing, as a Wikipedia portal
   /console/cost        the charts
   /console/team        forms and copy blocks
-  /projects/pilot-video-ey-inprime    an article with an infobox
+  /projects/video-inspection-pilot    an article with an infobox
 
   Ctrl-C to stop.
 EOF

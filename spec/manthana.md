@@ -141,4 +141,4 @@
 - Skill format: strict Anthropic SKILL.md compatibility vs. generalized superset
 - Success metrics to pre-register before v1: tier-shift percentage without quality loss, skill reuse rate, onboarding time-to-productivity delta, founder-visibility score
 - Data-ownership contract on the org server, separate from code license
-- Design partner identification from IIT Bombay and Actioneer networks
+- Design partner identification from IIT Bombay and founder networks

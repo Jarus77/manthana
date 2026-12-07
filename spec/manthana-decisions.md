@@ -152,7 +152,7 @@ These are catalogued but do not block the first 2,000 lines of code:
 
 - Server authentication and multi-tenancy mechanism (likely JWT + team-scoped tokens; lock before server work begins)
 - Distribution mechanism beyond `pip install` (Homebrew formula, curl one-liner)
-- Design partner identification (need 2-3 startups; IIT Bombay and Actioneer networks as starting point)
+- Design partner identification (need 2-3 startups; IIT Bombay and founder networks as starting point)
 - Local dashboard UI framework (FastAPI-served static HTML+HTMX recommended for v1; can swap to React in v2 if needed)
 - Specific compaction prompt template (will iterate after first 20 real compactions; treat as v0 prompt to refine)
 - Action versioning strategy (semver actions; defer until first action is shipped)

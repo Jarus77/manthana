@@ -631,7 +631,7 @@ The org side now has a browser GUI beyond Swagger `/docs`
   `MockProvider` — covers the auth gate (unauth → redirect, no data), wrong-token
   401, console listing, query rollup/citation, below-k-anon "insufficient", mine
   enqueue, and logout. **115 tests green**; verified live against Postgres (5433):
-  gate → login → console (real `actioneer` org, 4 compactions) → query (real
+  gate → login → console (the pilot org, 4 compactions) → query (real
   rollup `{scribe: 4}`, narrative withheld since the dev server LLM is mock) →
   mine (suppressed at 1 contributor) → logout.
 
@@ -750,7 +750,7 @@ live run returned "insufficient data" despite a *good* narrative: the model
 `id in cited` match found nothing. `founder._match_citations` now splits each
 bracket on commas/whitespace and matches a piece by **exact-or-unique-prefix** —
 an ambiguous prefix (matching >1 id) grounds nothing, so it never grounds to the
-wrong compaction. Live result: the `actioneer` query now returns a grounded,
+wrong compaction. Live result: the pilot org's query now returns a grounded,
 4-citation narrative. Regressions: abbreviated-prefix, comma-grouped, and
 ambiguous-prefix cases (131 tests). The mocks cite short exact ids, which is why
 only a real model surfaced this — a reminder that the deterministic providers
@@ -891,7 +891,7 @@ server + Postgres + MinIO + bucket creation.
   S3 roundtrip via injected client, make_object_store. **148 tests.**
 - **Verified live:** `docker compose up` → server healthy; `/healthz`+`/readyz`+
   `/ui/login` 200; `onboard acme …` minted a token; console shows the persisted
-  `actioneer` org + new `acme` (dockerized server reads the real Postgres).
+  pilot org + new `acme` (dockerized server reads the real Postgres).
 
 ### Part 2 — one-time setup + hands-off operation (2026-06-20)
 
@@ -1682,7 +1682,7 @@ Next: Phase A Terraform bootstrap (blocked on `aws configure`), then Phase C dep
   (ACM + HTTPS + api record) applied after the owner switched GoDaddy NS (email + Vercel records
   replicated + verified BEFORE delegation). **https://api.latentspaces.in live** (503 until server on).
 - **Alert identity corrected:** all alerts → surajprasad@latentspaces.in (Manthana is a latentspaces
-  project; never actioneer.com).
+  project; never a personal employer domain).
 - **Image:** `manthana-server:0.4.1` built arm64 (task def switched to ARM64/Graviton, ~20% cheaper)
   and pushed to ECR. `deploy-aws.yml` (OIDC → ECR → ECS with circuit breaker) committed.
 - **Incident:** binary `.tfplan` files containing generated secrets were pushed to the private infra
