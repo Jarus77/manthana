@@ -4,22 +4,7 @@
 
 Website: **[latentspaces.in](https://latentspaces.in)** · Docs: **[docs.latentspaces.in](https://docs.latentspaces.in)** · Hosted pilot: **[api.latentspaces.in](https://api.latentspaces.in)** · Contributing: **[CONTRIBUTING.md](CONTRIBUTING.md)**
 
-## Where the project is
-
-**Live today (v0.7.9):** a team wiki written from your engineers' Claude Code and Codex sessions, with answers that cite the session behind them.
-
-**Being built:** an open-source AI coworker for teams. People work with it in shared Slack and web threads. It answers with sources, using only what the person asking is allowed to see, and when someone corrects it, the correction becomes a reviewed wiki edit the whole team benefits from.
-
-| Version | What it adds | Status |
-|---|---|---|
-| v0.8 | Accounts and sign-in, permissions and audit, background worker, rooms and threads, staging | In progress (`v0.8-foundation`) |
-| v0.9 | `@Manthana` in Slack, live threads on the web, daily digests | Planned; web UI started (`v0.9-ui`) |
-| v0.10 | Corrections become reviewed wiki edits; Talk and History tabs, follow, notifications | Planned |
-| v0.11–v1.0 | Agent that runs code, connectors, bots and rooms, schedules, Teams/desktop/mobile, SDKs, enterprise | Roadmap |
-
-Full roadmap: [`docs/superpowers/roadmap.md`](docs/superpowers/roadmap.md). Design: [`docs/superpowers/specs/`](docs/superpowers/specs/). Task plans: [`docs/superpowers/plans/`](docs/superpowers/plans/).
-
-## How it works today
+## How it works
 
 Manthana captures the sessions your engineers are already having with Claude Code
 and Codex, distills each finished one into a typed, cited digest, and grows a

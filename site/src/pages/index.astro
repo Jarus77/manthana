@@ -46,24 +46,6 @@ const useCases = [
     a: "The checkout migration. Two engineers spent most of Tuesday on a schema conflict.",
     src: "3 sessions cited",
   },
-  {
-    status: "soon",
-    label: "Coming in v0.9",
-    title: "Stop fixing the same bug twice",
-    line: "When someone starts on a problem a teammate already solved, Manthana says so in the Slack thread.",
-    q: "#payments · Dev: retries are double charging again?",
-    a: "Priya fixed this last Tuesday. Here is her session and the test she added.",
-    src: "Manthana · in Slack",
-  },
-  {
-    status: "soon",
-    label: "Coming in v0.10",
-    title: "Correct it once, everyone gets the fix",
-    line: "Someone corrects an answer in the thread. A teammate approves it and the wiki updates for the whole team.",
-    q: "Mira: cutoff is Thursday 16:00 UTC now, not Friday.",
-    a: "Wiki updated · Release cutoff · approved by Theo",
-    src: "Revision 8",
-  },
 ];
 ---
 
@@ -157,7 +139,6 @@ const useCases = [
         <span class="strip__label">Works with</span>
         <span>Claude Code</span>
         <span>Codex</span>
-        <span class="strip__soon">Slack <small>v0.9</small></span>
         <span>Your own servers</span>
       </div>
     </section>
@@ -261,31 +242,6 @@ const useCases = [
             </ul>
           </div>
         </div>
-      </div>
-    </section>
-
-    <!-- SLACK PREVIEW -->
-    <section class="section" id="slack">
-      <div class="wrap preview">
-        <div class="preview__copy" data-reveal>
-          <p class="tag tag--soon">Coming in v0.9 · design preview</p>
-          <h2>Ask in Slack. Get an answer with sources.</h2>
-          <ul class="ticks">
-            <li>Mention @Manthana in any channel and it answers in the thread.</li>
-            <li>It only uses what the person asking is allowed to see.</li>
-            <li>The same thread opens on the web, with every source one click away.</li>
-          </ul>
-        </div>
-        <figure class="preview__shot" data-reveal>
-          <img
-            src="/media/product/thread.jpg"
-            width="1200"
-            height="921"
-            loading="lazy"
-            alt="Manthana thread view: a teammate asks @Manthana when the release freezes, and the answer cites the release checklist."
-          />
-          <figcaption>Design preview of the thread view. Names and content are examples.</figcaption>
-        </figure>
       </div>
     </section>
 
